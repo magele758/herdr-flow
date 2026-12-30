@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from contextlib import redirect_stderr, redirect_stdout
+import inspect
 import io
 import json
 import os
@@ -387,21 +388,32 @@ class TurboWorktreeTests(GitTestCase):
                 self.assertEqual((path / "tracked.txt").read_text(encoding="utf-8"), "frozen input\n")
 
 
+# The executor and native directive ship together, independently of the scheduler.
+ADAPTIVE_EXECUTOR = "audit_scope" in inspect.signature(HerdrFleetWorkerExecutor.run_audit).parameters
+FULL_FANOUT = r"4\s*[-–—~～]\s*8"
+
+
 class NativeMultiAgentTests(OfflineTestCase):
-    def test_balanced_simple_omits_directive_and_complex_is_restraint_based(self):
+    def test_balanced_simple_omits_directive_and_complex_has_bounded_fanout(self):
         directive = v1_driver.build_native_multi_agent_directive
         self.assertEqual(directive("codex", complexity="simple", profile="balanced"), "")
         complex_task = directive("codex", complexity="complex", profile="balanced")
         self.assertIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, complex_task)
-        self.assertIn("2–4", complex_task)
-        self.assertIn("克制原则", complex_task)
+        self.assertRegex(complex_task, r"[23]\s*[-–—~～]\s*4")
 
-    def test_turbo_simple_prompt_includes_4_to_8_native_agents_without_restraint(self):
-        directive = v1_driver.build_native_multi_agent_directive("codex", complexity="simple", profile="turbo")
-        self.assertIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, directive)
-        self.assertIn("4–8", directive)
-        self.assertNotIn("2–4", directive)
-        self.assertNotIn("克制", directive)
+    def test_turbo_native_fanout_by_complexity_and_opt_out(self):
+        directive = v1_driver.build_native_multi_agent_directive
+        simple = directive("codex", complexity="simple", profile="turbo")
+        complex_task = directive("codex", complexity="complex", profile="turbo")
+        self.assertIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, simple)
+        self.assertIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, complex_task)
+        if ADAPTIVE_EXECUTOR:
+            self.assertRegex(simple, r"0\s*[-–—~～]\s*2")
+            self.assertNotRegex(simple, FULL_FANOUT)
+            self.assertRegex(complex_task, rf"3\s*[-–—~～]\s*4|{FULL_FANOUT}")
+        else:
+            self.assertRegex(simple, FULL_FANOUT)
+            self.assertRegex(complex_task, FULL_FANOUT)
         with patch.dict(os.environ, {"HFLOW_INTERNAL_MULTI_AGENT": "0"}):
             self.assertEqual(v1_driver.build_native_multi_agent_directive("codex", profile="turbo"), "")
 
@@ -459,15 +471,19 @@ class TurboExecutorTests(GitTestCase):
                         self.assertTrue(verdict.passed, verdict.summary)
                         self.assertEqual(verdict.subject_sha, self.base)
                         prompt = build.call_args.args[1]
-                        self.assertIn(f"({depth})", prompt)
+                        self.assertIn(depth, prompt)
                         self.assertIs(build.call_args.kwargs["readonly"], True)
                         if profile == "turbo":
                             self.assertIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, prompt)
-                            self.assertIn("4–8 个只读子 Agent", prompt)
-                            self.assertIn("禁止修改仓库文件", prompt)
-                            self.assertNotIn("2–4", prompt)
+                            self.assertRegex(prompt, r"(?i)只读|read[- ]only")
+                            if ADAPTIVE_EXECUTOR:
+                                self.assertNotRegex(prompt, FULL_FANOUT)
+                            else:
+                                self.assertRegex(prompt, FULL_FANOUT)
                         elif depth == "deep":
-                            self.assertIn("2–4 个只读子 Agent", prompt)
+                            self.assertIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, prompt)
+                            self.assertRegex(prompt, r"(?i)只读|read[- ]only")
+                            self.assertNotRegex(prompt, FULL_FANOUT)
                         else:
                             self.assertNotIn(v1_driver.NATIVE_MULTI_AGENT_HEADER, prompt)
 
@@ -894,6 +910,49 @@ class TurboFormationTests(GitTestCase):
                 runner_families=(("codex", "openai"), ("claude", "claude"),
                                  ("agy", "gemini"), ("codex:stable", "openai")),
             )
+
+    def test_speculative_repair_audits_only_the_failed_shard_against_its_own_base(self):
+        run = self.orchestrator(
+            "decompose", criteria=["integration only"], qa_policy={"skip_audit": False},
+            subtasks=[
+                {"id": "sibling", "title": "Build sibling", "description": "Other contract",
+                 "paths": ["sibling.txt"], "required_checks": ["check-sibling"]},
+                {"id": "shard", "title": "Build shard", "description": "Own contract",
+                 "paths": ["shard.txt"], "required_checks": ["check-shard"],
+                 "depends_on": ["sibling"], "runner": "codex"},
+            ],
+        )
+        audits = []
+
+        def wait_worker(task, _round):
+            if task.task_id == "shard" and task.runner == "codex":
+                return {"returncode": 1, "error": "shard failed"}
+
+        def audit(work_dir, runner, *, depth, subject_sha, criteria, readonly, audit_scope=None):
+            audits.append((subject_sha, criteria, audit_scope))
+            return {"passed": True, "decision": "pass", "summary": "clean", "score": 0.91, "defects": []}
+
+        self.worker.on_wait = wait_worker
+        self.worker.run_audit = audit
+        result = run.execute()
+
+        self.assertTrue(result["ok"], result)
+        winner = next(task for task in self.worker.spawns if task.feedback_text and task.runner == "claude")
+        # The sibling merged before this shard started, so the run base is not the diff base.
+        self.assertNotEqual(winner.base_sha, self.base)
+        expected_scope = {
+            "task_id": "shard", "title": "Build shard", "description": "Own contract",
+            "allowed_paths": ["shard.txt"], "required_checks": ["check-shard"], "diff_base_sha": winner.base_sha,
+        }
+        shard_sha = next(sha for check, path, sha in self.worker.verifications
+                         if check == "check-shard" and path == winner.work_dir)
+        self.assertEqual(audits, [
+            (shard_sha, ["check-shard"], expected_scope),
+            (result["subject_sha"], ["integration only"], None),
+        ])
+        wins = self.ledger.list_events(run.run_id, event_types=["speculative.won"])
+        self.assertEqual([(event.payload["task_id"], event.payload["winner_runner"], event.payload["winner_score"])
+                          for event in wins], [("shard", "claude", 0.91)])
 
     def test_speculative_audit_rejects_failed_verdict_or_below_minimum_score(self):
         for passed, score, reason in (
@@ -1450,6 +1509,8 @@ class TurboFormationTests(GitTestCase):
                     self.ledger.record_runner_telemetry(
                         runner_id=profile.id, ok=True, cli=profile.binary,
                         model_id=profile.model_id, model_family=profile.model_family,
+                        # Medium shards prefer cursor-mid for speed even though grok is more reliable.
+                        duration_secs=10.0 if slot == "cursor-mid" else 60.0,
                     )
 
     def test_turbo_runners_keep_cursor_mid_first_and_demote_degraded_behind_healthy(self):

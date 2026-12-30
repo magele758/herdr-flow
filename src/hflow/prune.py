@@ -1,8 +1,10 @@
 """Stdlib-only disk GC and orphaned temporary cleanup.
 
 Disk cleanup covers UI scratch, media, rule evidence, retro bundles, evolve
-backups and direct children of temp roots with an hflow prefix. Retro checkouts,
-active undo backups and the evolve queue are never deletion candidates.
+backups and direct children of temp roots with an hflow prefix. Retro checkouts
+and active undo backups are never deletion candidates. The evolve queue file is
+never deleted; apply may atomically compact expired/excess terminal proposals
+while keeping every pending one.
 
 Apply mode also reaps deliveries stuck in ``judging`` past the stale
 threshold by marking them ``failed``. It does not delete delivery rows or
@@ -79,6 +81,10 @@ RULE_EVIDENCE_SCRATCH_NAMES: frozenset[str] = frozenset({"settings-pinned"})
 RULE_EVIDENCE_SCRATCH_PREFIXES: tuple[str, ...] = ("baseline-",)
 _RETRO_BUNDLE_RE = re.compile(r"retro-[0-9]{8}-[0-9]{6}-[0-9a-fA-F]+")
 _BACKUP_MAX_AGE_SECS = 30 * 86400
+# Terminal evolve proposals keep their audit value but not unbounded disk cost.
+_EVOLVE_QUEUE_TERMINAL_STATUSES: frozenset[str] = frozenset({
+    "applied", "dismissed", "rejected", "expired", "superseded",
+})
 MEDIA_SUFFIXES: frozenset[str] = frozenset({".mp4", ".webm", ".png", ".jpg", ".jpeg", ".webp"})
 PROTECTED_JSON_NAMES: frozenset[str] = frozenset({
     "review.json",
@@ -115,6 +121,8 @@ class PrunePolicy:
     retro_max_total_mb: float = 200.0
     retro_keep_last: int = 5
     awaiting_closeout_max_age_days: float = 14.0
+    evolve_queue_keep_last: int = 200
+    evolve_queue_max_age_days: float = 30.0
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -2616,6 +2624,191 @@ def _active_backup_ids(home: Path, errors: list[str]) -> set[str] | None:
         return None
 
 
+def _evolve_queue_path(home: Path) -> Path | None:
+    """The evolve queue file, or ``None`` when absent or unsafe (symlinked queue/evolve dir)."""
+    from . import evolve_loop
+
+    # Allow a symlinked $HFLOW_HOME root (e.g. ~/.hflow -> /data/hflow), while still refusing
+    # symlinks for the evolve subdirectory or queue.json itself to prevent symlink escapes.
+    resolved_home = home.resolve()
+    evolve = evolve_loop.evolve_dir(resolved_home)
+    path = evolve / evolve_loop.EVOLVE_QUEUE_FILENAME
+    for candidate in (evolve, path):
+        if candidate.is_symlink():
+            return None
+    try:
+        resolved_path = path.resolve()
+        if not resolved_path.is_relative_to(resolved_home):
+            return None
+    except OSError:
+        return None
+    return path if path.is_file() else None
+
+
+def _evolve_epoch(value: Any) -> float:
+    if value is None or isinstance(value, bool) or value == "":
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return 0.0
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    stamped = _parse_iso_utc(text)
+    return stamped.timestamp() if stamped is not None else 0.0
+
+
+def _evolve_proposal_timestamp(entry: dict[str, Any]) -> float:
+    for key in ("applied_at", "dismissed_at", "updated_at", "last_seen_at", "created_at"):
+        stamp = _evolve_epoch(entry.get(key))
+        if stamp > 0:
+            return stamp
+    return 0.0
+
+
+def _evolve_live_backup_ids(home: Path) -> set[str]:
+    """Backup trees still on disk. A proposal owning one keeps its deletion protection."""
+    from . import evolve_loop
+
+    root = evolve_loop.evolve_dir(home) / evolve_loop.EVOLVE_BACKUPS_DIRNAME
+    try:
+        return {child.name for child in root.iterdir() if child.is_dir() and not child.is_symlink()}
+    except OSError:
+        return set()
+
+
+def _read_evolve_queue(path: Path, errors: list[str]) -> dict[str, Any] | None:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        errors.append(f"evolve queue unreadable: {path}: {exc}")
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _evolve_queue_text(data: dict[str, Any]) -> str:
+    """Byte-identical to ``evolve_loop._atomic_json`` so a compacted queue stays canonical."""
+    return json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+
+
+def _compact_evolve_queue(
+    data: dict[str, Any], *, keep_last: int, max_age_days: float, now: float,
+    live_backups: set[str],
+) -> tuple[dict[str, Any], list[str]]:
+    """Drop expired or excess terminal proposals. Pending/snoozed/applying entries always stay."""
+    proposals = data.get("proposals")
+    if not isinstance(proposals, dict) or not proposals:
+        return data, []
+    keep = max(0, int(keep_last))
+    max_age = _nonnegative(max_age_days) * 86400
+    terminal: list[tuple[float, str]] = []
+    for pid, entry in proposals.items():
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("status") or "").strip().lower() not in _EVOLVE_QUEUE_TERMINAL_STATUSES:
+            continue
+        owners = {str(entry.get(key) or "") for key in ("backup_op_id", "apply_op_id")}
+        if owners & live_backups:
+            continue
+        terminal.append((_evolve_proposal_timestamp(entry), str(pid)))
+    if not terminal:
+        return data, []
+    terminal.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    dropped = [
+        pid for index, (stamp, pid) in enumerate(terminal)
+        if index >= keep or (stamp > 0 and now - stamp > max_age)
+    ]
+    if not dropped:
+        return data, []
+    removed = set(dropped)
+    compacted = dict(data)
+    compacted["proposals"] = {pid: entry for pid, entry in proposals.items() if str(pid) not in removed}
+    return compacted, dropped
+
+
+def _plan_evolve_queue(
+    home: Path, *, policy: PrunePolicy, now: float, errors: list[str],
+) -> PruneItem | None:
+    """Report the evolve queue as one compaction item. Dry-run never touches the file."""
+    path = _evolve_queue_path(home)
+    if path is None:
+        return None
+    data = _read_evolve_queue(path, errors)
+    if data is None:
+        return None
+    compacted, dropped = _compact_evolve_queue(
+        data,
+        keep_last=policy.evolve_queue_keep_last,
+        max_age_days=policy.evolve_queue_max_age_days,
+        now=now,
+        live_backups=_evolve_live_backup_ids(home),
+    )
+    if not dropped:
+        return None
+    try:
+        before = path.stat().st_size
+    except OSError as exc:
+        errors.append(f"stat failed: {path}: {exc}")
+        return None
+    saved = max(0, before - len(_evolve_queue_text(compacted).encode("utf-8")))
+    removed = set(dropped)
+    stamps = [
+        _evolve_proposal_timestamp(entry)
+        for pid, entry in (data.get("proposals") or {}).items()
+        if isinstance(entry, dict) and str(pid) in removed
+    ]
+    newest = max(stamps) if stamps else 0.0
+    return PruneItem(
+        kind="evolve_queue",
+        path=str(path),
+        size_bytes=saved,
+        age_secs=max(0.0, now - newest) if newest > 0 else 0.0,
+        reason="evolve_queue_compacted",
+    )
+
+
+def _apply_evolve_queue_item(
+    home: Path, item: PruneItem, *, policy: PrunePolicy, errors: list[str],
+) -> bool:
+    """Re-read, re-plan and atomically rewrite queue.json under the evolve queue lock."""
+    try:
+        import fcntl
+    except ImportError:
+        errors.append("evolve_queue compaction skipped: POSIX fcntl unavailable on this platform")
+        return False
+
+    path = _evolve_queue_path(home)
+    if path is None or Path(item.path) != path:
+        raise OSError("refused path outside the evolve queue")
+    lock_path = path.parent / "queue.lock"
+    if lock_path.is_symlink():
+        raise OSError(f"unsafe evolve lock path: {lock_path}")
+    with lock_path.open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            data = _read_evolve_queue(path, errors)
+            if data is None:
+                return False
+            compacted, dropped = _compact_evolve_queue(
+                data,
+                keep_last=policy.evolve_queue_keep_last,
+                max_age_days=policy.evolve_queue_max_age_days,
+                now=time.time(),
+                live_backups=_evolve_live_backup_ids(home),
+            )
+            if not dropped:
+                return False
+            before = path.stat().st_size
+            _atomic_write_text(path, _evolve_queue_text(compacted))
+            item.size_bytes = max(0, before - path.stat().st_size)
+            return True
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
 def _scan_evolve(
     home: Path, *, policy: PrunePolicy, now: float, errors: list[str],
 ) -> list[PruneItem]:
@@ -2650,6 +2843,9 @@ def _scan_evolve(
         chosen.append(PruneItem("retro_bundle", str(path), size, age, reason))
         total -= size
 
+    queue_item = _plan_evolve_queue(home, policy=policy, now=now, errors=errors)
+    if queue_item is not None:
+        chosen.append(queue_item)
     backups = _evolve_root(home, "evolve_backup", errors)
     if backups is None:
         return chosen
@@ -2679,6 +2875,7 @@ def _scan_evolve(
 
 def _apply_run_items(
     items: list[PruneItem], *, evolve_homes: tuple[Path, ...] = (),
+    policy: PrunePolicy | None = None,
 ) -> tuple[int, int, list[str]]:
     deleted = 0
     reclaimed = 0
@@ -2718,6 +2915,14 @@ def _apply_run_items(
                         evolve_loop.mark_backup_pruned(home, path.name)
                     except Exception as exc:
                         errors.append(f"backup history update failed: {path}: {exc}")
+            elif item.kind == "evolve_queue":
+                home = path.parent.parent
+                if home not in evolve_homes:
+                    raise OSError("refused path outside configured homes")
+                if not _apply_evolve_queue_item(
+                    home, item, policy=policy or PrunePolicy(), errors=errors,
+                ):
+                    continue
             elif path.is_symlink():
                 errors.append(f"skip symlink: {path}")
                 continue
@@ -3670,7 +3875,9 @@ def _collect(
     deleted = 0
     reconciled_runs: list[str] = []
     if apply:
-        deleted, reclaimed, apply_errors = _apply_run_items(items, evolve_homes=evolve_homes)
+        deleted, reclaimed, apply_errors = _apply_run_items(
+            items, evolve_homes=evolve_homes, policy=policy,
+        )
         errors.extend(apply_errors)
         tmp_items = [item for item in items if item.kind == "tmp"]
         deleted += len(tmp_items)

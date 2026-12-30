@@ -50,7 +50,7 @@ from .formations import FormationOrchestrator
 from .ledger import Ledger, LedgerConflictError, LedgerError
 from .memory import SharedMemory, validate_board_dag
 from .qa_closeout import run_closeout, runner_family
-from .resources import ResourceManager
+from .resources import ResourceManager, canonical_verify_repo_key
 
 
 def _ledger() -> Ledger:
@@ -3317,7 +3317,7 @@ def cmd_compute(args: argparse.Namespace) -> int:
                     cwd_key=cwd_key,
                     result=verified,
                     ttl_secs=int(cfg.get("verify_cache_ttl_secs", 86400)),
-                    repo_path=repo,
+                    repo_path=canonical_verify_repo_key(repo),
                 )
         payload = result.to_dict()
         payload["cache_bypassed"] = bool(args.no_cache)
@@ -3343,7 +3343,8 @@ def cmd_compute(args: argparse.Namespace) -> int:
     if action == "clear-cache":
         repo = str(Path(args.repo).expanduser().resolve()) if args.repo else ""
         ledger = Ledger()
-        deleted = int(ledger.clear_verify_cache(repo_path=repo) or 0)
+        repo_key = canonical_verify_repo_key(repo) if repo else ""
+        deleted = int(ledger.clear_verify_cache(repo_path=repo_key) or 0)
         payload = {"deleted": deleted, "repo": repo, **ledger.verify_cache_stats()}
         _output(args, payload, f"cleared {deleted} verify_cache entries")
         return EXIT_OK
@@ -3490,6 +3491,7 @@ def _regroup_slot_model_stats(rows: list[Any], *, max_samples_per_key: int = 50)
         verify_total = 0
         verify_pass_count = 0
         dur_sum = 0.0
+        dur_count = 0
         w_sum = 0.0
         wy_sum = 0.0
         domain_counts: dict[str, int] = {}
@@ -3503,7 +3505,10 @@ def _regroup_slot_model_stats(rows: list[Any], *, max_samples_per_key: int = 50)
                 verify_total += 1
                 if vp:
                     verify_pass_count += 1
-            dur_sum += float(row["duration_secs"] or 0.0)
+            dur_val = float(row["duration_secs"] or 0.0)
+            if dur_val > 0.0:
+                dur_sum += dur_val
+                dur_count += 1
             age_days = max(0.0, (current - float(row["recorded_at"])) / 86400.0)
             weight = 0.5 ** (age_days / half_life_days)
             outcome = 1.0 if (ok and vp != 0) else (0.5 if ok else 0.0)
@@ -3528,7 +3533,7 @@ def _regroup_slot_model_stats(rows: list[Any], *, max_samples_per_key: int = 50)
             verify_total=verify_total,
             verify_pass_count=verify_pass_count,
             recent_failures=recent_failures,
-            avg_duration_secs=round(dur_sum / total, 2) if total else 0.0,
+            avg_duration_secs=round(dur_sum / dur_count, 2) if dur_count else 0.0,
             reliability=round(reliability, 4),
             degraded=degraded,
             top_failure_domain=top_domain,

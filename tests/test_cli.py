@@ -334,6 +334,23 @@ class CliTests(unittest.TestCase):
                 self.assertIs(executor.ledger, formation.call_args.kwargs["ledger"])
                 formation.return_value.execute.assert_called_once_with()
 
+    def test_run_spec_fleet_and_qa_defaults_and_round_trip(self):
+        with patch.object(cli, "FormationOrchestrator") as formation:
+            formation.return_value.execute.return_value = {"ok": True}
+            for custom in (False, True):
+                raw = {"repoPath": str(self.workspace), "description": "policy test", "formation": "solo"}
+                if custom:
+                    raw["fleet"] = {"allowRemoteSpillover": True}
+                    raw["qaPolicy"] = {"maxFixRounds": None, "severityGate": False, "nonConvergenceAbortRounds": 4}
+                self.invoke("run", "--spec-file", self.json_file(f"policy-{custom}.json", raw))
+                spec = formation.call_args.args[0]
+                for parsed in (spec, ExecutionSpec.from_dict(spec.to_dict())):
+                    self.assertEqual(parsed.fleet.target_host, "auto")
+                    self.assertIs(parsed.fleet.allow_remote_spillover, custom)
+                    self.assertEqual(parsed.qa_policy.max_fix_rounds, 2)
+                    self.assertIs(parsed.qa_policy.severity_gate, not custom)
+                    self.assertEqual(parsed.qa_policy.non_convergence_abort_rounds, 4 if custom else None)
+
     def test_run_combines_v2_spec_and_v3_options(self):
         spec_file = self.json_file("spec.json", {
             "version": "2.0", "repoPath": str(self.workspace), "taskId": "opc", "project": "p",
@@ -2028,12 +2045,14 @@ class CliTests(unittest.TestCase):
         (git_repo / "README.md").write_text("clean\n", encoding="utf-8")
         subprocess.run(["git", "add", "README.md"], cwd=git_repo, check=True)
         subprocess.run(["git", "commit", "-qm", "init"], cwd=git_repo, check=True)
+        linked = self.root / "linked"
+        subprocess.run(["git", "worktree", "add", "-q", "--detach", str(linked)], cwd=git_repo, check=True)
 
         passed = ComputeRunResult(ok=True, status="pass", exit_code=0, host="builder", duration_ms=12, output_tail="ok")
         with patch.object(cli, "ComputePool") as pool_cls:
             pool = pool_cls.return_value
             pool.run_command.return_value = passed
-            first = self.invoke("compute", "run", "--repo", str(git_repo), "--host", "builder", "--command", "pytest -q")
+            first = self.invoke("compute", "run", "--repo", str(linked), "--host", "builder", "--command", "pytest -q")
             second = self.invoke("compute", "run", "--repo", str(git_repo), "--host", "builder", "--command", "pytest -q")
             bypassed = self.invoke(
                 "compute", "run", "--repo", str(git_repo), "--host", "builder", "--no-cache", "--command", "pytest -q",
@@ -2049,6 +2068,7 @@ class CliTests(unittest.TestCase):
         self.assertTrue(bypassed["cache_bypassed"])
         self.assertEqual(pool.run_command.call_count, 2)
         self.assertTrue(pool.run_sharded_verification.call_args.kwargs.get("force_shard"))
+        self.assertEqual(self.invoke("compute", "clear-cache", "--repo", str(git_repo))["deleted"], 1)
 
         # Mixed local+remote shard pass must NOT be cached as remote evidence.
         mixed = ComputeRunResult(ok=True, status="pass", exit_code=0, host="local,builder", duration_ms=10, output_tail="ok")

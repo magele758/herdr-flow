@@ -11,6 +11,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -153,7 +154,7 @@ class ClassifyTests(unittest.TestCase):
             "paths": [],
         }
         decision = classify_ui_task(spec, work_dir=self.work, changed_files=["README.md"])
-        self.assertEqual(decision.reason, "non_ui")
+        self.assertEqual(decision.reason, "non_ui_diff")
         self.assertFalse(decision.should_run)
 
     def test_strong_file_paths_skip_git(self) -> None:
@@ -188,18 +189,33 @@ class ClassifyTests(unittest.TestCase):
         )
         self.assertEqual(decision.reason, "paths_non_ui")
 
-    def test_strong_text_runs_without_git(self) -> None:
-        def boom(work_dir: str, base_sha: str) -> list[str]:
-            del work_dir, base_sha
-            raise AssertionError("git should not run")
+    def test_strong_text_only_falls_back_on_empty_or_unavailable_diff(self) -> None:
+        spec = {"title": "Polish the React page", "description": "界面间距", "paths": ["src/hflow/ledger.py"]}
+        for changed in ([], None):
+            with self.subTest(changed=changed):
+                decision = classify_ui_task(spec, work_dir=self.work, git_name_only=lambda *_: changed)
+                self.assertEqual(decision.reason, "text_strong")
+                self.assertTrue(decision.should_run)
 
+    def test_backend_diff_overrides_ui_wording(self) -> None:
+        changed = ["src/hflow/ledger.py", "tests/test_ledger.py", "README.md"]
+        spec = {"title": "重构 dashboard 页面按钮的后端逻辑", "ui_verify": {"mode": "auto"}}
+        for paths in ([], ["src/hflow/ledger.py"], ["src/components/view.py"]):
+            with self.subTest(paths=paths):
+                decision = classify_ui_task({**spec, "paths": paths}, work_dir=self.work, changed_files=changed)
+                self.assertFalse(decision.should_run)
+                self.assertEqual(decision.reason, "non_ui_diff")
+        with patch.object(ui_verify, "capture_ui") as capture:
+            result = run_ui_verification(spec, work_dir=self.work, git_name_only=lambda *_: changed)
+        self.assertEqual((result.status, result.reason), ("not_run", "non_ui_diff"))
+        capture.assert_not_called()
+
+    def test_backend_diff_does_not_override_explicit_url(self) -> None:
         decision = classify_ui_task(
-            {"title": "Polish the React page", "description": "界面间距", "paths": ["src/hflow/ledger.py"]},
-            work_dir=self.work,
-            git_name_only=boom,
+            UiVerifyPolicy(mode="auto", base_url="http://localhost:3000"), changed_files=["app.py"],
         )
-        self.assertEqual(decision.reason, "text_strong")
         self.assertTrue(decision.should_run)
+        self.assertEqual(decision.reason, "explicit")
 
     def test_weak_path_confirmed_by_weak_text_without_subprocess(self) -> None:
         with patch("hflow.ui_verify.subprocess.run") as run:
@@ -296,7 +312,7 @@ class ClassifyTests(unittest.TestCase):
                 work_dir=self.work,
                 base_sha="",
             )
-        self.assertEqual(decision.reason, "non_ui")
+        self.assertEqual(decision.reason, "non_ui_diff")
         self.assertGreaterEqual(run.call_count, 2)
         diff_argv = run.call_args_list[0].args[0]
         other_argv = run.call_args_list[1].args[0]
@@ -327,7 +343,7 @@ class ClassifyTests(unittest.TestCase):
             work_dir=self.work,
             changed_files=["src/hflow/ledger.py"],
         )
-        self.assertEqual(decision.reason, "non_ui")
+        self.assertEqual(decision.reason, "non_ui_diff")
 
     def test_short_circuits(self) -> None:
         def boom(work_dir: str, base_sha: str) -> list[str]:
@@ -670,10 +686,43 @@ class CaptureTests(unittest.TestCase):
         policy = UiVerifyPolicy(base_url="http://localhost:9")
         with patch("hflow.ui_verify.subprocess.Popen", return_value=_proc(1, b"Executable doesn't exist")), \
                 patch("hflow.ui_verify.os.killpg"):
-            result = capture_ui(policy, output_dir=self.out / "local")
+            result = capture_ui(policy, output_dir=self.out / "local", probe_url_fn=lambda *_: True)
         self.assertNotEqual(result.reason, "bad_scenario")
         self.assertEqual(result.status, "skipped_unavailable")
         self.assertEqual(result.reason, "browser_unavailable")
+
+    def test_unreachable_target_skips_before_browser_probe(self) -> None:
+        policy = UiVerifyPolicy(base_url="http://localhost:3000", capture_host="local")
+        for error in (None, ConnectionRefusedError(), TimeoutError()):
+            with self.subTest(error=error):
+                probe = MagicMock(return_value=False, side_effect=error)
+                with patch.object(ui_verify, "_probe_runners") as runners, patch("hflow.ui_verify.subprocess.Popen") as popen:
+                    start = time.monotonic()
+                    result = capture_ui(policy, probe_url_fn=probe)
+                    self.assertLess(time.monotonic() - start, 1)
+                probe.assert_called_once_with(policy.base_url, 2.5)
+                self.assertEqual((result.status, result.mode_used), ("skipped_unavailable", "mode_b"))
+                self.assertTrue(result.reason.startswith("target_unreachable: "), result.reason)
+                runners.assert_not_called()
+                popen.assert_not_called()
+
+    def test_missing_base_url_skips_before_remote_or_browser_dispatch(self) -> None:
+        policy = UiVerifyPolicy(capture_host="win-fleet", scenario={"actions": [{"op": "click", "selector": "#ok"}]})
+        with patch.object(ui_verify, "_capture_remote") as remote, patch.object(ui_verify, "_probe_runners") as runners:
+            result = capture_ui(policy)
+        self.assertEqual((result.status, result.reason), ("skipped_unavailable", "no_base_url"))
+        remote.assert_not_called()
+        runners.assert_not_called()
+
+    def test_dev_server_exit_interrupts_readiness_wait(self) -> None:
+        policy = UiVerifyPolicy(dev_server_command="echo failed; exit 7", ready_timeout_secs=30)
+        with subprocess.Popen(["/bin/sh", "-c", policy.dev_server_command], stdout=subprocess.PIPE) as proc:
+            start = time.monotonic()
+            ready, reason, output = ui_verify._wait_for_server(proc, "", policy)
+            self.assertLess(time.monotonic() - start, 1)
+        self.assertFalse(ready)
+        self.assertEqual(reason, "dev_server_exited(7)")
+        self.assertIn(b"failed", output)
 
     def test_unknown_action_rejected_before_browser(self) -> None:
         policy = UiVerifyPolicy(

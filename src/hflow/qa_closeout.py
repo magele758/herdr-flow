@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 try:
     from . import repo_rules
@@ -430,7 +430,274 @@ def replay_release_verification(
     )
 
 
-def _audit_verdict(result: Any, runner: str, verify_passed: bool, verify_output: str = "") -> AuditVerdict:
+DEFAULT_SAFE_MAX_ROUNDS = 2
+MIN_QA_MAX_ROUNDS = 1
+HARD_QA_MAX_ROUNDS = 10
+DEFAULT_NON_CONVERGENCE_ABORT_ROUNDS = 2
+
+_INCREMENTAL_AUDIT_KEYS: tuple[str, ...] = ("incremental_base_sha", "prior_defects", "qa_round")
+
+_STRUCTURED_BLOCKING_KEYS: tuple[str, ...] = ("blocking_defects", "blocking_p0")
+_STRUCTURED_ADVISORY_KEYS: tuple[str, ...] = ("advisory_defects", "advisory_p1")
+
+_INFRA_FAILURE_DOMAINS = frozenset({
+    "timeout",
+    "sandbox_error",
+    "sandbox",
+    "env_error",
+    "remote_env_error",
+    "quota_exhausted",
+    "infra_error",
+    "audit_command_error",
+})
+
+_BLOCKING_DEFECT_RE = re.compile(
+    r"(?i)(?:"
+    r"[\[\【]\s*(?:p0|blocking|blocker|critical|sev0|s0|阻断(?:性|缺陷|问题|项)?)\s*[\]\】]"
+    r"|[\(（]\s*(?:p0|blocking|blocker|critical|阻断)\s*[\)）]"
+    r"|^\s*(?:[-*•]\s*)?(?:p0|blocking|blocker|critical)(?:\s*[\(（][^\)）]*[\)）])?\s*[:：\-—]"
+    r"|^\s*(?:[-*•]\s*)?p0(?=\s|$)"
+    r"|^\s*(?:[-*•]\s*)?阻断(?:性|缺陷|问题|项)?(?:\s*[:：\-—\s]|$)"
+    r"|(?<![非无不])阻断(?:性)?(?:缺陷|问题|错误|bug)"
+    r")"
+)
+
+_ADVISORY_DEFECT_RE = re.compile(
+    r"(?i)(?:"
+    r"[\[\【]\s*(?:p[123]|advisory|non[-_\s]?blocking|suggestion|nit|minor|optional|info|非阻断|建议)\s*[\]\】]"
+    r"|[\(（]\s*(?:p[123]|advisory|non[-_\s]?blocking|suggestion|nit|minor|optional|info|非阻断|建议)\s*[\)）]"
+    r"|^\s*(?:[-*•]\s*)?p[123](?:\s*[\(（][^\)）]*[\)）])?\s*(?:[:：\-—]|$)"
+    r"|^\s*(?:[-*•]\s*)?p[123]\s*[\(（]\s*(?:non[-_\s]?blocking|advisory|suggestion|非阻断|建议)\s*[\)）]"
+    r"|^\s*(?:[-*•]\s*)?(?:advisory|non[-_\s]?blocking|suggestion|nit|minor|optional)\s*(?:[:：\-—]|$)"
+    r"|^\s*(?:[-*•]\s*)?(?:建议|优化建议|可选建议)\s*(?:[:：\-—]|$)"
+    r"|^\s*(?:[-*•]\s*)?非阻断(?:\s*[:：\-—\s]|$)"
+    r"|(?<![是否])非阻断"
+    r")"
+)
+
+
+def _coerce_defect_items(value: Any) -> list[str]:
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    if isinstance(value, (list, tuple)):
+        items: list[str] = []
+        for item in value:
+            if item is None:
+                continue
+            text = str(item).strip()
+            if text:
+                items.append(text)
+        return items
+    return []
+
+
+def _extract_structured_defects(
+    raw_payload: Mapping[str, Any] | None,
+    keys: tuple[str, ...],
+) -> tuple[bool, list[str]]:
+    if not isinstance(raw_payload, Mapping):
+        return False, []
+    found = False
+    items: list[str] = []
+    for key in keys:
+        if key not in raw_payload:
+            continue
+        value = raw_payload[key]
+        if isinstance(value, (list, tuple, str)):
+            found = True
+            items.extend(_coerce_defect_items(value))
+    return found, items
+
+
+def _dedupe_defect_buckets(
+    blocking: Sequence[str],
+    advisory: Sequence[str],
+) -> tuple[list[str], list[str]]:
+    dedup_blocking = list(dict.fromkeys(item for item in blocking if item))
+    blocking_set = set(dedup_blocking)
+    dedup_advisory = [item for item in dict.fromkeys(advisory) if item and item not in blocking_set]
+    return dedup_blocking, dedup_advisory
+
+
+def classify_audit_defects(
+    defects: Sequence[str],
+    *,
+    raw_payload: Mapping[str, Any] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Classify audit defects into ``(blocking_defects, advisory_defects)``.
+
+    Structured fields on ``raw_payload`` (``blocking_defects``/``blocking_p0``
+    and ``advisory_defects``/``advisory_p1``) are merged with flat ``defects``
+    without silently dropping unaccounted entries. Any explicit blocking/P0 tag
+    wins over structured placement, and unlabeled defects remain blocking
+    (fail-closed).
+    """
+    normalized = _coerce_defect_items(defects)
+    _has_blocking, raw_blocking = _extract_structured_defects(raw_payload, _STRUCTURED_BLOCKING_KEYS)
+    _has_advisory, raw_advisory = _extract_structured_defects(raw_payload, _STRUCTURED_ADVISORY_KEYS)
+
+    blocking: list[str] = list(raw_blocking)
+    advisory: list[str] = []
+    for item in raw_advisory:
+        if _BLOCKING_DEFECT_RE.search(item):
+            blocking.append(item)
+        else:
+            advisory.append(item)
+
+    accounted = set(blocking) | set(advisory)
+    for item in normalized:
+        if item in accounted:
+            continue
+        if _BLOCKING_DEFECT_RE.search(item):
+            blocking.append(item)
+        elif _ADVISORY_DEFECT_RE.search(item):
+            advisory.append(item)
+        else:
+            blocking.append(item)
+        accounted.add(item)
+    return _dedupe_defect_buckets(blocking, advisory)
+
+
+def _resolve_max_rounds(raw_value: Any, tier: str) -> int:
+    if raw_value is None or isinstance(raw_value, bool):
+        rounds = DEFAULT_SAFE_MAX_ROUNDS
+    else:
+        try:
+            if isinstance(raw_value, float) and not math.isfinite(raw_value):
+                rounds = DEFAULT_SAFE_MAX_ROUNDS
+            else:
+                rounds = int(raw_value)
+        except (TypeError, ValueError, OverflowError):
+            rounds = DEFAULT_SAFE_MAX_ROUNDS
+    rounds = max(MIN_QA_MAX_ROUNDS, min(HARD_QA_MAX_ROUNDS, rounds))
+    if tier == "trivial":
+        rounds = min(rounds, 3)
+    return rounds
+
+
+def _has_git_dir(work_dir: str) -> bool:
+    cur = Path(work_dir)
+    for parent in (cur, *cur.parents):
+        if (parent / ".git").exists():
+            return True
+    return False
+
+
+def _read_head_sha(work_dir: str) -> str:
+    if not work_dir or not os.path.isdir(work_dir) or not _has_git_dir(work_dir):
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=work_dir,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+def _audit_signature_params(fn: Any) -> Mapping[str, inspect.Parameter] | None:
+    target = fn
+    if getattr(type(fn), "__module__", "") == "unittest.mock":
+        wrapped = getattr(fn, "_mock_wraps", None)
+        side_effect = getattr(fn, "side_effect", None)
+        if getattr(fn, "_spec_signature", None) is not None:
+            target = fn
+        elif callable(wrapped):
+            target = wrapped
+        elif callable(side_effect):
+            # Avoid injecting extra kwargs into unspec'd Mock(side_effect=lambda *args, **kwargs: ...)
+            # unless the callable explicitly declares incremental audit parameters.
+            try:
+                se_params = inspect.signature(side_effect).parameters
+            except (TypeError, ValueError):
+                return None
+            if any(name in se_params for name in _INCREMENTAL_AUDIT_KEYS):
+                return se_params
+            return None
+        else:
+            return None
+    try:
+        return inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return None
+
+
+def _call_audit(
+    fn: Any,
+    work_dir: str,
+    auditor: str,
+    *,
+    depth: str,
+    incremental_base_sha: str = "",
+    prior_defects: list[str] | None = None,
+    qa_round: int = 1,
+) -> Any:
+    params = _audit_signature_params(fn)
+    if not params:
+        return fn(work_dir, auditor, depth=depth)
+    extra = {
+        "incremental_base_sha": incremental_base_sha,
+        "prior_defects": list(prior_defects or []),
+        "qa_round": qa_round,
+    }
+    if any(item.kind is inspect.Parameter.VAR_KEYWORD for item in params.values()):
+        return fn(work_dir, auditor, depth=depth, **extra)
+    accepted = {
+        key: value
+        for key, value in extra.items()
+        if key in params and params[key].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
+    if accepted:
+        return fn(work_dir, auditor, depth=depth, **accepted)
+    return fn(work_dir, auditor, depth=depth)
+
+
+def _format_advisory_summary(raw_summary: Any, advisory_defects: list[str], *, promoted: bool) -> str:
+    adv_text = "; ".join(advisory_defects)
+    base = str(raw_summary or "").strip()
+    if base and all(item in base for item in advisory_defects):
+        return base
+    note = f"Passed with advisories ({len(advisory_defects)}): {adv_text}"
+    if base and (not promoted or base.lower() not in {"audit passed", "audit failed"}):
+        return f"{base} | {note}"
+    return note
+
+
+def _is_infra_or_timeout_result(result: Mapping[str, Any]) -> bool:
+    failure_domain = str(result.get("failure_domain") or "").strip().lower()
+    status = str(result.get("status") or "").strip().lower()
+    summary_low = str(result.get("summary") or "").strip().lower()
+    return (
+        failure_domain in _INFRA_FAILURE_DOMAINS
+        or status in {"timeout", "error", "quota_exhausted"}
+        or any(
+            tok in summary_low
+            for tok in ("timed out", "timeout", "sandbox error", "sandbox failed",
+                        "could not complete", "audit command failed")
+        )
+    )
+
+
+def _classify_audit_payload(
+    result: Any,
+    runner: str,
+    verify_passed: bool,
+    verify_output: str = "",
+    *,
+    verification_ok: bool | None = None,
+    severity_gate: bool = True,
+) -> tuple[AuditVerdict, list[str], list[str]]:
     if isinstance(result, AuditVerdict):
         result = result.to_dict()
     if isinstance(result, bool):
@@ -453,31 +720,85 @@ def _audit_verdict(result: Any, runner: str, verify_passed: bool, verify_output:
         defects = []
     if isinstance(defects, str):
         defects = [defects]
+    effective_verify_ok = bool(verify_passed) if verification_ok is None else bool(verification_ok)
+    blocking_defects: list[str] = []
+    advisory_defects: list[str] = []
     if not valid or not isinstance(defects, (list, tuple)):
-        decision, defects = "inconclusive", ["Invalid audit result"]
-        summary = defects[0]
+        decision, defect_list = "inconclusive", ["Invalid audit result"]
+        blocking_defects = list(defect_list)
+        summary = defect_list[0]
     else:
+        defect_list = [str(defect) for defect in defects]
+        blocking_defects, advisory_defects = classify_audit_defects(defect_list, raw_payload=result)
+        has_raw_blocking_tag = any(_BLOCKING_DEFECT_RE.search(item) for item in defect_list)
         default_summary = {"pass": "Audit passed", "fail": "Audit failed",
                            "inconclusive": "Audit was inconclusive"}
         summary = str(result.get("summary") or default_summary[decision])
-    verdict = {
+        promoted = False
+        if decision == "pass" and blocking_defects:
+            decision = "fail"
+            defect_list = list(blocking_defects)
+            if summary.strip().lower() == "audit passed":
+                summary = f"Audit blocked by {len(blocking_defects)} blocking defect(s)"
+        elif (
+            severity_gate
+            and decision == "fail"
+            and effective_verify_ok
+            and advisory_defects
+            and not blocking_defects
+            and not has_raw_blocking_tag
+            and not _is_infra_or_timeout_result(result)
+        ):
+            decision = "pass"
+            promoted = True
+            defect_list = []
+            summary = _format_advisory_summary(result.get("summary"), advisory_defects, promoted=True)
+        elif decision == "pass" and advisory_defects:
+            defect_list = list(blocking_defects)
+            summary = _format_advisory_summary(result.get("summary"), advisory_defects, promoted=False)
+        elif decision == "fail" and severity_gate and (blocking_defects or advisory_defects) and effective_verify_ok:
+            defect_list = list(blocking_defects)
+        elif decision == "fail" and not defect_list and blocking_defects:
+            defect_list = list(blocking_defects)
+    verdict_fields = {
         key: result[key] for key in (
             "verdict_id", "run_id", "task_id", "attempt_id", "subject_sha", "criteria_rev",
             "kind", "model_family", "evidence_refs", "findings", "score", "created_at",
             "schema_version",
         ) if key in result
     }
-    return AuditVerdict(
+    verdict = AuditVerdict(
         passed=decision == "pass",
         verify_passed=verify_passed,
         auditor_runner=runner,
         summary=summary,
-        defects=[str(defect) for defect in defects],
+        defects=defect_list,
         error_fingerprint=str(result.get("error_fingerprint") or ""),
         verify_output_tail=verify_output[-4000:],
         decision=decision,
-        **verdict,
+        **verdict_fields,
     )
+    return verdict, blocking_defects, advisory_defects
+
+
+def _audit_verdict(
+    result: Any,
+    runner: str,
+    verify_passed: bool,
+    verify_output: str = "",
+    *,
+    verification_ok: bool | None = None,
+    severity_gate: bool = True,
+) -> AuditVerdict:
+    verdict, _blocking, _advisory = _classify_audit_payload(
+        result,
+        runner,
+        verify_passed,
+        verify_output,
+        verification_ok=verification_ok,
+        severity_gate=severity_gate,
+    )
+    return verdict
 
 
 def run_qa_loop(
@@ -501,12 +822,13 @@ def run_qa_loop(
     tier = _qa_risk(spec)
     has_verify_command = bool(spec.verify_command.strip())
     skip_audit = tier == "trivial" or policy.skip_audit
+    severity_gate = bool(getattr(policy, "severity_gate", True))
     turbo_parallel_qa = bool(
         getattr(spec, "is_turbo", lambda: False)()
         and execution_profile_config().get("parallel_qa", True)
     )
     turbo_audit_requested = turbo_parallel_qa and has_verify_command and not skip_audit
-    max_rounds = min(policy.max_fix_rounds, 3) if tier == "trivial" else policy.max_fix_rounds
+    max_rounds = _resolve_max_rounds(getattr(policy, "max_fix_rounds", None), tier)
     current_mode = spec.formation
     escalation_notes = []
     round_idx = 0
@@ -514,6 +836,13 @@ def run_qa_loop(
     previous_error = ""
     best_score: float | None = None
     stagnant_rounds: int = 0
+    prev_blocking_count: int | None = None
+    prev_score: float | None = None
+    non_convergence_streak: int = 0
+    prev_round_sha = ""
+    prev_prior_defects: list[str] = []
+    accumulated_advisory_defects: list[str] = []
+    consolidated_defects: list[str] = []
     start = now_fn()
     reported_cost = 0.0
     breaker = None
@@ -532,11 +861,15 @@ def run_qa_loop(
         return None
 
     def finish(passed):
+        extra: dict[str, Any] = {
+            "advisory_defects": list(accumulated_advisory_defects),
+            "consolidated_defects": list(consolidated_defects),
+        }
         emitter.emit("qa_passed" if passed else "qa_exhausted", round=round_idx,
-                     max_rounds=max_rounds, circuit_breaker=breaker, **verdict.to_dict())
+                     max_rounds=max_rounds, circuit_breaker=breaker, **verdict.to_dict(), **extra)
         return {"passed": passed, "round": round_idx, "max_rounds": max_rounds,
                 "escalations": escalation_notes, "last_verdict": verdict.to_dict(),
-                "circuit_breaker": breaker}
+                "circuit_breaker": breaker, **extra}
 
     def verify_round():
         raw = None
@@ -571,6 +904,9 @@ def run_qa_loop(
         status, output = "not_run", ""
         depth = "strict" if tier in ("high", "critical") else "lightweight"
         auditor = None
+        pre_round_sha = _read_head_sha(work_dir)
+        inc_base_sha = prev_round_sha if round_idx >= 2 else ""
+        inc_prior_defects = list(prev_prior_defects) if round_idx >= 2 else []
         if turbo_audit_requested:
             available = getattr(run_audit_fn, "available_runners", None)
             auditor = select_audit_runner(primary_runner, available, stack=audit_stack)
@@ -580,7 +916,16 @@ def run_qa_loop(
                 pool = ThreadPoolExecutor(max_workers=2)
                 try:
                     verify_future = pool.submit(verify_round)
-                    audit_future = pool.submit(run_audit_fn, work_dir, auditor, depth=depth)
+                    audit_future = pool.submit(
+                        _call_audit,
+                        run_audit_fn,
+                        work_dir,
+                        auditor,
+                        depth=depth,
+                        incremental_base_sha=inc_base_sha,
+                        prior_defects=inc_prior_defects,
+                        qa_round=round_idx,
+                    )
                     verify_raw, status, output = verify_future.result()
                     try:
                         audited = audit_future.result()
@@ -591,6 +936,7 @@ def run_qa_loop(
                         ) or str(exc)
                         audited = {
                             "decision": "inconclusive" if timed_out else "fail",
+                            "failure_domain": "timeout" if timed_out else "audit_command_error",
                             "defects": [audit_output],
                             "summary": "Audit timed out" if timed_out else "Audit command failed",
                         }
@@ -644,6 +990,8 @@ def run_qa_loop(
             if breaker:
                 break
 
+        blocking_defects: list[str] = []
+        advisory_defects: list[str] = []
         if turbo_audit_requested or (verification_ok and not skip_audit):
             if not turbo_audit_requested:
                 available = getattr(run_audit_fn, "available_runners", None)
@@ -651,21 +999,47 @@ def run_qa_loop(
                 if available is not None and auditor == primary_runner:
                     auditor = None
                 if auditor is not None:
-                    audited = run_audit_fn(work_dir, auditor, depth=depth)
+                    audited = _call_audit(
+                        run_audit_fn,
+                        work_dir,
+                        auditor,
+                        depth=depth,
+                        incremental_base_sha=inc_base_sha,
+                        prior_defects=inc_prior_defects,
+                        qa_round=round_idx,
+                    )
             if auditor is None:
                 verdict = AuditVerdict(
                     False, verify_passed, "", "QA requires an available auditor from a different model family",
                     verify_output_tail=tail, skipped_audit=True, decision="inconclusive",
                 )
             else:
-                verdict = _audit_verdict(audited, auditor, verify_passed, tail)
+                verdict, blocking_defects, advisory_defects = _classify_audit_payload(
+                    audited,
+                    auditor,
+                    verify_passed,
+                    tail,
+                    verification_ok=verification_ok,
+                    severity_gate=severity_gate,
+                )
+                if advisory_defects:
+                    accumulated_advisory_defects = list(
+                        dict.fromkeys([*accumulated_advisory_defects, *advisory_defects])
+                    )
             if not verdict.passed and not verdict.defects:
                 verdict.defects = [verdict.summary]
             if not verification_ok:
                 if verdict.passed:
                     verdict.passed, verdict.decision, verdict.summary = False, "fail", summary
                 verdict.defects = list(dict.fromkeys([*verdict.defects, summary, *([tail] if tail else [])]))
-            emitter.emit("audit_result", round=round_idx, depth=depth, **verdict.to_dict())
+            emitter.emit(
+                "audit_result",
+                round=round_idx,
+                depth=depth,
+                blocking_defects=list(blocking_defects),
+                advisory_defects=list(advisory_defects),
+                **verdict.to_dict(),
+            )
             # The concurrent checks have both finished; account for both before allowing a fix.
             verify_breaker = check_budget(verify_raw) if turbo_audit_requested else None
             audit_breaker = check_budget(audited)
@@ -675,6 +1049,12 @@ def run_qa_loop(
 
         if verdict.passed:
             return finish(True)
+
+        if not verdict.skipped_audit and verdict.decision != "inconclusive":
+            round_sha = verdict.subject_sha or pre_round_sha
+            if round_sha:
+                prev_round_sha = round_sha
+        prev_prior_defects = list(blocking_defects if not verdict.skipped_audit else verdict.defects)
 
         defects = verdict.defects
         feedback_parts = [verdict.summary, *defects]
@@ -711,6 +1091,54 @@ def run_qa_loop(
             score = None
         if score is not None and not math.isfinite(score):
             score = None
+        if not verdict.skipped_audit and verdict.decision != "inconclusive":
+            cur_blocking_count = len(blocking_defects)
+            if prev_blocking_count is not None:
+                score_improved = (
+                    score is not None
+                    and prev_score is not None
+                    and score >= prev_score + policy.plateau_delta
+                )
+                defects_reduced = cur_blocking_count < prev_blocking_count
+                if not score_improved and not defects_reduced:
+                    non_convergence_streak += 1
+                else:
+                    non_convergence_streak = 0
+            prev_blocking_count = cur_blocking_count
+            if score is not None:
+                prev_score = score
+
+            raw_nc_rounds = getattr(policy, "non_convergence_abort_rounds", None)
+            if raw_nc_rounds is not None and not isinstance(raw_nc_rounds, bool):
+                try:
+                    nc_abort_rounds = max(0, int(raw_nc_rounds))
+                except (TypeError, ValueError):
+                    nc_abort_rounds = DEFAULT_NON_CONVERGENCE_ABORT_ROUNDS
+            elif score is None:
+                nc_abort_rounds = DEFAULT_NON_CONVERGENCE_ABORT_ROUNDS
+            else:
+                # Scored rounds use policy.plateau_abort_rounds unless non_convergence_abort_rounds is explicit.
+                nc_abort_rounds = 0
+
+            if nc_abort_rounds > 0 and non_convergence_streak >= nc_abort_rounds:
+                residual_blocking = list(blocking_defects) if blocking_defects else list(verdict.defects)
+                consolidated_defects = list(dict.fromkeys([*residual_blocking, *accumulated_advisory_defects]))
+                breaker = (
+                    f"qa_non_convergence: no score gain >= {policy.plateau_delta:.2f} "
+                    f"or blocking defect reduction for {non_convergence_streak} rounds "
+                    f"(blocking={cur_blocking_count})"
+                )
+                emitter.emit(
+                    "qa_escalation",
+                    action="abort_non_convergence",
+                    round=round_idx,
+                    reason=breaker,
+                    circuit_breaker=breaker,
+                    blocking_defects=residual_blocking,
+                    advisory_defects=list(accumulated_advisory_defects),
+                    consolidated_defects=list(consolidated_defects),
+                )
+                break
         if score is not None:
             if best_score is None or score >= best_score + policy.plateau_delta:
                 best_score = score
@@ -718,14 +1146,29 @@ def run_qa_loop(
             else:
                 stagnant_rounds += 1
             if policy.plateau_abort_rounds > 0 and stagnant_rounds >= policy.plateau_abort_rounds:
+                residual_blocking = (
+                    list(blocking_defects)
+                    if (blocking_defects or advisory_defects)
+                    else list(verdict.defects)
+                )
+                consolidated_defects = list(dict.fromkeys([*residual_blocking, *accumulated_advisory_defects]))
                 breaker = (
                     f"qa_score_plateau: no improvement >= {policy.plateau_delta:.2f} "
                     f"for {stagnant_rounds} rounds (best={best_score:.2f})"
                 )
                 emitter.emit("qa_escalation", action="abort_plateau", round=round_idx,
-                             reason=breaker, circuit_breaker=breaker)
+                             reason=breaker, circuit_breaker=breaker,
+                             blocking_defects=residual_blocking,
+                             advisory_defects=list(accumulated_advisory_defects),
+                             consolidated_defects=list(consolidated_defects))
                 break
         if round_idx == max_rounds:
+            residual_blocking = (
+                list(blocking_defects)
+                if (blocking_defects or advisory_defects)
+                else list(verdict.defects)
+            )
+            consolidated_defects = list(dict.fromkeys([*residual_blocking, *accumulated_advisory_defects]))
             break
 
         action = None
@@ -769,7 +1212,10 @@ def run_qa_loop(
 
     verdict.passed = False
     if breaker:
-        verdict.summary = f"QA circuit breaker reached {breaker}"
+        summary = f"QA circuit breaker reached {breaker}"
+        if consolidated_defects:
+            summary = f"{summary} | Consolidated defects ({len(consolidated_defects)}): {'; '.join(consolidated_defects)}"
+        verdict.summary = summary
         verdict.decision = "fail"
     return finish(False)
 

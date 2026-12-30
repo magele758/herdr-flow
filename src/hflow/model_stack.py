@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import urlsplit
@@ -44,6 +45,11 @@ from .executor_manifest import (
 CATALOG_SCHEMA_VERSION = 2
 DEFAULT_CATALOG_TTL_SECS = 21600  # 6 hours
 DEFAULT_RELIABILITY_PRIOR = 0.75
+DEFAULT_CLI_PROBE_CACHE_TTL_SECS = 300.0  # 5 minutes
+_CLI_PROBE_CACHE_SCHEMA_VERSION = 1
+_CLI_PROBE_LOCK = threading.Lock()
+_CLI_PROBE_MEM_CACHE: dict[tuple[str, str, str, int, tuple[str, ...]], tuple[float, int, str, str]] = {}
+_CLI_PROBE_INFLIGHT: dict[tuple[str, str, str, int, tuple[str, ...]], dict[str, Any]] = {}
 
 _BUILTIN_CLI_ORDER: tuple[str, ...] = (
     "cursor-agent",
@@ -2499,31 +2505,409 @@ def _decode_stream(data: Any) -> str:
     return str(data)
 
 
+def cli_probe_cache_path(home: Path | None = None) -> Path:
+    """Return path to machine-local CLI probe TTL cache (`$HFLOW_HOME/cache/cli-probe-cache.json`)."""
+    base = hflow_home() if home is None else Path(home).expanduser().resolve()
+    return base / "cache" / "cli-probe-cache.json"
+
+
+def clear_cli_probe_cache(*, home: Path | None = None, memory_only: bool = False) -> None:
+    """Clear in-memory (and optionally on-disk) CLI probe cache entries."""
+    target = str(cli_probe_cache_path(home)) if home is not None else None
+    with _CLI_PROBE_LOCK:
+        if target is None:
+            _CLI_PROBE_MEM_CACHE.clear()
+        else:
+            for key in [k for k in _CLI_PROBE_MEM_CACHE if k[0] == target]:
+                _CLI_PROBE_MEM_CACHE.pop(key, None)
+    if not memory_only:
+        path = cli_probe_cache_path(home)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _cli_probe_binary_identity(binary: str) -> tuple[str, str, int]:
+    """Return ``(invoked_path, resolved_target_path, file_mtime_ns)`` (``-1`` when absent on disk).
+
+    Keeping both ``invoked_path`` and ``resolved_target_path`` prevents multi-call shims
+    (e.g., Volta/asdf/mise symlinks pointing at one launcher binary) from colliding while
+    invalidating whenever either the symlink target or the underlying executable changes.
+    """
+    raw = str(binary or "").strip()
+    if not raw:
+        return "", "", -1
+    has_sep = os.sep in raw or (bool(os.altsep) and os.altsep in raw)
+    candidate = raw if has_sep else (shutil.which(raw) or raw)
+    invoked = os.path.abspath(candidate) if (os.sep in candidate or (bool(os.altsep) and os.altsep in candidate)) else candidate
+    path = Path(invoked)
+    try:
+        resolved = str(path.resolve())
+        mtime_ns = int(path.stat().st_mtime_ns)
+        return invoked, resolved, mtime_ns
+    except OSError:
+        return invoked, invoked, -1
+
+
+_CLI_PROBE_ENV_SCOPE_KEYS: tuple[str, ...] = (
+    "HOME", "XDG_CONFIG_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+    "OMP_CODING_AGENT_DIR", "OMP_HOME", "GROK_HOME", "CURSOR_CONFIG_DIR",
+    "GEMINI_CLI_HOME", "HFLOW_SANDBOX_MODE",
+)
+_CLI_PROBE_MAX_MEM_ENTRIES = 256
+_CLI_PROBE_MAX_STREAM_CHARS = 65536
+
+
+_CLI_PROBE_PURE_ARGS = frozenset({"--help", "-h", "--version", "-V", "-v"})
+
+
+def _cli_probe_env_scope(
+    env: Mapping[str, str] | None,
+    cmd_args: tuple[str, ...] = (),
+    cache_scope: str = "",
+) -> str:
+    # Help/version probes depend only on the binary + explicit sandbox scope, not account HOME;
+    # model-catalog probes (--list-models, etc.) are scoped by config/home env vars.
+    if cmd_args and all(arg in _CLI_PROBE_PURE_ARGS for arg in cmd_args):
+        scoped: dict[str, str] = {}
+    else:
+        src = env if env is not None else os.environ
+        scoped = {key: str(src.get(key) or "") for key in _CLI_PROBE_ENV_SCOPE_KEYS}
+    payload = json.dumps({"scope": str(cache_scope or ""), "env": scoped}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def _cli_probe_path_hash(path_str: str) -> str:
+    return hashlib.sha256(str(path_str or "").encode("utf-8")).hexdigest()[:24]
+
+
+def _cli_probe_disk_key(
+    invoked_binary: str,
+    resolved_binary: str,
+    mtime_ns: int,
+    cmd_args: tuple[str, ...],
+    *,
+    env_scope: str = "",
+) -> str:
+    payload = json.dumps(
+        [invoked_binary, resolved_binary, int(mtime_ns), list(cmd_args), str(env_scope or "")],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _mem_cache_put(mem_key: tuple[Any, ...], value: tuple[float, int, str, str]) -> None:
+    if mem_key in _CLI_PROBE_MEM_CACHE:
+        _CLI_PROBE_MEM_CACHE.pop(mem_key, None)
+    elif len(_CLI_PROBE_MEM_CACHE) >= _CLI_PROBE_MAX_MEM_ENTRIES:
+        _CLI_PROBE_MEM_CACHE.pop(next(iter(_CLI_PROBE_MEM_CACHE)), None)
+    _CLI_PROBE_MEM_CACHE[mem_key] = value
+
+
+def _read_cli_probe_disk_cache(path: Path) -> dict[str, dict[str, Any]]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, Mapping):
+        return {}
+    entries = raw.get("entries")
+    if not isinstance(entries, Mapping):
+        return {}
+    return {str(k): dict(v) for k, v in entries.items() if isinstance(v, Mapping)}
+
+
+def _write_cli_probe_disk_entry(
+    path: Path,
+    *,
+    disk_key: str,
+    invoked_binary: str,
+    resolved_binary: str,
+    mtime_ns: int,
+    cmd_args: tuple[str, ...],
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    cached_at: float,
+    ttl_secs: float,
+    env_scope: str = "",
+) -> None:
+    """Atomically merge and persist one probe cache entry under a cross-process file lock."""
+    try:
+        import fcntl as _fcntl
+    except ImportError:
+        _fcntl = None
+
+    # Avoid persisting oversized stdout/stderr (>64 KiB UTF-8) that could bloat disk cache or
+    # truncate JSON/model lists on a cross-process cache hit; keep oversized streams memory-only.
+    if (
+        len(stdout.encode("utf-8")) > _CLI_PROBE_MAX_STREAM_CHARS
+        or len(stderr.encode("utf-8")) > _CLI_PROBE_MAX_STREAM_CHARS
+    ):
+        return
+
+    def _merge_and_write() -> None:
+        entries = _read_cli_probe_disk_cache(path)
+        pruned: dict[str, dict[str, Any]] = {}
+        for key, entry in entries.items():
+            try:
+                entry_at = float(entry.get("cached_at", 0.0))
+                entry_ttl = float(entry.get("ttl_secs", DEFAULT_CLI_PROBE_CACHE_TTL_SECS))
+            except (TypeError, ValueError):
+                continue
+            if entry_ttl <= 0.0:
+                continue
+            # Keep fresher entries written by a concurrent process that finished later
+            # (entry_at > cached_at) instead of dropping them as negative age.
+            age = cached_at - entry_at
+            if age < entry_ttl:
+                pruned[key] = entry
+        existing = pruned.get(disk_key)
+        if existing is not None:
+            try:
+                existing_at = float(existing.get("cached_at", 0.0))
+            except (TypeError, ValueError):
+                existing_at = -1.0
+            if existing_at > cached_at:
+                _atomic_write_json(path, {
+                    "schema_version": _CLI_PROBE_CACHE_SCHEMA_VERSION,
+                    "entries": pruned,
+                })
+                return
+        pruned[disk_key] = {
+            "invoked_hash": _cli_probe_path_hash(invoked_binary),
+            "binary_hash": _cli_probe_path_hash(resolved_binary),
+            "env_scope": str(env_scope or ""),
+            "mtime_ns": int(mtime_ns),
+            "cmd_args": list(cmd_args),
+            "returncode": int(returncode),
+            "stdout": stdout,
+            "stderr": stderr,
+            "cached_at": float(cached_at),
+            "ttl_secs": float(ttl_secs),
+        }
+        _atomic_write_json(path, {
+            "schema_version": _CLI_PROBE_CACHE_SCHEMA_VERSION,
+            "entries": pruned,
+        })
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.with_name(f"{path.name}.lock")
+        if _fcntl is not None and not lock_path.is_symlink():
+            with lock_path.open("a+", encoding="utf-8") as lock_fh:
+                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
+                try:
+                    _merge_and_write()
+                finally:
+                    _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+        else:
+            _merge_and_write()
+    except OSError:
+        pass
+
+
+def run_cached_cli_probe(
+    binary: str,
+    cmd_args: Sequence[str],
+    *,
+    run_cmd: Callable[..., Any] | None = None,
+    timeout: float = 10.0,
+    env: Mapping[str, str] | None = None,
+    text: bool = False,
+    check: bool | None = None,
+    ttl_secs: float = DEFAULT_CLI_PROBE_CACHE_TTL_SECS,
+    force: bool = False,
+    home: Path | None = None,
+    now: float | None = None,
+    use_cache: bool = True,
+    cache_scope: str = "",
+) -> tuple[int, str, str]:
+    """Run a CLI probe with per-binary single-flight deduplication and TTL disk caching.
+
+    Keyed by ``(invoked_path, resolved_binary_path, file_mtime_ns, tuple(cmd_args), env_scope)``
+    within the active ``$HFLOW_HOME`` cache scope. Only zero-exit probes are persisted to
+    cache; concurrent callers share the single in-flight probe execution.
+    """
+    args_tuple = tuple(str(a) for a in cmd_args)
+    full_cmd = [str(binary), *args_tuple]
+    runner = subprocess.run if run_cmd is None else run_cmd
+
+    def _invoke() -> tuple[int, str, str]:
+        kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "timeout": timeout,
+        }
+        if text:
+            kwargs["text"] = True
+        if check is not None:
+            kwargs["check"] = check
+        if env is not None:
+            kwargs["env"] = env
+        proc = runner(full_cmd, **kwargs)
+        return (
+            int(getattr(proc, "returncode", 1)),
+            _decode_stream(getattr(proc, "stdout", "")),
+            _decode_stream(getattr(proc, "stderr", "")),
+        )
+
+    if not use_cache:
+        return _invoke()
+
+    cache_path = cli_probe_cache_path(home)
+    invoked_binary, resolved_binary, mtime_ns = _cli_probe_binary_identity(binary)
+    env_scope = _cli_probe_env_scope(env, cmd_args=args_tuple, cache_scope=cache_scope)
+    invoked_hash = _cli_probe_path_hash(invoked_binary)
+    binary_hash = _cli_probe_path_hash(resolved_binary)
+    mem_key = (str(cache_path), invoked_binary, resolved_binary, mtime_ns, args_tuple, env_scope)
+    disk_key = _cli_probe_disk_key(
+        invoked_binary, resolved_binary, mtime_ns, args_tuple, env_scope=env_scope,
+    )
+    effective_ttl = max(0.0, float(ttl_secs))
+    current_now = time.time() if now is None else float(now)
+
+    wait_state: dict[str, Any] | None = None
+    leader_state: dict[str, Any] | None = None
+
+    with _CLI_PROBE_LOCK:
+        if not force and effective_ttl > 0.0:
+            mem_entry = _CLI_PROBE_MEM_CACHE.get(mem_key)
+            if mem_entry is not None:
+                cached_at, rc, out, err = mem_entry
+                if 0.0 <= (current_now - cached_at) < effective_ttl:
+                    _mem_cache_put(mem_key, mem_entry)
+                    return rc, out, err
+            disk_entries = _read_cli_probe_disk_cache(cache_path)
+            disk_entry = disk_entries.get(disk_key)
+            if disk_entry is not None:
+                try:
+                    entry_mtime = int(disk_entry.get("mtime_ns", -2))
+                    entry_at = float(disk_entry.get("cached_at", 0.0))
+                    entry_rc = int(disk_entry.get("returncode", 1))
+                except (TypeError, ValueError):
+                    entry_mtime = -2
+                    entry_at = -1.0
+                    entry_rc = 1
+                entry_args = tuple(str(a) for a in (disk_entry.get("cmd_args") or ()))
+                hash_matches = (
+                    (disk_entry.get("invoked_hash") == invoked_hash and disk_entry.get("binary_hash") == binary_hash)
+                    or (disk_entry.get("invoked_path") == invoked_binary and disk_entry.get("binary_path") == resolved_binary)
+                )
+                if (
+                    hash_matches
+                    and str(disk_entry.get("env_scope") or "") == env_scope
+                    and entry_mtime == mtime_ns
+                    and entry_args == args_tuple
+                    and entry_rc == 0
+                    and 0.0 <= (current_now - entry_at) < effective_ttl
+                ):
+                    out = str(disk_entry.get("stdout") or "")
+                    err = str(disk_entry.get("stderr") or "")
+                    _mem_cache_put(mem_key, (entry_at, entry_rc, out, err))
+                    return entry_rc, out, err
+
+        if not force:
+            existing_inflight = _CLI_PROBE_INFLIGHT.get(mem_key)
+            if existing_inflight is not None:
+                wait_state = existing_inflight
+            else:
+                leader_state = {"event": threading.Event(), "result": None, "error": None}
+                _CLI_PROBE_INFLIGHT[mem_key] = leader_state
+
+    if wait_state is not None:
+        wait_state["event"].wait()
+        if wait_state["error"] is not None:
+            raise wait_state["error"]
+        return wait_state["result"]
+
+    result: tuple[int, str, str] | None = None
+    caught: BaseException | None = None
+    try:
+        result = _invoke()
+        rc, out, err = result
+        store_now = time.time() if now is None else float(now)
+        if rc == 0 and effective_ttl > 0.0:
+            with _CLI_PROBE_LOCK:
+                _mem_cache_put(mem_key, (store_now, rc, out, err))
+            _write_cli_probe_disk_entry(
+                cache_path,
+                disk_key=disk_key,
+                invoked_binary=invoked_binary,
+                resolved_binary=resolved_binary,
+                mtime_ns=mtime_ns,
+                cmd_args=args_tuple,
+                returncode=rc,
+                stdout=out,
+                stderr=err,
+                cached_at=store_now,
+                ttl_secs=effective_ttl,
+                env_scope=env_scope,
+            )
+        return result
+    except BaseException as exc:
+        caught = exc
+        raise
+    finally:
+        if leader_state is not None:
+            with _CLI_PROBE_LOCK:
+                if caught is not None:
+                    leader_state["error"] = caught
+                else:
+                    leader_state["result"] = result
+                if _CLI_PROBE_INFLIGHT.get(mem_key) is leader_state:
+                    _CLI_PROBE_INFLIGHT.pop(mem_key, None)
+                leader_state["event"].set()
+
+
 def _exec_cli(
     run_cmd: Callable[..., Any],
     args: list[str],
     *,
     timeout: float,
     env: Mapping[str, str],
+    use_probe_cache: bool = False,
+    force_probe: bool = False,
+    probe_home: Path | None = None,
 ) -> tuple[int, str, str]:
-    proc = run_cmd(
-        args,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+    if not args:
+        return 1, "", "empty command"
+    return run_cached_cli_probe(
+        args[0],
+        args[1:],
+        run_cmd=run_cmd,
         timeout=timeout,
-        check=False,
         env=env,
-    )
-    return int(getattr(proc, "returncode", 1)), _decode_stream(getattr(proc, "stdout", "")), _decode_stream(
-        getattr(proc, "stderr", "")
+        text=True,
+        check=False,
+        force=force_probe,
+        home=probe_home,
+        use_cache=use_probe_cache,
     )
 
 
-def _probe_version(run_cmd: Callable[..., Any], binary: str, *, env: Mapping[str, str]) -> str:
+def _probe_version(
+    run_cmd: Callable[..., Any],
+    binary: str,
+    *,
+    env: Mapping[str, str],
+    use_probe_cache: bool = False,
+    force_probe: bool = False,
+    probe_home: Path | None = None,
+) -> str:
     try:
-        rc, out, err = _exec_cli(run_cmd, [binary, "--version"], timeout=5.0, env=env)
+        rc, out, err = _exec_cli(
+            run_cmd,
+            [binary, "--version"],
+            timeout=5.0,
+            env=env,
+            use_probe_cache=use_probe_cache,
+            force_probe=force_probe,
+            probe_home=probe_home,
+        )
         text = strip_ansi_and_invisibles(out or err).strip()
         if rc == 0 and text:
             return text.splitlines()[0].strip()[:80]
@@ -2846,11 +3230,14 @@ def discover_cli(
     agy_settings_path: Path | str | None = None,
     omp_config_path: Path | str | None = None,
     timeout_secs: float | None = None,
+    use_probe_cache: bool | None = None,
+    force_probe: bool = False,
 ) -> CliCatalogEntry:
     """Discover installed models and native default for a single CLI."""
     host_env = os.environ if env is None else env
     norm_cli = _normalize_cli_name(cli)
     runner = subprocess.run if run_cmd is None else run_cmd
+    effective_probe_cache = (run_cmd is None) if use_probe_cache is None else bool(use_probe_cache)
     resolver = shutil.which if which is None else which
     binary_path = resolver(norm_cli)
     now_iso = utc_now_iso()
@@ -2878,6 +3265,8 @@ def discover_cli(
         agy_settings_path=agy_settings_path,
         omp_config_path=omp_config_path,
         timeout_secs=timeout_secs,
+        use_probe_cache=effective_probe_cache,
+        force_probe=force_probe,
     )
 
 
@@ -2894,13 +3283,22 @@ def _discover_cli_probed(
     agy_settings_path: Path | str | None,
     omp_config_path: Path | str | None,
     timeout_secs: float | None,
+    use_probe_cache: bool = False,
+    force_probe: bool = False,
 ) -> CliCatalogEntry:
     """Run one CLI discovery probe with anti-auto-update env and record whether Cursor dialect was verified."""
     timeout = CLI_DEFAULT_TIMEOUTS.get(norm_cli, 10.0) if timeout_secs is None else float(timeout_secs)
     raw_hflow_home = str(host_env.get("HFLOW_HOME") or "").strip()
     manifest_home = Path(raw_hflow_home).expanduser() if raw_hflow_home else None
     probe_env = _build_discovery_probe_env(norm_cli, host_env, manifest_home=manifest_home)
-    version = _probe_version(runner, binary_path, env=probe_env)
+    version = _probe_version(
+        runner,
+        binary_path,
+        env=probe_env,
+        use_probe_cache=use_probe_cache,
+        force_probe=force_probe,
+        probe_home=manifest_home,
+    )
 
     if norm_cli == "codex":
         models, default_model = discover_codex_config(config_path=codex_config_path, env=host_env)
@@ -2929,7 +3327,15 @@ def _discover_cli_probed(
             unified = False
             dialect_verified = False
             try:
-                help_rc, help_out, help_err = _exec_cli(runner, [binary_path, "--help"], timeout=5.0, env=probe_env)
+                help_rc, help_out, help_err = _exec_cli(
+                    runner,
+                    [binary_path, "--help"],
+                    timeout=5.0,
+                    env=probe_env,
+                    use_probe_cache=use_probe_cache,
+                    force_probe=force_probe,
+                    probe_home=manifest_home,
+                )
                 combined_help = f"{help_out}\n{help_err}".strip()
                 # Empty help matches the legacy detector because it requires no flags.
                 if help_rc == 0 and combined_help:
@@ -2969,7 +3375,15 @@ def _discover_cli_probed(
             except Exception:
                 unified = False
                 dialect_verified = False
-            rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout, env=probe_env)
+            rc, out, err = _exec_cli(
+                runner,
+                [binary_path, "--list-models"],
+                timeout=timeout,
+                env=probe_env,
+                use_probe_cache=use_probe_cache,
+                force_probe=force_probe,
+                probe_home=manifest_home,
+            )
             if rc != 0:
                 return finish(CliCatalogEntry(
                     binary=norm_cli,
@@ -3002,7 +3416,15 @@ def _discover_cli_probed(
             return entry
 
         if norm_cli == "grok":
-            rc, out, err = _exec_cli(runner, [binary_path, "--list-models"], timeout=timeout, env=probe_env)
+            rc, out, err = _exec_cli(
+                runner,
+                [binary_path, "--list-models"],
+                timeout=timeout,
+                env=probe_env,
+                use_probe_cache=use_probe_cache,
+                force_probe=force_probe,
+                probe_home=manifest_home,
+            )
             if rc != 0:
                 return finish(CliCatalogEntry(
                     binary=norm_cli,
@@ -3034,7 +3456,15 @@ def _discover_cli_probed(
             cfg_default = _read_omp_default_model(omp_config_path, env=host_env)
             errors = []
             for model_args in (["models", "--json"], ["models"]):
-                rc, out, err = _exec_cli(runner, [binary_path, *model_args], timeout=timeout, env=probe_env)
+                rc, out, err = _exec_cli(
+                    runner,
+                    [binary_path, *model_args],
+                    timeout=timeout,
+                    env=probe_env,
+                    use_probe_cache=use_probe_cache,
+                    force_probe=force_probe,
+                    probe_home=manifest_home,
+                )
                 models, default_model = parse_omp_models(out) if rc == 0 else ([], "")
                 if models:
                     if not default_model:
@@ -3062,7 +3492,15 @@ def _discover_cli_probed(
 
         if norm_cli == "agy":
             agy_timeout = max(12.0, timeout) if timeout_secs is None else timeout
-            rc, out, err = _exec_cli(runner, [binary_path, "models"], timeout=agy_timeout, env=probe_env)
+            rc, out, err = _exec_cli(
+                runner,
+                [binary_path, "models"],
+                timeout=agy_timeout,
+                env=probe_env,
+                use_probe_cache=use_probe_cache,
+                force_probe=force_probe,
+                probe_home=manifest_home,
+            )
             if rc != 0:
                 return finish(CliCatalogEntry(
                     binary=norm_cli,
@@ -3127,6 +3565,8 @@ def discover_all_clis(
     omp_config_path: Path | str | None = None,
     ttl_secs: int = DEFAULT_CATALOG_TTL_SECS,
     max_workers: int = 6,
+    use_probe_cache: bool | None = None,
+    force_probe: bool = False,
 ) -> CatalogSnapshot:
     """Concurrently discover models across installed CLIs and return a CatalogSnapshot."""
     targets = (
@@ -3149,6 +3589,8 @@ def discover_all_clis(
                     claude_settings_path=claude_settings_path,
                     agy_settings_path=agy_settings_path,
                     omp_config_path=omp_config_path,
+                    use_probe_cache=use_probe_cache,
+                    force_probe=force_probe,
                 ): cli_name
                 for cli_name in targets
             }
@@ -3297,6 +3739,7 @@ def refresh_catalog(
     omp_config_path: Path | str | None = None,
     ttl_secs: int | None = None,
     config: Mapping[str, Any] | None = None,
+    force_probe: bool = True,
 ) -> CatalogSnapshot:
     """Run live CLI discovery, merge with existing catalog on partial refresh, protect OMP domains, and save atomically."""
     cfg = dict(config) if isinstance(config, Mapping) else load_user_config()
@@ -3317,6 +3760,7 @@ def refresh_catalog(
         agy_settings_path=agy_settings_path,
         omp_config_path=omp_config_path,
         ttl_secs=effective_ttl,
+        force_probe=force_probe,
     )
     discovered_cursor = fresh.cli_entry("cursor-agent")
     cursor_dialect_verified = bool(
@@ -7574,6 +8018,7 @@ __all__ = [
     "CLI_DEFAULT_TIMEOUTS",
     "CURSOR_BANNED_PATTERNS",
     "DEFAULT_CATALOG_TTL_SECS",
+    "DEFAULT_CLI_PROBE_CACHE_TTL_SECS",
     "DEFAULT_EFFORT_PREFERENCE",
     "DEFAULT_EXCLUDE_PATTERNS",
     "DEFAULT_RELIABILITY_PRIOR",
@@ -7592,6 +8037,8 @@ __all__ = [
     "SlotRule",
     "canonical_slot",
     "catalog_path",
+    "cli_probe_cache_path",
+    "clear_cli_probe_cache",
     "detect_model_drifts",
     "detect_model_family",
     "diagnose_stack",
@@ -7625,6 +8072,7 @@ __all__ = [
     "register_model_slot_into_config",
     "refresh_catalog",
     "resolve_quota_bucket",
+    "run_cached_cli_probe",
     "save_catalog",
     "suggest_slot_id",
     "stale_catalog_clis",

@@ -293,18 +293,32 @@ def _optional_int(value: Any) -> int | None:
 
 
 _USAGE_TOKEN_FIELDS: dict[str, tuple[str, ...]] = {
-    "input_tokens": ("input_tokens", "prompt_tokens", "inputTokens", "promptTokens"),
-    "output_tokens": ("output_tokens", "completion_tokens", "outputTokens", "completionTokens"),
+    "input_tokens": (
+        "input_tokens", "prompt_tokens", "inputTokens", "promptTokens", "promptTokenCount",
+    ),
+    "output_tokens": (
+        "output_tokens", "completion_tokens", "outputTokens", "completionTokens",
+        "candidatesTokenCount",
+    ),
     "cache_read_tokens": (
         "cache_read_tokens", "cache_read_input_tokens", "cached_input_tokens",
-        "cacheReadTokens", "cachedInputTokens",
+        "cacheReadTokens", "cachedInputTokens", "cachedContentTokenCount",
     ),
     "cache_write_tokens": (
         "cache_write_tokens", "cache_creation_input_tokens", "cacheWriteTokens",
-        "cacheCreationInputTokens",
+        "cacheCreationInputTokens", "cacheCreationTokenCount",
     ),
+    "total_tokens": ("total_tokens", "totalTokens", "totalTokenCount"),
 }
-_USAGE_COST_FIELDS = ("cost_usd", "total_cost_usd", "actual_cost_usd")
+_USAGE_COST_FIELDS = ("cost_usd", "total_cost_usd", "actual_cost_usd", "totalCostUsd")
+# Containers that may hold a usage object. Order is precedence: one node reports
+# one authoritative usage object, so a node carrying several containers is not summed twice.
+_USAGE_CONTAINER_KEYS: tuple[str, ...] = (
+    "total_usage", "usage", "token_usage", "usageMetadata", "usage_metadata",
+    "tokens", "metrics", "stats",
+)
+# Telemetry written from a parsed CLI log. ``absent`` never contributes to sums.
+PARSED_USAGE_SOURCES: tuple[str, ...] = ("cli_json", "cli_text")
 
 
 def _usd_to_micros(value: Any) -> int | None:
@@ -338,19 +352,60 @@ def _usage_from_object(usage: dict[str, Any]) -> dict[str, int | None] | None:
     return parsed
 
 
+def _looks_like_usage_object(node: dict[str, Any]) -> bool:
+    for aliases in (*_USAGE_TOKEN_FIELDS.values(), _USAGE_COST_FIELDS):
+        for name in aliases:
+            if node.get(name) is not None:
+                return True
+    return False
+
+
+def _usage_container(node: dict[str, Any]) -> dict[str, Any] | None:
+    for key in _USAGE_CONTAINER_KEYS:
+        value = node.get(key)
+        if isinstance(value, dict) and _looks_like_usage_object(value):
+            return value
+    return None
+
+
 def _iter_usage_pairs(node: Any, depth: int = 0) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
     if depth > 8:
         return
     if isinstance(node, dict):
-        usage = node.get("usage")
-        if isinstance(usage, dict):
-            yield node, usage
+        container = _usage_container(node)
+        if container is not None:
+            yield node, container
+        elif _looks_like_usage_object(node):
+            # Events such as codex ``turn.completed`` or claude ``result`` can carry
+            # the token counters directly on the event object.
+            yield node, node
         for value in node.values():
             if isinstance(value, (dict, list)):
                 yield from _iter_usage_pairs(value, depth + 1)
     elif isinstance(node, list):
         for item in node:
             yield from _iter_usage_pairs(item, depth + 1)
+
+
+def _is_usage_aggregate(document: Any) -> bool:
+    """A final aggregate line already covers every earlier per-step usage object."""
+    if not isinstance(document, dict):
+        return False
+    if str(document.get("type") or "") == "result":
+        return True
+    return isinstance(document.get("total_usage"), dict)
+
+
+def _root_usage_pairs(document: Any) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Only the document's own usage object: nested per-model copies would double count."""
+    if not isinstance(document, dict):
+        return []
+    container = _usage_container(document)
+    if container is not None:
+        return [(document, container)]
+    if _looks_like_usage_object(document):
+        return [(document, document)]
+    return []
 
 
 def _loads_json_object(text: str) -> Any:
@@ -360,19 +415,9 @@ def _loads_json_object(text: str) -> Any:
         return None
 
 
-def parse_cli_usage_from_jsonl(text: str) -> dict[str, Any]:
-    """Sum public CLI usage objects. Missing usage is recorded as absent, never estimated."""
-    empty = {
-        "input_tokens": None,
-        "output_tokens": None,
-        "cache_read_tokens": None,
-        "cache_write_tokens": None,
-        "cost_usd_micros": None,
-        "usage_source": "absent",
-    }
-    blob = text or ""
+def _json_documents(text: str) -> list[Any]:
     documents: list[Any] = []
-    for line in blob.splitlines():
+    for line in (text or "").splitlines():
         stripped = line.strip()
         if not stripped:
             continue
@@ -380,42 +425,160 @@ def parse_cli_usage_from_jsonl(text: str) -> dict[str, Any]:
         if parsed is not None:
             documents.append(parsed)
     if not documents:
-        whole = _loads_json_object(blob.strip())
+        whole = _loads_json_object((text or "").strip())
         if whole is not None:
             documents.append(whole)
-    totals = {name: 0 for name in (*_USAGE_TOKEN_FIELDS, "cost_usd_micros")}
-    seen: set[int] = set()
-    found = False
-    found_cost = False
-    for document in documents:
-        for parent, usage in _iter_usage_pairs(document):
-            if id(usage) in seen:
-                continue
-            seen.add(id(usage))
-            parsed = _usage_from_object(usage)
-            if parsed is None:
-                continue
-            found = True
-            for name in _USAGE_TOKEN_FIELDS:
-                value = parsed[name]
-                if value is not None:
-                    totals[name] += value
-            cost = parsed["cost_usd_micros"]
-            if cost is None:
-                cost = _usd_to_micros(_first_present(parent, _USAGE_COST_FIELDS))
-            if cost is not None:
-                totals["cost_usd_micros"] += cost
-                found_cost = True
-    if not found:
-        return empty
+    return documents
+
+
+def _empty_usage() -> dict[str, Any]:
+    return _usage_result({}, set(), "absent")
+
+
+def _usage_result(totals: dict[str, int], observed: set[str], source: str) -> dict[str, Any]:
+    """Report only fields the log actually carried; everything else stays ``None``."""
     return {
-        "input_tokens": totals["input_tokens"],
-        "output_tokens": totals["output_tokens"],
-        "cache_read_tokens": totals["cache_read_tokens"],
-        "cache_write_tokens": totals["cache_write_tokens"],
-        "cost_usd_micros": totals["cost_usd_micros"] if found_cost else None,
-        "usage_source": "cli_json",
-    }
+        name: totals[name] if name in observed else None
+        for name in (*_USAGE_TOKEN_FIELDS, "cost_usd_micros")
+    } | {"usage_source": source}
+
+
+def _parse_usage_documents(text: str) -> dict[str, Any] | None:
+    """Sum public CLI usage objects found in JSON output. ``None`` when nothing is present."""
+    documents = _json_documents(text)
+    if not documents:
+        return None
+
+    def collect(docs: list[Any]) -> tuple[dict[str, int], set[str]]:
+        totals = {name: 0 for name in (*_USAGE_TOKEN_FIELDS, "cost_usd_micros")}
+        seen: set[int] = set()
+        observed: set[str] = set()
+        for document in docs:
+            pairs = _root_usage_pairs(document) if _is_usage_aggregate(document) else _iter_usage_pairs(document)
+            for parent, usage in pairs:
+                if id(usage) in seen:
+                    continue
+                seen.add(id(usage))
+                parsed = _usage_from_object(usage)
+                if parsed is None:
+                    continue
+                for name in _USAGE_TOKEN_FIELDS:
+                    value = parsed[name]
+                    if value is not None:
+                        totals[name] += value
+                        observed.add(name)
+                cost = parsed["cost_usd_micros"]
+                if cost is None:
+                    cost = _usd_to_micros(_first_present(parent, _USAGE_COST_FIELDS))
+                if cost is not None:
+                    totals["cost_usd_micros"] += cost
+                    observed.add("cost_usd_micros")
+        return totals, observed
+
+    aggregates = [doc for doc in documents if _is_usage_aggregate(doc)]
+    totals: dict[str, int] | None = None
+    observed: set[str] = set()
+    if aggregates:
+        # Each cumulative aggregate (`type == "result"` or `total_usage`) already reflects the
+        # session total up to that point; summing multiple aggregates would double-count.
+        for candidate_doc in reversed(aggregates):
+            candidate, candidate_observed = collect([candidate_doc])
+            if candidate_observed:
+                totals, observed = candidate, candidate_observed
+                break
+    if totals is None:
+        totals, observed = collect(documents)
+    if not observed:
+        return None
+    return _usage_result(totals, observed, "cli_json")
+
+
+_USAGE_TEXT_TAIL_LINES = 60
+_USAGE_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    # Anchored trailing CLI summary footers only (e.g. codex "tokens used: 12,345",
+    # "Input tokens: 1,200", "Total cost: $0.25", "cost_usd: 0.25"). Requiring
+    # line-anchored or explicit currency/unit cues prevents ordinary prose such as
+    # "Estimated project cost: 300" from being miscounted.
+    ("total_tokens", re.compile(
+        r"(?:^|[\s|•·,;]+)tokens[\s_-]*used\s*[:=]?\s*(?P<value>\d[\d,]*)(?=\s*(?:$|[|•·,;]|(?:input|output|prompt|completion|cache|total|cost)))",
+        re.IGNORECASE | re.MULTILINE,
+    )),
+    ("total_tokens", re.compile(
+        r"(?:^|[\s|•·,;]+)total[\s_-]*tokens\s*[:=]\s*(?P<value>\d[\d,]*)(?=\s*(?:$|[|•·,;]|(?:input|output|prompt|completion|cache|total|cost)))",
+        re.IGNORECASE | re.MULTILINE,
+    )),
+    ("input_tokens", re.compile(
+        r"(?:^|[\s|•·,;]+)(?:input|prompt)[\s_-]*tokens\s*[:=]\s*(?P<value>\d[\d,]*)(?=\s*(?:$|[|•·,;]|(?:input|output|prompt|completion|cache|total|cost)))",
+        re.IGNORECASE | re.MULTILINE,
+    )),
+    ("output_tokens", re.compile(
+        r"(?:^|[\s|•·,;]+)(?:output|completion)[\s_-]*tokens\s*[:=]\s*(?P<value>\d[\d,]*)(?=\s*(?:$|[|•·,;]|(?:input|output|prompt|completion|cache|total|cost)))",
+        re.IGNORECASE | re.MULTILINE,
+    )),
+    ("cache_read_tokens", re.compile(
+        r"(?:^|[\s|•·,;]+)(?:cached|cache[\s_-]*read)[\s_-]*tokens\s*[:=]\s*(?P<value>\d[\d,]*)(?=\s*(?:$|[|•·,;]|(?:input|output|prompt|completion|cache|total|cost)))",
+        re.IGNORECASE | re.MULTILINE,
+    )),
+    ("cache_write_tokens", re.compile(
+        r"(?:^|[\s|•·,;]+)(?:cache[\s_-]*write|cache[\s_-]*creation)[\s_-]*tokens\s*[:=]\s*(?P<value>\d[\d,]*)(?=\s*(?:$|[|•·,;]|(?:input|output|prompt|completion|cache|total|cost)))",
+        re.IGNORECASE | re.MULTILINE,
+    )),
+    ("cost_usd_micros", re.compile(
+        r"(?:^|[\s|•·,;]+)(?:(?:total[\s_-]*)?cost(?:[\s_-]*usd)?\s*[:=]\s*\$\s*(?P<value_dollar>\d+(?:\.\d+)?)"
+        r"|(?:total[\s_-]*)?cost[\s_-]*usd\s*[:=]\s*\$?\s*(?P<value_usd>\d+(?:\.\d+)?)"
+        r"|(?:total[\s_-]*)?cost\s*[:=]\s*(?P<value_suffix>\d+(?:\.\d+)?)\s*USD\b)",
+        re.IGNORECASE | re.MULTILINE,
+    )),
+)
+
+
+def _parse_usage_text(text: str) -> dict[str, Any] | None:
+    """Parse trailing CLI text statistics. Unreported fields stay ``None``; nothing is estimated."""
+    raw_lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not raw_lines:
+        return None
+    # Restrict plain-text scanning to the trailing footer window and drop JSON lines.
+    tail_lines = [ln for ln in raw_lines[-_USAGE_TEXT_TAIL_LINES:] if not ln.startswith("{")]
+    if not tail_lines:
+        return None
+    blob = "\n".join(tail_lines)
+    totals = {name: 0 for name in (*_USAGE_TOKEN_FIELDS, "cost_usd_micros")}
+    observed: set[str] = set()
+    for name, pattern in _USAGE_TEXT_PATTERNS:
+        for match in pattern.finditer(blob):
+            if name == "cost_usd_micros":
+                raw = match.group("value_dollar") or match.group("value_usd") or match.group("value_suffix") or ""
+                value = _usd_to_micros(raw)
+            else:
+                raw = match.group("value")
+                value = _optional_int(raw.replace(",", ""))
+            if value is None:
+                continue
+            totals[name] += value
+            observed.add(name)
+    if not observed:
+        return None
+    return _usage_result(totals, observed, "cli_text")
+
+
+def parse_cli_usage(text: str) -> dict[str, Any]:
+    """Parse token/cost usage from a CLI log: JSON documents first, supplementing missing fields from text."""
+    parsed_json = _parse_usage_documents(text)
+    parsed_text = _parse_usage_text(text)
+    if parsed_json is None:
+        return _empty_usage() if parsed_text is None else parsed_text
+    if parsed_text is None:
+        return parsed_json
+    merged = dict(parsed_json)
+    for key in (*_USAGE_TOKEN_FIELDS, "cost_usd_micros"):
+        if merged.get(key) is None and parsed_text.get(key) is not None:
+            merged[key] = parsed_text[key]
+    return merged
+
+
+def parse_cli_usage_from_jsonl(text: str) -> dict[str, Any]:
+    """Back-compat entry point. CLI logs are JSONL, single JSON, or plain text."""
+    return parse_cli_usage(text)
 
 
 from .model_stack import (
@@ -438,6 +601,121 @@ class LedgerConflictError(LedgerError):
 
 def _json(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+# The events table is the bulk of a ledger database. Oversized free text is kept
+# as a bounded tail; structured control fields always round-trip untouched.
+MAX_EVENT_PAYLOAD_BYTES = 16384
+EVENT_TEXT_TAIL_CHARS = 2048
+_EVENT_TEXT_FLOOR_CHARS = 256
+_EVENT_PROTECTED_FIELDS = frozenset({
+    "run_id", "task_id", "attempt_id", "status", "ok", "passed", "decision",
+    "verdict_id", "subject_sha", "error", "error_fingerprint", "allowed_paths",
+    "verify_commands", "verify_passed", "failure_domain", "checkpoint_id",
+    "next_checkpoint_id", "snapshot_sha", "base_sha", "target_ref",
+})
+
+
+def _shrink_text_tree(
+    node: Any,
+    limit: int,
+    *,
+    truncated: list[bool],
+    list_limit: int | None = None,
+    dict_limit: int | None = None,
+) -> Any:
+    if isinstance(node, str):
+        if len(node) <= limit:
+            return node
+        truncated[0] = True
+        return node[-limit:]
+    if isinstance(node, dict):
+        out: dict[str, Any] = {}
+        extra_keys: list[Any] = []
+        for key, value in node.items():
+            if key in _EVENT_PROTECTED_FIELDS:
+                # Preserve protected control fields (strings, lists, booleans, etc.) untouched.
+                out[key] = value
+            else:
+                extra_keys.append(key)
+        if dict_limit is not None and len(extra_keys) > dict_limit:
+            truncated[0] = True
+            kept_keys = extra_keys[:dict_limit]
+            omitted = len(extra_keys) - len(kept_keys)
+            for key in kept_keys:
+                out[key] = _shrink_text_tree(
+                    node[key], limit, truncated=truncated, list_limit=list_limit, dict_limit=dict_limit,
+                )
+            out["_omitted_keys"] = omitted
+        else:
+            for key in extra_keys:
+                out[key] = _shrink_text_tree(
+                    node[key], limit, truncated=truncated, list_limit=list_limit, dict_limit=dict_limit,
+                )
+        return out
+    if isinstance(node, list):
+        items = node
+        if list_limit is not None and len(items) > list_limit:
+            truncated[0] = True
+            if list_limit <= 0:
+                return [f"... (+{len(items)} omitted)"]
+            head_n = max(1, list_limit // 2)
+            tail_n = max(0, list_limit - head_n)
+            omitted = len(items) - head_n - tail_n
+            tail_part = items[-tail_n:] if tail_n > 0 else []
+            items = [*items[:head_n], f"... (+{omitted} omitted)", *tail_part]
+        return [
+            _shrink_text_tree(item, limit, truncated=truncated, list_limit=list_limit, dict_limit=dict_limit)
+            for item in items
+        ]
+    return node
+
+
+def _encoded_size(data: Any) -> int | None:
+    try:
+        return len(_json(data).encode("utf-8"))
+    except (TypeError, ValueError):
+        return None
+
+
+def shrink_event_payload(payload: dict[str, Any], *, payload_ref: str = "") -> dict[str, Any]:
+    """Bound oversized event payloads while keeping protected control fields intact.
+
+    Triggered when the event carries an on-disk ``payload_ref`` or when the serialized
+    payload exceeds ``MAX_EVENT_PAYLOAD_BYTES``. Long strings keep their tail and
+    oversized non-protected lists/dicts are compacted so final bytes stay bounded.
+    """
+    if not payload:
+        return payload
+    size = _encoded_size(payload)
+    if size is None:
+        return payload
+    if not payload_ref and size <= MAX_EVENT_PAYLOAD_BYTES:
+        return payload
+
+    def _finalize(candidate: Any, did_truncate: bool) -> tuple[Any, int]:
+        out = {**candidate, "truncated": True} if (did_truncate and isinstance(candidate, dict)) else candidate
+        return out, (_encoded_size(out) or 0)
+
+    truncated = [False]
+    limit = EVENT_TEXT_TAIL_CHARS
+    shrunk = _shrink_text_tree(payload, limit, truncated=truncated)
+    final_obj, size = _finalize(shrunk, truncated[0])
+    while size > MAX_EVENT_PAYLOAD_BYTES and limit > _EVENT_TEXT_FLOOR_CHARS:
+        limit //= 2
+        shrunk = _shrink_text_tree(payload, limit, truncated=truncated)
+        final_obj, size = _finalize(shrunk, truncated[0])
+    for list_cap, dict_cap in ((32, None), (12, 32), (4, 12), (2, 4), (0, 0)):
+        if size <= MAX_EVENT_PAYLOAD_BYTES:
+            break
+        shrunk = _shrink_text_tree(
+            payload, min(limit, _EVENT_TEXT_FLOOR_CHARS),
+            truncated=truncated, list_limit=list_cap, dict_limit=dict_cap,
+        )
+        final_obj, size = _finalize(shrunk, truncated[0])
+    if not truncated[0]:
+        return payload
+    return final_obj
 
 
 def _verify_result_json(result: VerifyResult) -> str:
@@ -700,9 +978,10 @@ class Ledger:
         payload: dict[str, Any] | None = None,
         event_id: str | None = None,
     ) -> EventEnvelope:
+        body = shrink_event_payload({} if payload is None else payload, payload_ref=payload_ref)
         event = EventEnvelope(run_id, 0, event_id or new_id("evt"), event_type, utc_now_iso(), actor,
                               task_id, attempt_id, to, subject_sha, in_reply_to, payload_ref,
-                              {} if payload is None else payload)
+                              body)
         with self._write() as db:
             self._require_run(db, run_id)
             existing = db.execute("SELECT envelope FROM events WHERE run_id = ? AND event_id = ?",
@@ -1552,6 +1831,7 @@ class Ledger:
             verify_total = 0
             verify_pass_count = 0
             dur_sum = 0.0
+            dur_count = 0
             w_sum = 0.0
             wy_sum = 0.0
             domain_counts: dict[str, int] = {}
@@ -1573,7 +1853,10 @@ class Ledger:
                     verify_total += 1
                     if vp:
                         verify_pass_count += 1
-                dur_sum += float(row["duration_secs"] or 0.0)
+                dur_val = float(row["duration_secs"] or 0.0)
+                if dur_val > 0.0:
+                    dur_sum += dur_val
+                    dur_count += 1
                 age_days = max(0.0, (current - float(row["recorded_at"])) / 86400.0)
                 weight = 0.5 ** (age_days / half_life_days)
                 outcome = 1.0 if (ok and vp != 0) else (0.5 if ok else 0.0)
@@ -1584,7 +1867,7 @@ class Ledger:
                 dom = str(row["failure_domain"] or "").strip()
                 if dom:
                     domain_counts[dom] = domain_counts.get(dom, 0) + 1
-                if str(row["usage_source"] or "") == "cli_json":
+                if str(row["usage_source"] or "") in PARSED_USAGE_SOURCES:
                     parsed_usage_samples += 1
                     for name in token_sums:
                         value = row[name]
@@ -1604,7 +1887,7 @@ class Ledger:
                 verify_total=verify_total,
                 verify_pass_count=verify_pass_count,
                 recent_failures=recent_failures,
-                avg_duration_secs=round(dur_sum / total, 2) if total else 0.0,
+                avg_duration_secs=round(dur_sum / dur_count, 2) if dur_count else 0.0,
                 reliability=round(reliability, 4),
                 degraded=degraded,
                 top_failure_domain=top_domain,
@@ -1623,7 +1906,7 @@ class Ledger:
         row = self._one(
             """SELECT COUNT(cost_usd_micros) AS samples, COALESCE(SUM(cost_usd_micros), 0) AS micros
                FROM runner_telemetry
-               WHERE run_id = ? AND usage_source = 'cli_json' AND cost_usd_micros IS NOT NULL""",
+               WHERE run_id = ? AND usage_source IN ('cli_json', 'cli_text') AND cost_usd_micros IS NOT NULL""",
             (str(run_id),),
         )
         if row is None or int(row["samples"] or 0) == 0:

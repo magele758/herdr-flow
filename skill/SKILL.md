@@ -50,7 +50,7 @@ description: >-
 | L2 共享记忆 | DAG 任务板管理依赖，写范围 Claim 防冲突；`Next` 保存接力状态；带 SHA-256 的 Manifest 描述产物；Verdict 绑定冻结的 `subject_sha`，用于可追溯验收。 |
 | L3 运行资源 | Runner/主机探针、配额与故障域退避；本机 Herdr 与远端 SSH/tmux 共用调度约束。验收以测试和评审证据为准，启动或就绪信号只用来追踪进度。 |
 
-`HFLOW_WORKER=1` 时，仅在简报要求时使用下列数据面。自动绑定自身 `HFLOW_RUN_ID` / `HFLOW_TASK_ID` / `HFLOW_ATTEMPT_ID`，严禁伪造身份或跨 run 操作；缺绑定就停下报告。对非 `simple` 复杂度的任务，`hflow` 会按目标 CLI（`codex` / `claude` / `agy` / `cursor-agent` / `grok` / `omp`）自动注入 `[内部多 Agent 并行协作指令]`，引导 Worker 在跨文件调研、多模块实现或只读深审时主动开启宿主原生多 Agent / subagent 并行提效（可用 `HFLOW_INTERNAL_MULTI_AGENT=0` 关闭），但严禁递归派发 Herdr Flow；简报另有禁令时从严。全速 Turbo 档（见第 4 节）会把该注入升级为 **4–8** 路全开，并覆盖 `simple` 任务与全深度审计。
+`HFLOW_WORKER=1` 时，仅在简报要求时使用下列数据面。自动绑定自身 `HFLOW_RUN_ID` / `HFLOW_TASK_ID` / `HFLOW_ATTEMPT_ID`，严禁伪造身份或跨 run 操作；缺绑定就停下报告。对非 `simple` 复杂度的任务，`hflow` 会按目标 CLI（`codex` / `claude` / `agy` / `cursor-agent` / `grok` / `omp`）自动注入 `[内部多 Agent 并行协作指令]`，引导 Worker 在跨文件调研、多模块实现或只读深审时主动开启宿主原生多 Agent / subagent 并行提效（可用 `HFLOW_INTERNAL_MULTI_AGENT=0` 关闭），但严禁递归派发 Herdr Flow；简报另有禁令时从严。全速 Turbo 档（见第 4 节）会按复杂度与角色自适应调控（`simple` 0–2、`medium` 2–4、`complex` 3–4 / 最高 4–8，只读审计员限制 0–2 避免 900s 超时）。
 
 - **受控数据面**：`hflow mention`、`hflow note add`、`hflow note next`、`hflow wait --for ...`、`hflow artifact add`、`hflow artifact list`、`hflow verdict submit`、`hflow verdict show`、`hflow board show`、`hflow status`。
 - **禁用控制面**：`spawn`、`run`、`race`、`relay`、`pair`、`decompose`、`audit`、`retry`、`fix`、`merge`、`close`、`closeout`、`deliver`、`sync-nodes`、`nodes`、`doctor`、`cursor-models`、`tail`、`verify`、`switch`、`resume`、`graph`、`watch`、`ui`、`models`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`prune`、`agy-switch`、`executors`、`compute`、`stop`、`sound`。
@@ -107,7 +107,7 @@ hflow audit --spec-file audit.json
 
 ### QA 与收尾
 
-主控先看 diff、允许路径和失败日志，再跑硬验收及匹配的仓库规则（`hflow rules check --repo <path> --stage closeout|release`）。同时汇总各子 Worker 通过 `note` / `mention` / `verdict` 回传的待人工决策项，去重后如需提问，由主控在自身可续跑会话线程合并发送一条 Plannotator Inbox `:::question` 决策卡，避免子 Worker 产生无法恢复的死线程。按风险使用独立审计和有界返修，默认最多 10 轮；QA 支持分数平台期检测（`plateau_delta=0.05`、`plateau_switch_rounds=2`、`plateau_abort_rounds=3`）：停滞达 `plateau_switch_rounds` 触发 `switch_runner`，达 `plateau_abort_rounds` 以 `abort_plateau`（`qa_score_plateau`）提前熔断；第 `4`/`7` 轮及连续 4 轮同错的队形升级也携带 `next_runner`，编排器经 `_pick_failover_runner` 在建议 Runner 缺失/耗尽/无效/同主或 `escalate_formation` 时切换至健康备选。持续同错则重新评估 Runner 或队形，仍有阻断项就保留现场。QA 修复器（`role="qa_fix"`）会自动跳过内部多 Agent 扇出与全仓 `verify_command` / 收尾 `repo_rules` 重复注入，直接原地修复缺陷并仅运行最小定向单测，随后由外层 QA 统一执行全量验收与独立审计。
+主控先看 diff、允许路径和失败日志，再跑硬验收及匹配的仓库规则（`hflow rules check --repo <path> --stage closeout|release`）。同时汇总各子 Worker 通过 `note` / `mention` / `verdict` 回传的待人工决策项，去重后如需提问，由主控在自身可续跑会话线程合并发送一条 Plannotator Inbox `:::question` 决策卡，避免子 Worker 产生无法恢复的死线程。按风险使用独立审计和带硬上限的有界返修（`max_fix_rounds` 默认 2 轮、QA 内钳制 1–10 绝不无上限；审计仅 P0 缺陷阻断，显式 P1/P2 为非阻断建议；连续 2 轮分数/缺陷不收敛以 `qa_non_convergence` 早停汇总；第 2 轮起采用增量 Diff + 上轮缺陷清单定点复核）；QA 同时支持分数平台期检测（`plateau_delta=0.05`、`plateau_switch_rounds=2`、`plateau_abort_rounds=3`）：停滞达 `plateau_switch_rounds` 触发 `switch_runner`，达 `plateau_abort_rounds` 以 `abort_plateau`（`qa_score_plateau`）提前熔断；第 `4`/`7` 轮及连续 4 轮同错的队形升级也携带 `next_runner`，编排器经 `_pick_failover_runner` 在建议 Runner 缺失/耗尽/无效/同主或 `escalate_formation` 时切换至健康备选。持续同错则重新评估 Runner 或队形，仍有阻断项就保留现场。QA 修复器（`role="qa_fix"`）会自动跳过内部多 Agent 扇出与全仓 `verify_command` / 收尾 `repo_rules` 重复注入，直接原地修复缺陷并仅运行最小定向单测，随后由外层 QA 统一执行全量验收与独立审计。
 
 用户可见功能、CLI 命令或 flag、队形或配置项一旦新增或变更，须在 closeout/交付前同步更新仓库 README（双语并存时同时更新 `README.md` 与 `README.zh-CN.md`），确保其中的 CLI、功能与数量描述与已交付代码一致。变更 SQLite 表（`src/hflow/ledger.py`）、打包模块清单（`scripts/build.py` 的 `MODULES`）或 `mods/` 下的 Herdr Mod 时，同样须在 closeout/交付前同步 `README.md` 与 `README.zh-CN.md` 中的表名、模块数与 Mod 路径及数量。
 
@@ -209,12 +209,12 @@ Turbo 相对均衡档只做增量，不改既有拆片口径（`decompose` 仍�
 - 本机并发上限放开到 **64**（`1–64`），Turbo 默认本机并发 **32**（`turbo.local_max_concurrent`，可在 1–64 内配置）。均衡档默认 **16** 的口径保持不变。
 - 并行健康探针、并行 worktree 建树水合（`parallel_worktree_prep`，默认开）、并行赛马的验证与审计，以及并行 QA（`parallel_qa`，默认开：verify 与 audit 一起跑）。
 - worktree 模式下，符合条件的失败分片默认 **2** 路异构竞速修补（`speculative_repair` 默认开，`speculative_repair_runners` 默认 2，可配 2–4）。实际路数受并发槽位和符合条件的模型族数量限制。赛马默认候选数为 **5**（可配 `2–64`）。
-- **Quality-First Gates**：配额桶铺开按槽位生效档位（`model_stack.tiers` 优先级 `high` > `mid` > `low` 高于 `slots.<slot>.tier`）保持档位顺序（`high → mid → low → other`），低档不会插到高/中档前面；非显式指定的降级 Runner 会排在健康 Runner 之后（Turbo 下与健康池分别交错铺桶，质量准入中同档位也排在健康 Runner 之后），避免降级槽位插队抢占健康候选。赛马与投机修补默认排除 `low` 档，以及可靠度 `< 0.65`（`n >= 3`）的 Runner；显式 runners 可覆盖，候选不足时优雅回退。默认修补模式 `quality_gated`：异构严格审计，仅当通过、0 缺陷且分数 `>= 0.85` 时提前胜出并取消兄弟，否则留到全部结束后选最高分；同时发出 `speculative.audited` 与 `speculative.rejected`。`best_of_all` 等全部修补候选结束再合入最高分。赛马与修补最低质量分为 `0.70`（`min_race_quality_score`）。分片 `required_checks` 为空时回退到 `verify_command`。失败 Runner 属于低档或不可靠时换成更强模型。`hflow config set-profile` 另接受 `--speculative-repair-mode`、`--speculative-repair-min-score`、`--min-race-quality-score`、`--min-quality-reliability`。
-- Worker 内部原生多 Agent 升级为 **4–8** 路全开，含 `simple` 任务与全深度审计，不再只覆盖非 `simple`。`HFLOW_INTERNAL_MULTI_AGENT=0` 仍可关闭注入。严禁递归派发 Herdr Flow。
+- **Quality-First Gates**：配额桶铺开按槽位生效档位（`model_stack.tiers` 优先级 `high` > `mid` > `low` 高于 `slots.<slot>.tier`）保持档位顺序（`high → mid → low → other`），低档不会插到高/中档前面；非显式指定的降级 Runner 会排在健康 Runner 之后（Turbo 下与健康池分别交错铺桶，质量准入中同档位也排在健康 Runner 之后），避免降级槽位插队抢占健康候选。赛马与投机修补默认排除 `low` 档，以及可靠度 `< 0.65`（`n >= 3`）的 Runner；显式 runners 可覆盖，候选不足时优雅回退。默认修补模式 `quality_gated`：异构**分片隔离**严格审计（仅对照当前分片 `shard_base..HEAD` 差异与分片契约审查，不因未合入的兄弟分片误驳），仅当通过、0 缺陷且分数 `>= 0.85` 时提前胜出并取消兄弟，否则留到全部结束后选最高分；同时发出 `speculative.audited` 与 `speculative.rejected`。`best_of_all` 等全部修补候选结束再合入最高分。赛马与修补最低质量分为 `0.70`（`min_race_quality_score`）。分片 `required_checks` 为空时回退到 `verify_command`。失败 Runner 属于低档或不可靠时换成更强模型。`hflow config set-profile` 另接受 `--speculative-repair-mode`、`--speculative-repair-min-score`、`--min-race-quality-score`、`--min-quality-reliability`。
+- Worker 内部原生多 Agent 按复杂度与角色自适应调控（`simple` 0–2、`medium` 2–4、`complex` 3–4 / 最高 4–8，只读审计员限制 0–2 避免 900s 超时）。`HFLOW_INTERNAL_MULTI_AGENT=0` 仍可关闭注入。严禁递归派发 Herdr Flow。
 
 硬边界（配置无法关掉）：
 
-- `local_only` 恒为真。Turbo 严格本地执行，不会自动把任务溢出到远端 SSH 主机；只有该次调用显式传入 `--host` 时才跨机。该护栏仅约束 coding-agent 派发；显式启用 `compute_pool`（或通过 `HFLOW_VERIFY_HOST` / `hflow verify --host` / `--ui-host`）仍可将重型验证、分片测试与 UI 录屏采集卸载到远端计算节点，同时保持 AI CLI 与凭据留在本地。
+- `local_only` 恒为真（且 `balanced` 默认同样留在本机，除非显式传非本机 `--host` 或启用 `fleet.allow_remote_spillover=true`）。Turbo 严格本地执行，不会自动把任务溢出到远端 SSH 主机；只有该次调用显式传入 `--host` 时才跨机。该护栏仅约束 coding-agent 派发；显式启用 `compute_pool`（或通过 `HFLOW_VERIFY_HOST` / `hflow verify --host` / `--ui-host`）仍可将重型验证、分片测试与 UI 录屏采集卸载到远端计算节点，同时保持 AI CLI 与凭据留在本地。
 - `allow_fast_models` 恒为假。Turbo 绝不启用 `*-fast` / `build-fast` 模型（non-fast 硬护栏）。
 
 ## 5. 手工 `spawn`：v1 兼容闭环

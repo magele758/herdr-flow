@@ -2904,3 +2904,581 @@ class StaleCatalogRefreshWiringTests(ResourceTestCase):
             self.assertFalse(inside._stack()._auto_refresh_stale)
 
 
+class VerifyCacheCanonicalRepoKeyTests(ResourceTestCase):
+    def _git(self, repo: Path, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        return proc.stdout.strip()
+
+    def _init_repo(self, repo: Path) -> str:
+        repo.mkdir(parents=True, exist_ok=True)
+        self._git(repo, "init", "-q")
+        self._git(repo, "config", "user.email", "test@example.com")
+        self._git(repo, "config", "user.name", "Test")
+        (repo / "README").write_text("hello\n", encoding="utf-8")
+        (repo / "pkg").mkdir()
+        (repo / "pkg" / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+        self._git(repo, "add", ".")
+        self._git(repo, "commit", "-qm", "init")
+        return self._git(repo, "rev-parse", "HEAD")
+
+    def test_same_repo_worktree_and_audit_clone_share_cwd_key_and_hit_verify_cache(self):
+        from hflow.ledger import Ledger
+        from hflow.resources import canonical_verify_repo_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main_repo = root / "main-repo"
+            other_repo = root / "other-repo"
+            non_git = root / "plain-dir"
+            non_git.mkdir()
+            sha = self._init_repo(main_repo)
+            self._init_repo(other_repo)
+
+            worktree = root / "hflow-wt" / "worktree"
+            worktree.parent.mkdir(parents=True, exist_ok=True)
+            self._git(main_repo, "worktree", "add", "-q", str(worktree))
+
+            audit_from_main = root / "hflow-audit-1" / "subject"
+            subprocess.run(["git", "clone", "-q", str(main_repo), str(audit_from_main)], check=True)
+            audit_from_wt = root / "hflow-audit-2" / "subject"
+            subprocess.run(["git", "clone", "-q", str(worktree), str(audit_from_wt)], check=True)
+
+            # 1) Without remote.origin.url on main_repo, main + worktree + audit clones all match.
+            main_key = canonical_verify_repo_key(str(main_repo))
+            self.assertEqual(canonical_verify_repo_key(str(worktree)), main_key)
+            self.assertEqual(canonical_verify_repo_key(str(audit_from_main)), main_key)
+            self.assertEqual(canonical_verify_repo_key(str(audit_from_wt)), main_key)
+            self.assertEqual(_verify_cache_cwd_key(str(worktree)), _verify_cache_cwd_key(str(main_repo)))
+            self.assertEqual(_verify_cache_cwd_key(str(audit_from_main)), _verify_cache_cwd_key(str(main_repo)))
+            self.assertEqual(_verify_cache_cwd_key(str(audit_from_wt)), _verify_cache_cwd_key(str(main_repo)))
+
+            # Subdirectories match across worktree & clones but never collide with repo root.
+            pkg_key = canonical_verify_repo_key(str(main_repo / "pkg"))
+            self.assertNotEqual(pkg_key, main_key)
+            self.assertEqual(canonical_verify_repo_key(str(worktree / "pkg")), pkg_key)
+            self.assertEqual(canonical_verify_repo_key(str(audit_from_main / "pkg")), pkg_key)
+            self.assertEqual(canonical_verify_repo_key(str(audit_from_wt / "pkg")), pkg_key)
+            self.assertNotEqual(
+                _verify_cache_cwd_key(str(main_repo / "pkg")),
+                _verify_cache_cwd_key(str(main_repo)),
+            )
+
+            # Distinct repo with identical file tree gets a distinct key.
+            self.assertNotEqual(
+                _verify_cache_cwd_key(str(other_repo)),
+                _verify_cache_cwd_key(str(main_repo)),
+            )
+
+            # Non-git directory falls back cleanly to resolved path.
+            self.assertEqual(canonical_verify_repo_key(str(non_git)), str(non_git.resolve()))
+
+            # 2) With credentialed remote.origin.url, credentials are stripped and SCP/HTTPS unify.
+            cred_url = "https://" + "alice:" + "tok12345" + "@example.test/Acme/App.git"
+            scp_url = "git@" + "example.test:Acme/App.git"
+            self._git(main_repo, "remote", "add", "origin", cred_url)
+            remote_main_key = canonical_verify_repo_key(str(main_repo))
+            self.assertNotIn("tok12345", remote_main_key)
+            self.assertNotIn("alice:", remote_main_key)
+            self.assertEqual(canonical_verify_repo_key(str(worktree)), remote_main_key)
+            self.assertEqual(canonical_verify_repo_key(str(audit_from_main)), remote_main_key)
+            self.assertEqual(canonical_verify_repo_key(str(audit_from_wt)), remote_main_key)
+
+            ssh_clone = root / "ssh-clone"
+            subprocess.run(["git", "clone", "-q", str(main_repo), str(ssh_clone)], check=True)
+            self._git(ssh_clone, "remote", "set-url", "origin", scp_url)
+            self.assertEqual(canonical_verify_repo_key(str(ssh_clone)), remote_main_key)
+
+            # 3) End-to-end verify_cache hit from worktree -> audit clone, and miss on subdir / other repo.
+            ledger = Ledger(root / "ledger.db")
+            resources = ResourceManager(ledger)
+            shell_calls: list[str] = []
+            original_run = subprocess.run
+
+            def fake_run(argv, *args, **kwargs):
+                if argv and argv[0] == "git":
+                    return original_run(argv, *args, **kwargs)
+                shell_calls.append(kwargs.get("cwd", ""))
+                return subprocess.CompletedProcess(argv, 0, b"ok\n")
+
+            with patch("hflow.resources.subprocess.run", side_effect=fake_run):
+                first = resources.run_verification("pytest -q", str(worktree), subject_sha=sha)
+                second = resources.run_verification("pytest -q", str(audit_from_wt), subject_sha=sha)
+                third = resources.run_verification("pytest -q", str(audit_from_main / "pkg"), subject_sha=sha)
+                fourth = resources.run_verification("pytest -q", str(worktree / "pkg"), subject_sha=sha)
+                fifth = resources.run_verification("pytest -q", str(other_repo), subject_sha=sha)
+
+            self.assertTrue(first.passed and not first.cached)
+            self.assertTrue(second.passed and second.cached)
+            self.assertTrue(third.passed and not third.cached)
+            self.assertTrue(fourth.passed and fourth.cached)
+            self.assertTrue(fifth.passed and not fifth.cached)
+            self.assertEqual(len(shell_calls), 3)
+
+            # 4) file:// origin, relative local origin from subdir, bare .git origin, and local cycle A <-> B.
+            bare_repo = root / "mirror.git"
+            subprocess.run(["git", "clone", "--bare", "-q", str(main_repo), str(bare_repo)], check=True)
+            file_clone = root / "file-clone"
+            subprocess.run(["git", "clone", "-q", f"file://{main_repo}", str(file_clone)], check=True)
+            rel_clone = root / "rel-clone"
+            subprocess.run(["git", "clone", "-q", str(main_repo), str(rel_clone)], check=True)
+            self._git(rel_clone, "remote", "set-url", "origin", "../main-repo")
+            bare_clone = root / "bare-clone"
+            subprocess.run(["git", "clone", "-q", str(bare_repo), str(bare_clone)], check=True)
+            self.assertEqual(canonical_verify_repo_key(str(file_clone)), remote_main_key)
+            main_repo_id, main_prefix = json.loads(remote_main_key)
+            self.assertEqual(main_prefix, "")
+            self.assertEqual(
+                json.loads(canonical_verify_repo_key(str(rel_clone / "pkg"))),
+                [main_repo_id, "pkg"],
+            )
+            self.assertEqual(canonical_verify_repo_key(str(bare_clone)), remote_main_key)
+
+            # Distinct subdirectories differing only by leading space must never collide.
+            leading_dir = main_repo / " leading"
+            plain_dir = main_repo / "leading"
+            leading_dir.mkdir(exist_ok=True)
+            plain_dir.mkdir(exist_ok=True)
+            self.assertNotEqual(
+                canonical_verify_repo_key(str(leading_dir)),
+                canonical_verify_repo_key(str(plain_dir)),
+            )
+
+            # Initializing a nested Git repository inside a previously cached subdir must invalidate cache.
+            nested_sub = main_repo / "nested-child"
+            nested_sub.mkdir(exist_ok=True)
+            before_nested = canonical_verify_repo_key(str(nested_sub))
+            self.assertEqual(json.loads(before_nested), [main_repo_id, "nested-child"])
+            self._init_repo(nested_sub)
+            after_nested = canonical_verify_repo_key(str(nested_sub))
+            self.assertNotEqual(after_nested, before_nested)
+            self.assertEqual(json.loads(after_nested)[1], "")
+
+            # Local origin cycle A <-> B without upstream remote still canonicalizes identically.
+            cyc_a = root / "cyc-a"
+            cyc_b = root / "cyc-b"
+            self._init_repo(cyc_a)
+            self._init_repo(cyc_b)
+            self._git(cyc_a, "remote", "add", "origin", str(cyc_b))
+            self._git(cyc_b, "remote", "add", "origin", str(cyc_a))
+            self.assertEqual(canonical_verify_repo_key(str(cyc_a)), canonical_verify_repo_key(str(cyc_b)))
+
+            # GIT_DIR in environment must not hijack unrelated non-git or target repos.
+            with patch.dict(os.environ, {"GIT_DIR": str(main_repo / ".git")}):
+                self.assertEqual(canonical_verify_repo_key(str(non_git)), str(non_git.resolve()))
+                self.assertNotEqual(canonical_verify_repo_key(str(other_repo)), remote_main_key)
+
+
+class CliProbeDedupAndCacheTests(ResourceTestCase):
+    def test_five_cursor_slots_deduplicate_help_and_list_models_concurrent_and_disk_cache(self):
+        import threading
+        import time as pytime
+        from hflow import model_stack
+
+        fake_bin = Path(os.environ["HFLOW_HOME"]) / "bin" / "cursor-agent"
+        fake_bin.parent.mkdir(parents=True, exist_ok=True)
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+
+        slots = ("cursor-high", "cursor-mid", "cursor-sonnet", "cursor-low", "cursor-glm")
+        models = sorted({v1_driver.resolve_cursor_model(slot, unified=False) for slot in slots})
+        help_payload = b"--print --trust --approve-mcps --mode --force --sandbox --model\n"
+        models_payload = (
+            "Available models:\n" + "\n".join(f"  - {m}" for m in models) + "\n"
+        ).encode("utf-8")
+
+        calls_lock = threading.Lock()
+        calls: list[tuple[str, ...]] = []
+
+        def fake_run(argv, *args, **kwargs):
+            # Small sleep exercises single-flight waiting across concurrent healthy_runners threads.
+            pytime.sleep(0.02)
+            with calls_lock:
+                calls.append(tuple(argv))
+            if "--help" in argv:
+                return subprocess.CompletedProcess(argv, 0, help_payload, b"")
+            if "--list-models" in argv:
+                return subprocess.CompletedProcess(argv, 0, models_payload, b"")
+            return subprocess.CompletedProcess(argv, 1, b"", b"unexpected")
+
+        with patch("hflow.resources.shutil.which", return_value=str(fake_bin)), \
+                patch("hflow.resources.subprocess.run", side_effect=fake_run):
+            healthy = self.resources.healthy_runners(list(slots))
+            self.assertEqual(len(healthy), 5)
+            help_calls = [c for c in calls if c[-1] == "--help"]
+            list_calls = [c for c in calls if c[-1] == "--list-models"]
+            self.assertEqual(len(help_calls), 1)
+            self.assertEqual(len(list_calls), 1)
+
+            cache_file = model_stack.cli_probe_cache_path()
+            self.assertTrue(cache_file.is_file())
+
+            # Simulate cold process: clear in-memory cache and use a fresh ResourceManager + Ledger.
+            model_stack.clear_cli_probe_cache(memory_only=True)
+            fresh_rm = ResourceManager(FakeLedger())
+            healthy_cold = fresh_rm.healthy_runners(list(slots))
+            self.assertEqual(len(healthy_cold), 5)
+            self.assertEqual(len(calls), 2, "Disk TTL cache should avoid re-spawning subprocesses")
+
+            # Binary mtime change invalidates both memory and disk caches.
+            st = fake_bin.stat()
+            os.utime(fake_bin, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+            fresh_rm2 = ResourceManager(FakeLedger())
+            healthy_updated = fresh_rm2.healthy_runners(list(slots))
+            self.assertEqual(len(healthy_updated), 5)
+            self.assertEqual(len(calls), 4)
+
+            # force=True bypasses cache and re-probes immediately.
+            forced = fresh_rm2.probe_runner_health("cursor-mid", force=True)
+            self.assertTrue(forced.is_usable())
+            self.assertEqual(len(calls), 6)
+
+    def test_cross_module_probe_cache_shared_across_symlinked_hflow_home(self):
+        from hflow import model_stack
+
+        real_home = Path(os.environ["HFLOW_HOME"]) / "real-home"
+        real_home.mkdir(parents=True, exist_ok=True)
+        link_home = Path(os.environ["HFLOW_HOME"]) / "link-home"
+        link_home.symlink_to(real_home)
+
+        fake_bin = real_home / "bin" / "cursor-agent"
+        fake_bin.parent.mkdir(parents=True, exist_ok=True)
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+
+        model_id = v1_driver.resolve_cursor_model("cursor-mid", unified=False)
+        help_text = "--print --trust --approve-mcps --mode --force --sandbox --model\n"
+        models_text = f"Available models:\n  - {model_id} (default)\n"
+        calls: list[tuple[str, ...]] = []
+
+        def fake_run(argv, *args, **kwargs):
+            calls.append(tuple(argv))
+            if "--version" in argv:
+                return subprocess.CompletedProcess(argv, 0, "cursor-agent 1.0.0\n", "")
+            if "--help" in argv:
+                return subprocess.CompletedProcess(argv, 0, help_text, "")
+            if "--list-models" in argv:
+                return subprocess.CompletedProcess(argv, 0, models_text, "")
+            return subprocess.CompletedProcess(argv, 1, "", "unexpected")
+
+        probe_env = {
+            "HOME": str(real_home),
+            "HFLOW_HOME": str(link_home),
+            "XDG_CONFIG_HOME": "",
+        }
+        with patch.dict(os.environ, probe_env), \
+                patch("hflow.model_stack.subprocess.run", side_effect=fake_run), \
+                patch("hflow.resources.shutil.which", return_value=str(fake_bin)), \
+                patch("hflow.resources.subprocess.run", side_effect=fake_run):
+            entry = model_stack.discover_cli(
+                "cursor-agent",
+                which=lambda _: str(fake_bin),
+                env=dict(os.environ),
+            )
+            self.assertTrue(entry.ok)
+            self.assertEqual(len(calls), 3)
+
+            rm = ResourceManager(
+                FakeLedger(),
+                model_stack_instance=model_stack.ModelStack(
+                    env={**os.environ, "HOME": str(real_home), "HFLOW_HOME": str(real_home)},
+                    auto_refresh_stale=False,
+                ),
+            )
+            health = rm.probe_runner_health("cursor-mid")
+            self.assertTrue(health.is_usable(), health.reason)
+            # Reused both --help and --list-models from discover_cli via canonicalized cache path.
+            self.assertEqual(len(calls), 3)
+
+            # Different account HOME isolates --list-models cache entries (prevents cross-account pollution).
+            alt_home = real_home / "alt-account"
+            alt_home.mkdir(exist_ok=True)
+            entry_alt = model_stack.discover_cli(
+                "cursor-agent",
+                which=lambda _: str(fake_bin),
+                env={**os.environ, "HOME": str(alt_home), "HFLOW_HOME": str(link_home)},
+            )
+            self.assertTrue(entry_alt.ok)
+            # --help and --version stay cached (pure binary probes), only --list-models re-runs for alt HOME.
+            self.assertEqual(len(calls), 4)
+
+
+class QuotaFalsePositiveAndCooldownTests(ResourceTestCase):
+    def test_quota_detection_skips_handoff_prompts_blockquotes_and_quoted_literals(self):
+        from hflow.contracts import DEFAULT_QUOTA_EXHAUSTED_BACKOFF_SECS
+        from hflow.resources import detect_quota_exhausted, is_quota_exhausted
+
+        false_positives = [
+            "[Failover Handoff #1] Previous runner `cursor-high` stopped due to quota exhaustion (usage balance exhausted). Continue.",
+            "❯ [Failover Handoff #1] Previous runner `cursor-high` stopped due to quota exhaustion (usage balance exhausted).",
+            "[Failover Handoff #2] Previous runner `cursor-high` stopped due to quota\nexhaustion (You've reached your monthly usage limit). You are taking over.",
+            "[Quota Failover Handoff] Previous runner 'cursor-mid' exhausted quota: credit balance is too low.\nContinue the same task in the existing worktree.",
+            "# Briefing: w1-resources-probes-cache (shard · decompose)\n- **run_id**: `run-1`\n## 目标说明\n1. 彻底杜绝把含 usage balance exhausted 的提示词误判为真实 CLI 额度耗尽\n   * 也要忽略 credit balance is too low 样例\n## 背景与问题\n这里记录了 quota_exhausted 背景",
+            "Task: harden quota detector against usage balance exhausted false positives",
+            "> Error: credit balance is too low",
+            "  > > usage balance exhausted",
+            '任务正文含 "usage balance exhausted" 字样不应触发熔断',
+            "提示词包含 'credit balance is too low' 字符串字面量",
+            "The CLI printed 'You've hit your usage limit' in the doc example",
+            "说明文档包含 `usage balance exhausted` 与 `insufficient_quota`",
+            "中文引号「usage balance exhausted」和“额度已用完”",
+            'assert detect_quota_exhausted("usage balance exhausted") is None',
+            'expect(result.error).not.toMatch("credit balance is too low")',
+            'pattern = r"usage balance exhausted"',
+            'quota_regex = re.compile("insufficient_quota")',
+        ]
+        for sample in false_positives:
+            with self.subTest(false_positive=sample):
+                self.assertIsNone(detect_quota_exhausted(sample))
+                self.assertFalse(is_quota_exhausted(sample))
+
+        real_errors = [
+            "Error: usage balance exhausted",
+            "APIError: credit balance is too low",
+            'Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low"}}',
+            "anthropic.BadRequestError: Error code: 400 - {'type': 'error', 'error': {'message': 'Your credit balance is too low'}}",
+            'Error: rpc error: code = ResourceExhausted desc = "You have exhausted your capacity on this model."',
+            "Error: Unusual usage pattern detected — quota exhausted",
+            "You've hit your usage limit. We're sorry.",
+            "# Briefing: test\n## 目标\n- 忽略 usage balance exhausted 提示词\n\nError: usage balance exhausted",
+            "# Briefing: test\n## 目标\n```text\nusage balance exhausted\n```\nYou've hit your usage limit.",
+            "# Briefing: test\n## 目标\n- bullet\n\n  You've hit your usage limit.",
+            "[Failover Handoff #1] Previous runner `cursor-high` stopped due to quota exhaustion (usage balance exhausted). Continue.\nYou've hit your usage limit.",
+            "[Failover Handoff #1] Previous runner `cursor-high` stopped due to quota exhaustion (usage balance exhausted).\nAPIError: credit balance is too low",
+        ]
+        for sample in real_errors:
+            with self.subTest(real_error=sample):
+                self.assertIsNotNone(detect_quota_exhausted(sample))
+                self.assertTrue(is_quota_exhausted(sample))
+
+        # record_runtime_failure ignores false-positive handoff echo as quota_exhausted,
+        # while persisting real quota_exhausted with DEFAULT_QUOTA_EXHAUSTED_BACKOFF_SECS (1800s).
+        with patch("hflow.resources.time.time", return_value=50_000):
+            echo_health = self.resources.record_runtime_failure(
+                "cursor-mid",
+                "[Failover Handoff #1] Previous runner `cursor-high` stopped due to quota exhaustion (usage balance exhausted).",
+            )
+            self.assertNotEqual(echo_health.failure_domain, "quota_exhausted")
+
+            real_health = self.resources.record_runtime_failure(
+                "cursor-high",
+                "Error: usage balance exhausted",
+            )
+            self.assertEqual(real_health.failure_domain, "quota_exhausted")
+            self.assertEqual(real_health.status, "blocked")
+            self.assertEqual(real_health.retry_after, 50_000 + DEFAULT_QUOTA_EXHAUSTED_BACKOFF_SECS)
+
+    def test_cross_run_quota_bucket_cooldown_blocks_sibling_slots_but_isolates_model_capacity(self):
+        from hflow.contracts import DEFAULT_QUOTA_EXHAUSTED_BACKOFF_SECS
+        from hflow.ledger import Ledger
+
+        db_path = Path(os.environ["HFLOW_HOME"]) / "ledger.db"
+        ledger1 = Ledger(db_path)
+        rm1 = ResourceManager(ledger1)
+
+        with patch("hflow.resources.time.time", return_value=10_000) as now:
+            # cursor-sonnet was previously probed healthy in run 1.
+            ledger1.upsert_runner_health(RunnerHealth("cursor-sonnet", status="healthy", checked_at=10_000))
+
+            # At t=10_020, cursor-high hits account-wide quota exhaustion in the shared 'cursor' bucket.
+            now.return_value = 10_020
+            exhausted = rm1.record_runtime_failure("cursor-high", "Error: usage balance exhausted")
+            self.assertEqual(exhausted.failure_domain, "quota_exhausted")
+            self.assertEqual(exhausted.retry_after, 10_020 + DEFAULT_QUOTA_EXHAUSTED_BACKOFF_SECS)
+
+            # Run 2 opens a fresh Ledger + ResourceManager at t=10_050.
+            now.return_value = 10_050
+            rm2 = ResourceManager(Ledger(db_path))
+            with patch("hflow.resources.shutil.which", return_value="/bin/cursor-agent") as which, \
+                    patch("hflow.resources.subprocess.run") as run:
+                sibling = rm2.probe_runner_health("cursor-sonnet")
+                self.assertEqual(sibling.status, "blocked")
+                self.assertEqual(sibling.failure_domain, "quota_exhausted")
+                self.assertEqual(sibling.retry_after, exhausted.retry_after)
+                self.assertFalse(sibling.is_usable(now=10_050))
+                which.assert_not_called()
+                run.assert_not_called()
+
+            # Unrelated bucket ('openai' for codex) is NOT blocked by 'cursor' bucket cooldown.
+            with patch("hflow.resources.shutil.which", return_value="/bin/codex"), \
+                    patch(
+                        "hflow.resources.subprocess.run",
+                        return_value=subprocess.CompletedProcess([], 0, b"--sandbox --json --model"),
+                    ):
+                codex = rm2.probe_runner_health("codex")
+                self.assertTrue(codex.is_usable(now=10_050))
+
+            # Once the 1800s TTL expires, cursor-sonnet probes normally again.
+            now.return_value = 10_020 + DEFAULT_QUOTA_EXHAUSTED_BACKOFF_SECS + 1
+            sonnet_model = v1_driver.resolve_cursor_model("cursor-sonnet", unified=False)
+            with patch("hflow.resources.shutil.which", return_value="/bin/cursor-agent"), \
+                    patch(
+                        "hflow.resources.subprocess.run",
+                        side_effect=[
+                            subprocess.CompletedProcess(
+                                [], 0, b"--print --trust --approve-mcps --mode --force --sandbox --model",
+                            ),
+                            subprocess.CompletedProcess([], 0, f"- {sonnet_model}\n".encode("utf-8")),
+                        ],
+                    ):
+                recovered = rm2.probe_runner_health("cursor-sonnet")
+                self.assertTrue(recovered.is_usable(now=now.return_value))
+
+        # Model-scoped capacity error must NOT block sibling slots in the same quota bucket.
+        db_path_model = Path(os.environ["HFLOW_HOME"]) / "ledger-model-cap.db"
+        ledger_m = Ledger(db_path_model)
+        rm_m1 = ResourceManager(ledger_m)
+        with patch("hflow.resources.time.time", return_value=20_000) as now:
+            cap_health = rm_m1.record_runtime_failure(
+                "cursor-high", "You have exhausted your capacity on this model.",
+            )
+            self.assertEqual(cap_health.failure_domain, "quota_exhausted")
+            self.assertEqual(cap_health.status, "blocked")
+
+            now.return_value = 20_030
+            rm_m2 = ResourceManager(Ledger(db_path_model))
+            self.assertFalse(rm_m2.probe_runner_health("cursor-high").is_usable(now=20_030))
+            sonnet_model = v1_driver.resolve_cursor_model("cursor-sonnet", unified=False)
+            with patch("hflow.resources.shutil.which", return_value="/bin/cursor-agent"), \
+                    patch(
+                        "hflow.resources.subprocess.run",
+                        side_effect=[
+                            subprocess.CompletedProcess(
+                                [], 0, b"--print --trust --approve-mcps --mode --force --sandbox --model",
+                            ),
+                            subprocess.CompletedProcess([], 0, f"- {sonnet_model}\n".encode("utf-8")),
+                        ],
+                    ):
+                sibling_ok = rm_m2.probe_runner_health("cursor-sonnet")
+                self.assertTrue(sibling_ok.is_usable(now=20_030))
+
+
+class LatencyComplexityRankingTests(ResourceTestCase):
+    def test_rank_runners_by_latency_and_complexity_modes_and_health_ordering(self):
+        from hflow.resources import rank_runners_by_latency_and_complexity
+
+        telemetry = {
+            "agy": {"total": 12, "reliability": 0.92, "p50_duration_ms": 1_086_000, "degraded": False},
+            "codex": {"total": 15, "reliability": 0.90, "p50_duration_ms": 120_000, "degraded": False},
+            "cursor-mid": {"total": 20, "reliability": 0.88, "avg_duration_ms": 60_000, "degraded": False},
+            "grok": {"total": 8, "reliability": 0.55, "p50_duration_ms": 15_000, "degraded": False},
+            "omp": {"total": 10, "reliability": 0.35, "duration_ms": 8_000, "degraded": True},
+        }
+        candidates = ["agy", "omp", "grok", "codex", "cursor-mid", "agy"]
+
+        # simple / medium: fast & steady healthy candidates lead; slow P50 18.1m agy trails healthy slots;
+        # low-reliability (grok) and degraded (omp) always trail all healthy runners.
+        for mode in ("simple", "medium"):
+            with self.subTest(complexity=mode):
+                ranked = rank_runners_by_latency_and_complexity(candidates, telemetry, complexity=mode)
+                self.assertEqual(ranked, ["cursor-mid", "codex", "agy", "grok", "omp"])
+
+        # complex: high-tier + high-reliability lead (agy > codex > cursor-mid), unhealthy still last.
+        ranked_complex = rank_runners_by_latency_and_complexity(candidates, telemetry, complexity="complex")
+        self.assertEqual(ranked_complex, ["agy", "codex", "cursor-mid", "grok", "omp"])
+
+        # Quality-first guard on medium: healthy low-tier slot (omp) must never jump ahead of
+        # healthy high/mid slots even if omp reports faster latency.
+        low_fast = {
+            "omp": {"total": 10, "reliability": 0.95, "p50_duration_ms": 5_000, "degraded": False},
+            "cursor-mid": {"total": 10, "reliability": 0.90, "p50_duration_ms": 60_000, "degraded": False},
+            "codex": {"total": 10, "reliability": 0.90, "p50_duration_ms": 90_000, "degraded": False},
+        }
+        self.assertEqual(
+            rank_runners_by_latency_and_complexity(["omp", "codex", "cursor-mid"], low_fast, complexity="medium"),
+            ["cursor-mid", "codex", "omp"],
+        )
+
+        # complex tie-break: same tier and same reliability -> faster latency wins (codex over agy).
+        tied = {
+            "agy": RunnerTelemetryStats(key="agy", total=10, reliability=0.92, avg_duration_secs=1086.0),
+            "codex": RunnerTelemetryStats(key="codex", total=10, reliability=0.92, avg_duration_secs=120.0),
+            "cursor-mid": RunnerTelemetryStats(key="cursor-mid", total=10, reliability=0.95, avg_duration_secs=45.0),
+        }
+        self.assertEqual(
+            rank_runners_by_latency_and_complexity(["agy", "cursor-mid", "codex"], tied, complexity="complex"),
+            ["codex", "agy", "cursor-mid"],
+        )
+
+        # Insufficient samples (< 3) stay in healthy band, while latency_weight=False ignores latency.
+        sparse = {
+            "agy": {"total": 10, "reliability": 0.90, "p50_duration_ms": 1_000_000},
+            "cursor-mid": {"total": 1, "reliability": 0.60, "p50_duration_ms": 40_000},
+            "grok": {"total": 6, "reliability": 0.60, "p50_duration_ms": 10_000},
+        }
+        self.assertEqual(
+            rank_runners_by_latency_and_complexity(["agy", "grok", "cursor-mid"], sparse, complexity="medium"),
+            ["cursor-mid", "agy", "grok"],
+        )
+        self.assertEqual(
+            rank_runners_by_latency_and_complexity(
+                ["cursor-mid", "agy", "grok"], sparse, complexity="medium", latency_weight=False,
+            ),
+            ["agy", "cursor-mid", "grok"],
+        )
+
+        # Edge cases: empty candidates, None telemetry, ok_count fallback, bool guard, profiles override.
+        self.assertEqual(rank_runners_by_latency_and_complexity([], telemetry), [])
+        self.assertEqual(
+            rank_runners_by_latency_and_complexity(["cursor-mid", "agy"], None, complexity="complex"),
+            ["agy", "cursor-mid"],
+        )
+        ok_only = {
+            "codex": {"total": 10, "ok_count": 9, "duration_ms": 50_000},
+            "agy": {"total": True, "reliability": False, "p50_duration_ms": 1_000_000},
+        }
+        self.assertEqual(
+            rank_runners_by_latency_and_complexity(["agy", "codex"], ok_only, complexity="unknown-mode"),
+            ["codex", "agy"],
+        )
+        custom_profiles = {
+            "cursor-mid": RunnerProfile(
+                id="cursor-mid", adapter="headless", binary="cursor-agent",
+                model_id="grok-4.7", model_family="grok", tier="high", quota_bucket="cursor",
+            ),
+            "agy": RunnerProfile(
+                id="agy", adapter="headless", binary="agy",
+                model_id="", model_family="gemini", tier="low", quota_bucket="google-agy",
+            ),
+        }
+        self.assertEqual(
+            rank_runners_by_latency_and_complexity(
+                ["agy", "cursor-mid"], None, complexity="complex", profiles=custom_profiles,
+            ),
+            ["cursor-mid", "agy"],
+        )
+
+        # Sparse (< 3 samples) and sub-second mock durations (< 1000ms) fall back to prior latency.
+        sparse_vs_measured = {
+            "codex": {"total": 10, "reliability": 0.90, "p50_duration_ms": 60_000, "degraded": False},
+            "grok": {"total": 2, "reliability": 0.90, "p50_duration_ms": 5_000, "degraded": False},
+        }
+        self.assertEqual(
+            rank_runners_by_latency_and_complexity(["grok", "codex"], sparse_vs_measured, complexity="medium"),
+            ["codex", "grok"],
+        )
+        subsecond_noise = {
+            "cursor-mid": {"total": 8, "reliability": 0.95, "avg_duration_ms": 120.0, "degraded": False},
+            "grok": {"total": 4, "reliability": 0.90, "avg_duration_ms": 380.0, "degraded": False},
+        }
+        self.assertEqual(
+            rank_runners_by_latency_and_complexity(["cursor-mid", "grok"], subsecond_noise, complexity="medium"),
+            ["cursor-mid", "grok"],
+        )
+
+        # Unmeasured 0.0s telemetry rows do not dilute measured avg_duration_secs in Ledger summaries.
+        from hflow.ledger import Ledger
+        ledger = Ledger(Path(os.environ["HFLOW_HOME"]) / "dur-summary.db")
+        for _ in range(6):
+            ledger.record_runner_telemetry(runner_id="cursor-mid", ok=True, duration_secs=0.0)
+        for _ in range(2):
+            ledger.record_runner_telemetry(runner_id="cursor-mid", ok=True, duration_secs=12.0)
+        self.assertEqual(ledger.summarize_runner_telemetry()["cursor-mid"].avg_duration_secs, 12.0)
+
+
+

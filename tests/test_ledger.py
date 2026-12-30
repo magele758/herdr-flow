@@ -30,7 +30,15 @@ from hflow.contracts import (
     VerifyResult,
     WriteClaim,
 )
-from hflow.ledger import Ledger, LedgerConflictError, LedgerError
+from hflow.ledger import (
+    EVENT_TEXT_TAIL_CHARS,
+    MAX_EVENT_PAYLOAD_BYTES,
+    Ledger,
+    LedgerConflictError,
+    LedgerError,
+    parse_cli_usage,
+    parse_cli_usage_from_jsonl,
+)
 
 
 class LedgerTests(unittest.TestCase):
@@ -1364,6 +1372,236 @@ class LedgerDeliveryLifecycleTests(unittest.TestCase):
         self._assert_sql_json("dlv-exact", "pending")
         self._assert_sql_json("dlv-young", "pending")
         self._assert_sql_json("dlv-broken", "pending")
+
+
+class CliUsageParsingTests(unittest.TestCase):
+    def test_json_containers_cover_codex_claude_gemini_and_direct_fields(self) -> None:
+        codex = "\n".join([
+            json.dumps({
+                "type": "turn.completed",
+                "usage": {"input_tokens": 10, "output_tokens": 2, "cached_input_tokens": 3},
+                "total_cost_usd": 0.01,
+            }),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 4, "output_tokens": 1}}),
+        ])
+        parsed = parse_cli_usage(codex)
+        self.assertEqual(parsed["usage_source"], "cli_json")
+        self.assertEqual(parsed["input_tokens"], 14)
+        self.assertEqual(parsed["output_tokens"], 3)
+        self.assertEqual(parsed["cache_read_tokens"], 3)
+        self.assertEqual(parsed["cost_usd_micros"], 10_000)
+
+        gemini = json.dumps({
+            "usageMetadata": {
+                "promptTokenCount": 120,
+                "candidatesTokenCount": 30,
+                "cachedContentTokenCount": 15,
+                "totalTokenCount": 150,
+            },
+        })
+        gemini_usage = parse_cli_usage(gemini)
+        self.assertEqual(gemini_usage["input_tokens"], 120)
+        self.assertEqual(gemini_usage["output_tokens"], 30)
+        self.assertEqual(gemini_usage["cache_read_tokens"], 15)
+        self.assertEqual(gemini_usage["total_tokens"], 150)
+        self.assertIsNone(gemini_usage["cost_usd_micros"])
+
+        direct = json.dumps({
+            "type": "turn.completed",
+            "input_tokens": 5,
+            "output_tokens": 2,
+            "cost_usd": 0.02,
+        })
+        direct_usage = parse_cli_usage(direct)
+        self.assertEqual(direct_usage["usage_source"], "cli_json")
+        self.assertEqual((direct_usage["input_tokens"], direct_usage["output_tokens"]), (5, 2))
+        self.assertEqual(direct_usage["cost_usd_micros"], 20_000)
+
+    def test_final_result_document_supersedes_per_step_usage(self) -> None:
+        stream = "\n".join([
+            json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 100, "output_tokens": 10}}}),
+            json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 200, "output_tokens": 20}}}),
+            json.dumps({
+                "type": "result",
+                "subtype": "success",
+                "usage": {"input_tokens": 300, "output_tokens": 30},
+                "modelUsage": {"claude": {"inputTokens": 300, "outputTokens": 30}},
+                "total_cost_usd": 0.5,
+            }),
+        ])
+        parsed = parse_cli_usage(stream)
+        self.assertEqual(parsed["input_tokens"], 300)
+        self.assertEqual(parsed["output_tokens"], 30)
+        self.assertEqual(parsed["cost_usd_micros"], 500_000)
+        self.assertEqual(parsed["usage_source"], "cli_json")
+
+        result_without_usage = parse_cli_usage(json.dumps({"type": "result", "usage": {}}))
+        self.assertEqual(result_without_usage["usage_source"], "absent")
+
+    def test_text_statistics_are_parsed_and_never_invented(self) -> None:
+        tokens_used = parse_cli_usage("tokens used: 12,345\n")
+        self.assertEqual(tokens_used["usage_source"], "cli_text")
+        self.assertEqual(tokens_used["total_tokens"], 12_345)
+        self.assertIsNone(tokens_used["input_tokens"])
+        self.assertIsNone(tokens_used["output_tokens"])
+
+        labelled = parse_cli_usage("Input tokens: 1,200\nOutput tokens: 340\nTotal cost: $0.042\n")
+        self.assertEqual(labelled["usage_source"], "cli_text")
+        self.assertEqual(labelled["input_tokens"], 1200)
+        self.assertEqual(labelled["output_tokens"], 340)
+        self.assertEqual(labelled["cost_usd_micros"], 42_000)
+        self.assertIsNone(labelled["cache_read_tokens"])
+
+        inline = parse_cli_usage("input_tokens=1200 output_tokens=340")
+        self.assertEqual(inline["usage_source"], "cli_text")
+        self.assertEqual((inline["input_tokens"], inline["output_tokens"]), (1200, 340))
+
+        cost_only = parse_cli_usage("Cost: $0.12")
+        self.assertEqual(cost_only["cost_usd_micros"], 120_000)
+        self.assertIsNone(cost_only["input_tokens"])
+
+        # Ordinary prose without currency/USD unit must never be mistaken for CLI cost.
+        prose = parse_cli_usage("Estimated project cost: 300\n")
+        self.assertEqual(prose["usage_source"], "absent")
+        self.assertIsNone(prose["cost_usd_micros"])
+
+        # Multiple cumulative result lines must not double-count; take the latest aggregate.
+        multi_agg = (
+            '{"type":"result","usage":{"input_tokens":100,"output_tokens":20}}\n'
+            '{"type":"result","usage":{"input_tokens":150,"output_tokens":35}}\n'
+        )
+        parsed_multi = parse_cli_usage(multi_agg)
+        self.assertEqual(parsed_multi["input_tokens"], 150)
+        self.assertEqual(parsed_multi["output_tokens"], 35)
+        self.assertEqual(parsed_multi["usage_source"], "cli_json")
+
+        # Mixed JSON + trailing text footer supplements only missing fields.
+        mixed = '{"usage":{"input_tokens":100,"output_tokens":25}}\nTotal cost: $0.25\n'
+        parsed_mixed = parse_cli_usage(mixed)
+        self.assertEqual(parsed_mixed["input_tokens"], 100)
+        self.assertEqual(parsed_mixed["output_tokens"], 25)
+        self.assertEqual(parsed_mixed["cost_usd_micros"], 250_000)
+        self.assertEqual(parsed_mixed["usage_source"], "cli_json")
+
+        absent = parse_cli_usage("no usage here\n")
+        self.assertEqual(absent["usage_source"], "absent")
+        for name in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+                     "total_tokens", "cost_usd_micros"):
+            self.assertIsNone(absent[name], name)
+        self.assertEqual(parse_cli_usage_from_jsonl("no usage here\n")["usage_source"], "absent")
+        self.assertEqual(parse_cli_usage("")["usage_source"], "absent")
+
+
+class EventPayloadCompactTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.ledger = Ledger(Path(directory.name) / "ledger.sqlite3")
+        spec = ExecutionSpec("task-1", "project", "/repo", "标题", "Build the feature", request_id="request-1")
+        self.run_id = self.ledger.create_run(spec, run_id="run-1", base_sha="abc", resolved_mode="decompose")["run_id"]
+
+    def _read(self, event_id: str) -> dict:
+        rows = [event for event in self.ledger.list_events(self.run_id) if event.event_id == event_id]
+        self.assertEqual(len(rows), 1)
+        return rows[0].payload
+
+    def test_oversized_payload_keeps_control_fields_and_tails_free_text(self) -> None:
+        payload = {
+            "run_id": self.run_id,
+            "task_id": "task-1",
+            "attempt_id": "att-1",
+            "status": "fail",
+            "ok": False,
+            "passed": False,
+            "decision": "revise",
+            "verdict_id": "vrd-1",
+            "subject_sha": "abc",
+            "allowed_paths": ["src/hflow/ledger.py"],
+            "verify_commands": ["pytest -q"],
+            "prompt": "p" * 30_000,
+            "verify": {
+                "status": "fail",
+                "command": "pytest -q",
+                "passed": False,
+                "output_tail": "z" * 40_000,
+            },
+        }
+        event = self.ledger.append_event(
+            self.run_id, "verify.finished", "coordinator", task_id="task-1", attempt_id="att-1",
+            subject_sha="abc", payload=payload,
+        )
+        stored = self._read(event.event_id)
+        self.assertTrue(stored["truncated"])
+        self.assertEqual(stored["prompt"], "p" * EVENT_TEXT_TAIL_CHARS)
+        self.assertEqual(stored["verify"]["output_tail"], "z" * EVENT_TEXT_TAIL_CHARS)
+        # Structured control fields round-trip untouched.
+        for key in ("run_id", "task_id", "attempt_id", "status", "verdict_id", "subject_sha"):
+            self.assertEqual(stored[key], payload[key], key)
+        self.assertIs(stored["ok"], False)
+        self.assertIs(stored["passed"], False)
+        self.assertEqual(stored["decision"], "revise")
+        self.assertEqual(stored["allowed_paths"], ["src/hflow/ledger.py"])
+        self.assertEqual(stored["verify_commands"], ["pytest -q"])
+        self.assertEqual(stored["verify"]["status"], "fail")
+        self.assertEqual(stored["verify"]["command"], "pytest -q")
+        self.assertIs(stored["verify"]["passed"], False)
+        self.assertLessEqual(
+            len(json.dumps(stored, ensure_ascii=False).encode("utf-8")), MAX_EVENT_PAYLOAD_BYTES,
+        )
+        # The caller's dict is not mutated in place.
+        self.assertEqual(len(payload["prompt"]), 30_000)
+
+    def test_small_payload_is_stored_verbatim(self) -> None:
+        payload = {"status": "pass", "ok": True, "output_tail": "short tail"}
+        event = self.ledger.append_event(
+            self.run_id, "job.finished", "coordinator", task_id="task-1", payload=payload,
+        )
+        self.assertEqual(self._read(event.event_id), payload)
+
+    def test_payload_ref_trims_redundant_text_and_protects_error_field(self) -> None:
+        event = self.ledger.append_event(
+            self.run_id, "briefing.ready", "coordinator", task_id="task-1",
+            payload_ref="briefings/att-1.md",
+            payload={"objective": "o" * 5_000, "allowed_paths": ["src/a.py"], "error": "e" * 5_000},
+        )
+        stored = self._read(event.event_id)
+        self.assertEqual(stored["objective"], "o" * EVENT_TEXT_TAIL_CHARS)
+        self.assertEqual(stored["allowed_paths"], ["src/a.py"])
+        self.assertEqual(stored["error"], "e" * 5_000)
+        self.assertTrue(stored["truncated"])
+
+    def test_oversized_short_string_list_is_compacted_while_protected_lists_stay_intact(self) -> None:
+        long_cmd = "python3 -m unittest " + ("a" * 3000)
+        event = self.ledger.append_event(
+            self.run_id, "verify.finished", "coordinator", task_id="task-1",
+            payload={
+                "verify_commands": [long_cmd],
+                "allowed_paths": ["src/hflow/ledger.py"],
+                "items": ["x" * 200 for _ in range(200)],
+            },
+        )
+        stored = self._read(event.event_id)
+        self.assertTrue(stored["truncated"])
+        self.assertEqual(stored["verify_commands"], [long_cmd])
+        self.assertEqual(stored["allowed_paths"], ["src/hflow/ledger.py"])
+        self.assertLessEqual(
+            len(json.dumps(stored, ensure_ascii=False).encode("utf-8")), MAX_EVENT_PAYLOAD_BYTES,
+        )
+
+        # Oversized non-protected dict with many distinct short keys is also compacted <= 16 KiB.
+        huge_dict_event = self.ledger.append_event(
+            self.run_id, "verify.finished", "coordinator", task_id="task-1",
+            payload={
+                "status": "fail",
+                "extra": {f"key_{i:04d}": "v" * 120 for i in range(250)},
+            },
+        )
+        stored_dict = self._read(huge_dict_event.event_id)
+        self.assertTrue(stored_dict["truncated"])
+        self.assertEqual(stored_dict["status"], "fail")
+        self.assertLessEqual(
+            len(json.dumps(stored_dict, ensure_ascii=False).encode("utf-8")), MAX_EVENT_PAYLOAD_BYTES,
+        )
 
 
 if __name__ == "__main__":

@@ -8,6 +8,8 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -16,11 +18,21 @@ from hflow.fleet import (
     PROBE_SCRIPT,
     SSH_BASE_OPTS,
     GitBranchHub,
+    RemoteInfraCircuitBreaker,
     RemoteTmuxExecutor,
     _parse_probe_output,
     _parse_wsl_distro_list,
     compute_capabilities_from_probe,
+    is_remote_host_tripped,
+    node_unavailable_reason,
+    prepare_ssh_command,
     probe_node,
+    record_remote_infra_failure,
+    record_remote_infra_success,
+    remote_host_circuit_state,
+    reset_remote_infra_circuits,
+    select_node,
+    select_node_with_reason,
     ssh_argv_for_node,
     ssh_control_opts,
     sync_hflow_to_nodes,
@@ -1862,6 +1874,367 @@ class SyncFleetPathAndWslTests(unittest.TestCase):
                 self.assertFalse(offline_res["ok"])
                 self.assertEqual(offline_res["status"], "offline")
                 self.assertEqual(unreachable.call_count, 1)
+
+
+class RemoteInfraCircuitBreakerTests(unittest.TestCase):
+    def setUp(self):
+        reset_remote_infra_circuits()
+        self.addCleanup(reset_remote_infra_circuits)
+
+    @staticmethod
+    def _nodes():
+        # The local node is deliberately loaded so that, untripped, ``auto`` prefers the remote.
+        local = FleetNode(id="local", host_alias="local", is_local=True, online=True, ncpu=1, load1=8.0)
+        remote = FleetNode(id="worker", host_alias="worker", online=True, ncpu=8, executor_kind="ssh_tmux")
+        return local, remote
+
+    def test_three_consecutive_failures_trip_and_select_node_skips_the_host(self):
+        local, remote = self._nodes()
+        self.assertEqual(select_node([remote, local], preferred_host="auto").host_alias, "worker")
+
+        # select_node reads the real clock, so the trip is recorded against the real clock too.
+        tripped_at = time.time()
+        for index in range(2):
+            state = record_remote_infra_failure("worker", f"ssh clone failed {index}", now=tripped_at + index)
+            self.assertFalse(state["tripped"], state)
+            self.assertEqual(state["failures"], index + 1)
+
+        state = record_remote_infra_failure("worker", "tmux spawn failed", now=tripped_at + 2.0)
+        self.assertTrue(state["tripped"])
+        self.assertEqual(state["failures"], 3)
+        self.assertEqual(state["reason"], "tmux spawn failed")
+        self.assertAlmostEqual(state["open_until"], tripped_at + 602.0, delta=0.01)
+        self.assertTrue(is_remote_host_tripped("worker", now=tripped_at + 2.5))
+        self.assertTrue(remote_host_circuit_state("worker", now=tripped_at + 2.5)["tripped"])
+
+        # auto skips the tripped remote and falls back to local
+        self.assertEqual(select_node([remote, local], preferred_host="auto").host_alias, "local")
+        # a pinned but tripped remote also yields to any healthy candidate
+        self.assertEqual(select_node([remote, local], preferred_host="worker").host_alias, "local")
+        # with no healthy candidate at all the reason names the open circuit
+        node, reason = select_node_with_reason([remote], preferred_host="auto")
+        self.assertIsNone(node)
+        self.assertEqual(reason, "remote_infra_circuit_open")
+
+    def test_any_success_clears_failures_and_the_open_circuit(self):
+        record_remote_infra_failure("worker", "boom", now=10.0)
+        record_remote_infra_failure("worker", "boom", now=11.0)
+        self.assertEqual(remote_host_circuit_state("worker", now=11.5)["failures"], 2)
+
+        record_remote_infra_success("worker")
+        cleared = remote_host_circuit_state("worker", now=11.5)
+        self.assertEqual((cleared["failures"], cleared["tripped"], cleared["reason"]), (0, False, ""))
+
+        for offset in range(3):
+            record_remote_infra_failure("worker", "boom", now=20.0 + offset)
+        self.assertTrue(is_remote_host_tripped("worker", now=23.0))
+        record_remote_infra_success("worker")
+        self.assertFalse(is_remote_host_tripped("worker", now=23.0))
+
+        local, remote = self._nodes()
+        self.assertEqual(select_node([remote, local], preferred_host="worker").host_alias, "worker")
+
+    def test_cooldown_expiry_allows_a_half_open_probe(self):
+        start = time.time() - 700.0
+        for offset in range(3):
+            record_remote_infra_failure("worker", "ssh down", threshold=3, cooldown_secs=600.0, now=start + offset)
+        self.assertFalse(is_remote_host_tripped("worker"))
+        state = remote_host_circuit_state("worker")
+        self.assertFalse(state["tripped"])
+        self.assertTrue(state["half_open"])
+        self.assertEqual(state["remaining_secs"], 0.0)
+
+        local, remote = self._nodes()
+        self.assertEqual(select_node([remote, local], preferred_host="worker").host_alias, "worker")
+
+        # a fresh failure during the probe window re-opens the circuit
+        reopened = record_remote_infra_failure("worker", "ssh down again", now=time.time())
+        self.assertTrue(reopened["tripped"])
+        self.assertEqual(select_node([remote, local], preferred_host="auto").host_alias, "local")
+
+    def test_circuit_breaker_state_is_thread_safe_and_instances_are_isolated(self):
+        breaker = RemoteInfraCircuitBreaker(threshold=40, cooldown_secs=600.0)
+        threads = [threading.Thread(target=breaker.record_failure, args=("worker", "ssh down")) for _ in range(40)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(breaker.state("worker")["failures"], 40)
+        self.assertTrue(breaker.is_tripped("worker"))
+        self.assertFalse(is_remote_host_tripped("worker"))  # module default instance untouched
+        with self.assertRaises(ValueError):
+            RemoteInfraCircuitBreaker(threshold=0)
+
+    def test_hub_prepare_and_tmux_spawn_record_failures_and_successes(self):
+        breaker = RemoteInfraCircuitBreaker(threshold=3)
+        failing_hub = GitBranchHub(
+            run_cmd=Mock(return_value=proc(255, stderr="ssh: connect to host worker port 22: Connection refused")),
+            circuit_breaker=breaker,
+        )
+        for _ in range(3):
+            result = failing_hub.prepare_remote_worktree(
+                "worker", ENDPOINT, "project", "task", "worker", "opc/task/base", BASE_SHA,
+            )
+            self.assertFalse(result["ok"])
+        self.assertTrue(breaker.is_tripped("worker"))
+        self.assertIn("Connection refused", breaker.state("worker")["reason"])
+
+        healthy_hub = GitBranchHub(
+            run_cmd=Mock(return_value=proc(stdout=f"{BASE_SHA}\n/home/worker/.hflow-worktrees/project/task-worker\n")),
+            circuit_breaker=breaker,
+        )
+        ok = healthy_hub.prepare_remote_worktree(
+            "worker", ENDPOINT, "project", "task", "worker", "opc/task/base", BASE_SHA,
+        )
+        self.assertTrue(ok["ok"], ok)
+        self.assertFalse(breaker.is_tripped("worker"))
+
+        with tempfile.TemporaryDirectory(prefix="fleet-breaker-") as directory:
+            executor = RemoteTmuxExecutor(
+                run_cmd=Mock(return_value=proc(1, stderr="tmux: no server running")),
+                circuit_breaker=breaker,
+            )
+            for _ in range(3):
+                launch = executor.spawn(
+                    "worker", "hf-x", "~/work", "echo hi", str(Path(directory) / "ready"),
+                )
+                self.assertFalse(launch["ok"])
+            self.assertTrue(breaker.is_tripped("worker"))
+
+            ok_executor = RemoteTmuxExecutor(run_cmd=Mock(return_value=proc()), circuit_breaker=breaker)
+            launch = ok_executor.spawn("worker", "hf-x", "~/work", "echo hi", str(Path(directory) / "ready"))
+            self.assertTrue(launch["ok"], launch)
+            self.assertFalse(breaker.is_tripped("worker"))
+
+
+def _wsl_fake_tmux(path: Path) -> None:
+    """Fake tmux that runs the detached command inline, like RemoteTmuxExecutorWslTests."""
+    path.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        '  new-session)\n'
+        '    cd "$6" || exit 1\n'
+        '    shift 6\n'
+        '    if [ ! -f "$HOME/running" ]; then\n'
+        '      "$@"\n'
+        '    fi\n'
+        '    exit 0;;\n'
+        '  has-session) [ "$3" = "=hf-wsl" ] && [ -f "$HOME/running" ];;\n'
+        '  kill-session) exit 0;;\n'
+        '  capture-pane) printf "pane output\\n"; exit 0;;\n'
+        'esac\n',
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+
+
+class WindowsLongCommandTests(unittest.TestCase):
+    def setUp(self):
+        reset_remote_infra_circuits()
+        self.addCleanup(reset_remote_infra_circuits)
+        temp = tempfile.TemporaryDirectory(prefix="fleet-win-long-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.work = self.home / "work dir"
+        self.work.mkdir()
+        self.tmpdir = self.root / "tmp"
+        self.tmpdir.mkdir()
+        self.hflow_home = self.root / "hflow-home"
+        self.hflow_home.mkdir()
+        patcher = patch.dict(os.environ, {"HFLOW_HOME": str(self.hflow_home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        _wsl_fake_tmux(self.home / "tmux")
+
+    def _runner(self, recorded):
+        env = {
+            **os.environ,
+            "HOME": str(self.home),
+            "TMPDIR": str(self.tmpdir),
+            "PATH": f"{self.home}{os.pathsep}{os.environ['PATH']}",
+        }
+
+        def run_wsl_ssh(argv, timeout=None, input=None):
+            recorded.append((list(argv), input))
+            self.assertEqual(argv[0], "ssh")
+            self.assertEqual(argv[-2], "win-node")
+            prefix = "wsl -d Ubuntu-24.04 -- "
+            self.assertTrue(argv[-1].startswith(prefix), argv[-1])
+            unwrapped = argv[-1][len(prefix) :]
+            if input is not None:
+                self.assertEqual(unwrapped, "bash -s")
+                payload = input.encode("utf-8") if isinstance(input, str) else input
+                return subprocess.run(
+                    ["bash", "-s"], input=payload, env=env, capture_output=True, timeout=timeout or 30,
+                )
+            return subprocess.run(
+                ["sh", "-c", unwrapped], env=env, capture_output=True, text=True, timeout=timeout or 30,
+            )
+
+        return run_wsl_ssh
+
+    def test_prepare_ssh_command_keeps_short_commands_backward_compatible(self):
+        self.assertEqual(
+            prepare_ssh_command("linux-node", "echo ok", control_master=False),
+            (["ssh", *SSH_BASE_OPTS, "--", "linux-node", "echo ok"], None),
+        )
+        self.assertEqual(
+            prepare_ssh_command("win-node", "echo ok", wsl_distro="Ubuntu-24.04", control_master=False),
+            (ssh_argv_for_node("win-node", "echo ok", wsl_distro="Ubuntu-24.04"), None),
+        )
+        with self.assertRaises(ValueError):
+            prepare_ssh_command("win-node", "echo ok", wsl_distro="Ubuntu; id", control_master=False)
+
+    def test_prepare_ssh_command_moves_long_wsl_scripts_to_stdin(self):
+        script = "set -eu\n" + "\n".join(
+            f"printf '%s\\n' '长脚本 {{index}} {index} with \"quotes\" and $HOME'" for index in range(400)
+        ).replace("{index} ", "")
+        self.assertGreater(len(wrap_remote_command(script, wsl_distro="Ubuntu-24.04")), 3500)
+
+        argv, stdin_text = prepare_ssh_command(
+            "win-node", script, wsl_distro="Ubuntu-24.04", control_master=False,
+        )
+        self.assertEqual(argv, ["ssh", *SSH_BASE_OPTS, "--", "win-node", "wsl -d Ubuntu-24.04 -- bash -s"])
+        self.assertLess(len(" ".join(argv)), 8191)
+        self.assertLess(len(argv[-1]), 200)
+        self.assertEqual(stdin_text, script)
+
+        # max_inline_len forces the stdin channel for short commands too
+        argv, stdin_text = prepare_ssh_command(
+            "win-node", "echo ok", wsl_distro="Ubuntu-24.04", control_master=False, max_inline_len=0,
+        )
+        self.assertEqual(argv[-1], "wsl -d Ubuntu-24.04 -- bash -s")
+        self.assertEqual(stdin_text, "echo ok")
+
+        if shutil.which("bash"):
+            result = subprocess.run(
+                ["bash", "-s"], input=stdin_text, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual((result.returncode, result.stdout), (0, "ok\n"))
+            ran = subprocess.run(
+                ["bash", "-s"], input=script, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertIn("长脚本 399", ran.stdout)
+
+    def test_select_node_refuses_windows_node_without_wsl_distro(self):
+        local = FleetNode(id="local", host_alias="local", is_local=True, online=True)
+        win = FleetNode(id="win", host_alias="win", os="windows", online=True)
+        wsl_win = FleetNode(id="win-wsl", host_alias="win-wsl", os="windows", online=True, wsl_distro="Ubuntu-24.04")
+        self.assertEqual(node_unavailable_reason(win), "windows_missing_wsl_distro")
+        self.assertEqual(node_unavailable_reason(local), "")
+        self.assertEqual(node_unavailable_reason(wsl_win), "")
+
+        node, reason = select_node_with_reason([win], preferred_host="win")
+        self.assertIsNone(node)
+        self.assertEqual(reason, "windows_missing_wsl_distro")
+        self.assertEqual(select_node([win, local], preferred_host="auto").host_alias, "local")
+        self.assertEqual(select_node([wsl_win], preferred_host="win-wsl").host_alias, "win-wsl")
+
+    def test_spawn_refuses_windows_node_without_wsl_distro(self):
+        win = FleetNode(id="win", host_alias="win-node", os="windows", online=True)
+        run = Mock()
+        executor = RemoteTmuxExecutor(run_cmd=run, circuit_breaker=RemoteInfraCircuitBreaker())
+        launch = executor.spawn(
+            "win-node", "hf-wsl", "~/work dir", "set -eu; echo hi", str(self.work / "ready"), node=win,
+        )
+        self.assertFalse(launch["ok"])
+        self.assertEqual(launch["reason"], "windows_missing_wsl_distro")
+        self.assertIn("windows_missing_wsl_distro", launch["error"])
+        self.assertEqual(run.call_count, 0)
+
+    def test_hub_prepare_refuses_windows_node_without_wsl_distro(self):
+        win = FleetNode(id="win", host_alias="win-node", os="windows", online=True)
+        run = Mock()
+        hub = GitBranchHub(run_cmd=run, circuit_breaker=RemoteInfraCircuitBreaker())
+        result = hub.prepare_remote_worktree(
+            "win-node", ENDPOINT, "project", "task", "worker", "opc/task/base", BASE_SHA, node=win,
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "windows_missing_wsl_distro")
+        self.assertIn("windows_missing_wsl_distro", result["error"])
+        self.assertEqual(run.call_count, 0)
+        self.assertEqual(win.wsl_distro, "")
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("sh"), "bash and sh required")
+    def test_spawn_wsl_long_command_uses_stdin_script_and_cleans_up(self):
+        recorded: list[tuple[list[str], bytes | None]] = []
+        executor = RemoteTmuxExecutor(run_cmd=self._runner(recorded), circuit_breaker=RemoteInfraCircuitBreaker())
+        payload = "很长的中文提示 " * 400
+        command = f"printf '%s\\n' {shlex.quote(payload)} > long-command.txt"
+
+        launch = executor.spawn(
+            "win-node", "hf-wsl", "~/work dir", command, str(self.work / "ready"),
+            attempt_id="att-long-1", wsl_distro="Ubuntu-24.04",
+        )
+        self.assertTrue(launch["ok"], launch)
+        argv, stdin_bytes = recorded[0]
+        self.assertEqual(argv[-1], "wsl -d Ubuntu-24.04 -- bash -s")
+        self.assertLess(len(" ".join(argv)), 8191)
+        self.assertIsNotNone(stdin_bytes)
+        stdin_text = stdin_bytes.decode("utf-8")
+        self.assertIn("mktemp", stdin_text)
+        self.assertIn("chmod 700", stdin_text)
+        self.assertIn("tmux new-session", stdin_text)
+
+        poll = executor.poll(
+            "win-node", "hf-wsl", launch["ready_file"], "att-long-1", wsl_distro="Ubuntu-24.04",
+        )
+        self.assertEqual((poll["status"], poll["ok"], poll["exit_code"]), ("completed", True, 0))
+        self.assertEqual((self.work / "long-command.txt").read_text(encoding="utf-8"), payload + "\n")
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("sh"), "bash and sh required")
+    def test_spawn_wsl_short_command_still_uses_the_inline_wrapper(self):
+        recorded: list[tuple[list[str], str | None]] = []
+        executor = RemoteTmuxExecutor(run_cmd=self._runner(recorded), circuit_breaker=RemoteInfraCircuitBreaker())
+        launch = executor.spawn(
+            "win-node", "hf-wsl", "~/work dir", "printf 'short\\n'", str(self.work / "ready"),
+            attempt_id="att-short-1", wsl_distro="Ubuntu-24.04",
+        )
+        self.assertTrue(launch["ok"], launch)
+        argv, stdin_text = recorded[0]
+        self.assertIsNone(stdin_text)
+        self.assertTrue(argv[-1].startswith('wsl -d Ubuntu-24.04 -- bash -c "bash <(echo '), argv[-1])
+        poll = executor.poll(
+            "win-node", "hf-wsl", launch["ready_file"], "att-short-1", wsl_distro="Ubuntu-24.04",
+        )
+        self.assertEqual((poll["status"], poll["ok"]), ("completed", True))
+
+
+    def test_pinned_remote_circuit_open_falls_back_only_to_local_never_other_remote(self):
+        breaker = RemoteInfraCircuitBreaker(threshold=1, cooldown_secs=600.0)
+        remote_a = FleetNode(id="remote-a", host_alias="remote-a", online=True, available_clis=["codex"])
+        remote_b = FleetNode(id="remote-b", host_alias="remote-b", online=True, available_clis=["codex"])
+        local = FleetNode(id="local", host_alias="local", is_local=True, online=True, available_clis=["codex"])
+        breaker.record_failure("remote-a", "ssh refused")
+        # With local available, pinned remote-a falls back strictly to local, never remote-b.
+        picked, reason = select_node_with_reason(
+            [remote_a, remote_b, local], preferred_host="remote-a", circuit_breaker=breaker,
+        )
+        self.assertEqual(reason, "")
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked.host_alias, "local")
+        # Without local, pinned remote-a refuses to reroute to unauthorized remote-b.
+        picked_none, reason_none = select_node_with_reason(
+            [remote_a, remote_b], preferred_host="remote-a", circuit_breaker=breaker,
+        )
+        self.assertIsNone(picked_none)
+        self.assertEqual(reason_none, "remote_infra_circuit_open")
+
+    def test_half_open_probe_claims_exclusively_across_concurrent_callers(self):
+        breaker = RemoteInfraCircuitBreaker(threshold=1, cooldown_secs=10.0)
+        breaker.record_failure("worker", "down", now=100.0)
+        self.assertTrue(breaker.is_tripped("worker", now=105.0))
+        self.assertFalse(breaker.is_tripped("worker", now=111.0))
+        # First caller after cooldown claims exclusive half-open recovery probe; siblings see tripped.
+        self.assertTrue(breaker.try_claim_half_open("worker", lease_secs=60.0, now=111.0))
+        self.assertFalse(breaker.try_claim_half_open("worker", lease_secs=60.0, now=112.0))
+        self.assertTrue(breaker.is_tripped("worker", now=112.0))
+        breaker.record_success("worker")
+        self.assertFalse(breaker.is_tripped("worker", now=113.0))
 
 
 if __name__ == "__main__":

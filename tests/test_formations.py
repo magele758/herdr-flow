@@ -27,7 +27,7 @@ from hflow.executor import HerdrFleetWorkerExecutor
 from hflow.formations import FormationOrchestrator, WorkerTask, _Attempt, _HYPOTHESES, resolve_formation
 from hflow.ledger import Ledger, LedgerConflictError
 from hflow.memory import SharedMemory, materialize_worktree
-from hflow.resources import ResourceManager
+from hflow.resources import ResourceManager, detect_quota_exhausted
 
 
 def git(repo, *args):
@@ -1291,6 +1291,82 @@ class FormationTests(unittest.TestCase):
                 self.assertEqual(self.events(result, "qa_fix_dispatched"), [])
                 self.assertEqual(self.events(result, "closeout_started"), [])
 
+    def test_last_uncommitted_shard_can_lose_to_a_verified_heterogeneous_hedge(self):
+        subtasks = [
+            {"id": name, "paths": [name + ".txt"], "runner": "codex", "required_checks": [name + "-check"]}
+            for name in ("slow", "a", "b", "c")
+        ]
+        run = self.orchestrator(self.spec(
+            "decompose", isolation="worktree", subtasks=subtasks, qa_policy=QaPolicy(skip_audit=False),
+        ))
+        cancelled = threading.Event()
+        scopes = []
+
+        def wait(task, _round):
+            if task.name == "slow" and task.runner == "codex":
+                if not cancelled.wait(10):
+                    return {"ok": False, "error": "hedge never retired original"}
+                return {"ok": False, "error": "cancelled"}
+
+        def cleanup(handle, **kwargs):
+            task = handle["task"]
+            if task.name == "slow" and task.runner == "codex":
+                cancelled.set()
+
+        def audit(work_dir, runner, *, audit_scope=None, **kwargs):
+            if audit_scope:
+                scopes.append(audit_scope)
+            return {"passed": True, "decision": "pass", "score": 0.95}
+
+        self.executor.on_wait = wait
+        self.executor.cleanup_worker = cleanup
+        self.executor.run_audit = audit
+        with patch.dict(os.environ, {"HFLOW_STRAGGLER_MIN_SECS": "0"}):
+            result = run.execute()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(self.events(result, "straggler.hedged")), 1)
+        original, backup = [task for task in self.executor.spawns if task.name == "slow"]
+        self.assertNotEqual(original.runner, backup.runner)
+        self.assertNotEqual(original.work_dir, backup.work_dir)
+        self.assertEqual(original.base_sha, backup.base_sha)
+        self.assertEqual(self.ledger.get_attempt(original.attempt_id)["status"], "cancelled")
+        self.assertEqual([scope["task_id"] for scope in scopes], ["slow"])
+        self.assertIn("slow-check", [cmd for cmd, *_ in self.executor.verifications])
+        merged = [branch for branch, _ in self.executor.merges]
+        self.assertNotIn(original.branch, merged)
+        self.assertEqual(merged.count(backup.branch), 1)
+        summary = self.events(result, "execution_finished")[0].payload
+        self.assertEqual(summary["task_count"], 4)
+        self.assertNotIn("tasks", summary)
+        self.assertNotIn("last_verdict", summary["qa"])
+        self.assertEqual(len(result["tasks"]), 4)
+
+    def test_decompose_routes_simple_and_medium_shards_to_fast_stable_runner(self):
+        self.executor.available_runners = None
+        profiles = [
+            RunnerProfile("agy", "agy", "agy", "gemini", "google", tier="high"),
+            RunnerProfile("codex", "codex", "codex", "gpt", "openai", tier="high"),
+        ]
+        telemetry = {
+            runner: RunnerTelemetryStats(
+                key=runner, total=20, ok_count=19, reliability=0.95, avg_duration_secs=duration,
+            )
+            for runner, duration in (("agy", 300), ("codex", 12))
+        }
+        for complexity in ("simple", "medium"):
+            with self.subTest(complexity=complexity):
+                shard = f"shard-{complexity}"
+                spec = self.spec(
+                    "decompose", profile="balanced", complexity=complexity, task_id=f"route-{complexity}",
+                    subtasks=[{"id": shard, "paths": [f"{shard}.txt"]}],
+                )
+                orch = self.orchestrator(spec)
+                with patch.object(orch.resources, "healthy_runners", return_value=profiles), \
+                        patch.object(orch, "_quality_telemetry", return_value=telemetry):
+                    result = orch.execute()
+                self.assertEqual(result["status"], "awaiting_closeout", result)
+                self.assertEqual([t.runner for t in self.executor.spawns if t.name == shard], ["codex"])
+
     def test_decompose_runner_selection_spreads_across_buckets_and_waves(self):
         self.executor.available_runners = ["cursor-mid", "cursor-sonnet", "grok"]
         subtasks = [
@@ -1477,7 +1553,10 @@ class FormationTests(unittest.TestCase):
                     "error": "Cursor: You've reached your monthly usage limit",
                 }
             self.assertEqual((Path(task.work_dir) / "partial.txt").read_text(encoding="utf-8"), "saved progress\n")
-            self.assertIn("Failover Handoff #1", task.description)
+            self.assertIn("handoff_code=capacity_switch", task.description)
+            self.assertNotIn("monthly usage limit", task.description)
+            self.assertNotIn("error_excerpt", task.description)
+            self.assertIsNone(detect_quota_exhausted(task.description, include_rate_limit=True))
             self.assertIn("cursor-mid", task.description)
             return None
 
@@ -1719,6 +1798,42 @@ class FormationTests(unittest.TestCase):
         self.assertEqual(failovers[0].payload["to_runner"], "agy")
         self.assertEqual(failovers[0].payload["reason"], "quota_exhausted")
 
+    def test_qa_advisory_bucket_does_not_force_a_repair(self):
+        self.executor.on_audit = lambda *_: {
+            "passed": False, "decision": "fail", "advisory_defects": ["rename internal variable"],
+        }
+        result = self.orchestrator(self.spec(qa_policy=QaPolicy(skip_audit=False))).execute()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(self.executor.audits), 1)
+        self.assertFalse(self.executor.messages)
+
+    def test_qa_second_round_passes_previous_snapshot_and_defects_to_auditor(self):
+        defect = "P0: missing required feature file"
+        audits = []
+
+        def audit(_work_dir, _runner, *, subject_sha, qa_round, incremental_base_sha, prior_defects, **kwargs):
+            audits.append((subject_sha, qa_round, incremental_base_sha, prior_defects))
+            if len(audits) == 1:
+                return {"passed": False, "decision": "fail", "summary": "Missing file", "defects": [defect]}
+            return {"passed": True, "decision": "pass", "summary": "Verified repair"}
+
+        def repair(handle, _round, _defects, _feedback):
+            return {**handle, "round": 2}
+
+        self.executor.on_send_fix = repair
+        orch = self.orchestrator(self.spec(profile="balanced", qa_policy=QaPolicy(skip_audit=False)))
+        with patch.object(self.executor, "run_audit", audit):
+            result = orch.execute()
+        self.assertTrue(result["ok"], result)
+        rounds = self.events(result, "qa_round_start")
+        self.assertEqual([event.payload["max_rounds"] for event in rounds], [2, 2])
+        self.assertEqual(len(audits), 2)
+        first_sha = audits[0][0]
+        self.assertTrue(first_sha)
+        self.assertNotEqual(first_sha, result["subject_sha"])
+        self.assertEqual(audits[0], (first_sha, 1, "", []))
+        self.assertEqual(audits[1], (result["subject_sha"], 2, first_sha, [defect]))
+
     def test_qa_fix_round_quota_failover(self):
         self.executor.available_runners = ["codex", "claude", "agy"]
         verify_calls = {"count": 0}
@@ -1956,7 +2071,10 @@ class FormationTests(unittest.TestCase):
         replacement_desc = self.executor.spawns[1].description
         self.assertNotIn("billing@example.com", replacement_desc)
         self.assertNotIn("/Users/dev/private", replacement_desc)
-        self.assertIn("<REDACTED_EMAIL>", replacement_desc)
+        self.assertNotIn(excerpt, replacement_desc)
+        self.assertNotIn("<REDACTED_EMAIL>", replacement_desc)
+        self.assertIn("handoff_code=capacity_switch", replacement_desc)
+        self.assertIsNone(detect_quota_exhausted(replacement_desc))
 
     def test_worker_teardown_runs_before_claim_release_and_aborts_failover_on_failure(self):
         self.executor.available_runners = ["codex", "claude"]
@@ -2164,6 +2282,8 @@ class FormationTests(unittest.TestCase):
         self.assertNotIn("demo_secret_887766", excerpt)
         self.assertIn("<REDACTED_SECRET>", excerpt)
         self.assertNotIn("demo_secret_887766", self.executor.spawns[1].description)
+        self.assertNotIn(excerpt, self.executor.spawns[1].description)
+        self.assertIsNone(detect_quota_exhausted(self.executor.spawns[1].description))
 
     def test_pair_qa_repair_rejects_mock_and_navigator_family(self):
         self.executor.available_runners = ["codex", "claude", "mock"]
@@ -2242,7 +2362,9 @@ class FormationTests(unittest.TestCase):
         spec = self.spec(
             "solo",
             runners=["claude"],
-            fleet=FleetConfig(target_host="auto", preferred_nodes=["node-bad", "node-good"]),
+            fleet=FleetConfig(
+                target_host="auto", preferred_nodes=["node-bad", "node-good"], allow_remote_spillover=True,
+            ),
             qa_policy=QaPolicy(skip_audit=True),
         )
         orch = self.orchestrator(spec)
@@ -2689,8 +2811,10 @@ class FormationTests(unittest.TestCase):
             with patch.object(orch2, "_prepare", side_effect=flaky_prepare):
                 res2 = orch2.execute()
             self.assertEqual(res2["status"], "failed")
-            # Because w1 failed inside _prepare, w2 must STILL pick the #1 runner (cursor-mid), not skip it.
-            self.assertEqual(prepared_runners, ["cursor-mid", "cursor-mid"])
+            # A failed prepare consumes no assignment, even when the leading healthy slot changes with telemetry.
+            self.assertEqual(len(prepared_runners), 2)
+            self.assertEqual(prepared_runners[0], prepared_runners[1])
+            self.assertNotIn(prepared_runners[0], {"cursor-high", "claude"})
 
     def test_decompose_shard_briefing_uses_shard_scoped_repo_rules(self):
         from hflow import repo_rules
@@ -2944,6 +3068,7 @@ class FormationTests(unittest.TestCase):
             runners=["claude"],
             fleet=FleetConfig(
                 target_host="auto",
+                allow_remote_spillover=True,
                 preferred_nodes=[],
                 default_max_concurrent=2,
                 machine_concurrency={"local": 2, "node-remote": 1},
@@ -3031,6 +3156,7 @@ class FormationTests(unittest.TestCase):
                 runners=["claude"],
                 fleet=FleetConfig(
                     target_host=target_host,
+                    allow_remote_spillover=True,
                     preferred_nodes=[],
                     default_max_concurrent=2,
                     machine_concurrency=machine_limits or {"local": 2, "node-remote": 2},
@@ -3186,6 +3312,70 @@ class FormationTests(unittest.TestCase):
         orch7._record_spawn(att)
         self.assertEqual(self.ledger.get_attempt(att.task.attempt_id)["terminal_id"], "hf-fallback-session")
 
+    def test_third_remote_spawn_failure_rebinds_attempt_locally(self):
+        from hflow.contracts import FleetConfig
+        from hflow.fleet import is_remote_host_tripped, record_remote_infra_failure, record_remote_infra_success
+
+        host = "unreachable-test"
+        self.addCleanup(record_remote_infra_success, host)
+        for _ in range(2):
+            record_remote_infra_failure(host, "ssh unavailable")
+        self.executor.available_runners = [RunnerProfile("claude", "cli", "claude", "", "claude", tier="high")]
+        run = self.orchestrator(self.spec(fleet=FleetConfig(target_host=host), isolation="worktree"))
+        run.fleet_nodes = [
+            FleetNode(host, host, online=True, available_clis=["claude"]),
+            FleetNode("local", "local", is_local=True, online=True, available_clis=["claude"]),
+        ]
+
+        def spawn(task):
+            if not task.node.is_local:
+                raise RuntimeError("Prepare remote worktree: ssh unavailable")
+
+        self.executor.on_spawn = spawn
+        with self._stub_local_cli({"claude": "/bin/claude"}):
+            result = run.execute()
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(is_remote_host_tripped(host))
+        self.assertEqual([t.node.id for t in self.executor.spawns], [host, "local"])
+        self.assertEqual([self.ledger.get_attempt(t.attempt_id)["host"] for t in self.executor.spawns], [host, "local"])
+
+    def test_balanced_auto_stays_local_unless_remote_placement_is_authorized(self):
+        from hflow.contracts import FleetConfig
+        from hflow.fleet import record_remote_infra_failure, record_remote_infra_success
+
+        local = FleetNode("local", "local", online=True, is_local=True, available_clis=["claude"])
+        remote = FleetNode("linux", "linux", online=True, available_clis=["claude"], active_jobs=1)
+        windows = FleetNode("win", "win", os="windows", online=True, available_clis=["claude"])
+        tripped = FleetNode("broken", "broken", online=True, available_clis=["claude"])
+
+        def prepare(name, nodes, **settings):
+            spec = self.spec(
+                "solo", profile="balanced", runners=["claude"], task_id=name,
+                fleet=FleetConfig(load_balance_strategy="balanced", default_max_concurrent=4, **settings),
+            )
+            orch = self.orchestrator(spec)
+            orch.fleet_nodes = nodes
+            orch._profiles["claude"] = RunnerProfile("claude", "cli", "claude", "", "claude", tier="high")
+            orch.run_id = self.ledger.create_run(
+                spec, base_sha=self.base, target_ref="HEAD", resolved_mode="solo",
+            )["run_id"]
+            return orch._prepare(name, "claude", mode="solo", base_sha=self.base, work_dir=str(self.repo), branch=name)
+
+        with self._stub_local_cli({"claude": None}):
+            with self.assertRaisesRegex(RuntimeError, "No eligible fleet node"):
+                prepare("default-auto", [local, remote])
+            pinned = prepare("explicit", [local, remote], target_host="linux")
+            self.assertEqual(pinned.task.node.id, "linux")
+
+            self.addCleanup(record_remote_infra_success, tripped.host_alias)
+            for _ in range(3):
+                record_remote_infra_failure(tripped.host_alias, "ssh unavailable")
+            eligible = prepare(
+                "fallback", [local, windows, tripped, remote], allow_remote_spillover=True,
+                preferred_nodes=["win", "broken", "linux"],
+            )
+            self.assertEqual(eligible.task.node.id, "linux")
+
     def test_auto_local_first_respects_local_probe_availability_and_backoff(self):
         from hflow.contracts import FleetConfig, FleetNode
 
@@ -3205,6 +3395,7 @@ class FormationTests(unittest.TestCase):
                 runners=["claude"],
                 fleet=FleetConfig(
                     target_host=target_host,
+                    allow_remote_spillover=True,
                     preferred_nodes=[],
                     default_max_concurrent=2,
                     machine_concurrency={"local": 2, "node-remote": 2},
@@ -3619,6 +3810,27 @@ class FormationTests(unittest.TestCase):
         )
         attempt = _Attempt(task, sha=self.base, started_at=time.monotonic())
         return orch, attempt
+
+    def test_cli_usage_for_attempt_reads_worker_result_sources_without_handle(self):
+        orch, attempt = self._prepare_verify_attempt(attempt_id="att-usage")
+        log_path = self.root / "usage.jsonl"
+        log_path.write_text(json.dumps({
+            "usage": {"input_tokens": 1234, "output_tokens": 56}, "cost_usd": 0.012345,
+        }) + "\n", encoding="utf-8")
+        text = "Input tokens: 1,234\nOutput tokens: 56\nCost: $0.012345"
+        for key, value, source in (
+            ("log_path", str(log_path), "cli_json"),
+            ("usage_text", text, "cli_text"),
+            ("output_tail", text, "cli_text"),
+        ):
+            with self.subTest(key=key):
+                attempt.result = {key: value}
+                usage = orch._cli_usage_for_attempt(attempt)
+                self.assertEqual(usage["input_tokens"], 1234)
+                self.assertEqual(usage["output_tokens"], 56)
+                self.assertEqual(usage["cost_usd_micros"], 12345)
+                self.assertEqual(usage["usage_source"], source)
+                self.assertEqual(usage["run_id"], orch.run_id)
 
     def test_verify_sequence_preserves_first_failure_and_blocks_shard_acceptance(self):
         from hflow.contracts import ComputeNodeStatus
