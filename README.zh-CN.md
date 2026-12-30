@@ -396,6 +396,7 @@ hflow models diff                           # 比对模型目录与槽位漂移�
 - 规则包仅存放在本机 `$HFLOW_HOME/rules/<pack>/`，包含 `rule.json`、`RULES.md` 及可选的 `check.py` / `check.sh` 钩子（也支持单文件 `$HFLOW_HOME/rules/<pack>.rule.json`）。
 - 跨主仓、worktree 与共享克隆解析规范仓库身份，支持按 `repo_names`、`remotes`、`package_names`、`root_commits`、`path_globs` 匹配。
 - 支持 **5 个阶段**（由 `stages.<stage>.commands`、`skip_script` 与钩子结果 JSON 控制）：`briefing`、`verify`、`qa`、`closeout` 在编排与收尾期间自动触发，`release` 通过 `hflow rules check --stage release` 手动触发（`make release` 不会自动调用）。命中后自动注入约束与验收标准、提升 `min_risk_tier`、提供 `ui_verify` 默认配置与仓库自主交付标准（`delivery`），并拦截 `closeout --apply`。
+- 规则命令与检查脚本默认超时为 **300 秒**，带 `--produce`（`produce=True`）时默认放宽至 **1800 秒**。可在 `rule.json` 中通过 `timeout_secs` / `produce_timeout_secs`（`30–7200` 整数）按规则包配置，或通过环境变量 `HFLOW_RULE_CHECK_TIMEOUT` / `HFLOW_RULE_PRODUCE_TIMEOUT` 单次覆盖（正整数钳制在 `30–7200` 秒；非法或非正值回退至规则包配置或内置默认值）。
 - 未安装任何启用规则包时直接跳过 Git 身份探测；存在启用规则包但未命中当前仓库时跳过所有钩子（`no_rules`）。
 
 ```bash
@@ -724,6 +725,8 @@ hflow ui --run "$RUN_ID"
 | `HFLOW_DELIVERY_TARGET` | 覆盖自主交付默认目标（`local_commit`、`local_merge`、`push_branch`、`open_pr`、`pr_auto_merge` 或 `custom_ship`；默认 `pr_auto_merge`） |
 | `HFLOW_DELIVERY_INBOX` | 设为 `0`/`false`/`no`/`off` 或 `1`/`true`/`yes`/`on` 覆盖 `delivery.notify_inbox`（`needs_human` 时是否发 Plannotator Inbox 决策卡，默认 `true`） |
 | `HFLOW_DELIVERY_JUDGE_TIMEOUT_SECS` | 覆盖 Release Judge 无头裁判超时秒数（默认 `300`，钳制 `30–1800`） |
+| `HFLOW_RULE_CHECK_TIMEOUT` | 覆盖仓库 Rules 非 `produce` 检查超时秒数（默认 `300`，正整数钳制在 `30–7200`；非法或非正值回退至 `rule.json` 的 `timeout_secs` 或 `300`） |
+| `HFLOW_RULE_PRODUCE_TIMEOUT` | 覆盖仓库 Rules `--produce` 检查超时秒数（默认 `1800`，正整数钳制在 `30–7200`；非法或非正值回退至 `rule.json` 的 `produce_timeout_secs` 或 `1800`） |
 | `HFLOW_DISABLE_ADAPT_HOOKS` | 设为 `1` 关闭任务后 / 运行后本地执行器适配钩子与漂移事件落盘 |
 | `HFLOW_DISABLE_EVOLVE` | 设为 `1`/`true`/`yes`/`on` 关闭运行后自动演进审查，并跳过已批准经验向简报的注入 |
 | `HFLOW_EVOLVE_NOTIFY` | 运行后审查通知方式：`inbox`、`terminal` 或 `off`（默认 `inbox`）。`off` 同时抑制 stderr 待审提案提示 |

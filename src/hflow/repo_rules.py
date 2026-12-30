@@ -42,6 +42,11 @@ _HOOK_STATUSES = {"pass", "skip", "warn", "pending_gate", "blocked", "error"}
 _FAILED_STATUSES = {"pending_gate", "blocked", "error"}
 _GIT_TIMEOUT = 10
 _CHECK_TIMEOUT = 300
+_PRODUCE_CHECK_TIMEOUT = 1800
+_MIN_CHECK_TIMEOUT = 30
+_MAX_CHECK_TIMEOUT = 7200
+ENV_HFLOW_RULE_CHECK_TIMEOUT = "HFLOW_RULE_CHECK_TIMEOUT"
+ENV_HFLOW_RULE_PRODUCE_TIMEOUT = "HFLOW_RULE_PRODUCE_TIMEOUT"
 
 
 @dataclass(frozen=True)
@@ -83,12 +88,17 @@ class RulePack:
     check_script: str = ""
     ui_verify: dict[str, Any] = field(default_factory=dict)
     delivery: dict[str, Any] = field(default_factory=dict)
+    timeout_secs: int | None = None
+    produce_timeout_secs: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["constraints"] = list(self.constraints)
         d["acceptance_criteria"] = list(self.acceptance_criteria)
         d["extra_verify_commands"] = list(self.extra_verify_commands)
+        for key in ("timeout_secs", "produce_timeout_secs"):
+            if d[key] is None:
+                d.pop(key, None)
         return d
 
 
@@ -463,6 +473,50 @@ def _parse_pack_delivery(raw: dict[str, Any]) -> dict[str, Any]:
     return DeliveryPolicy.from_dict(data).to_dict()
 
 
+def _parse_rule_timeout_field(data: dict[str, Any], key: str) -> int | None:
+    if key not in data:
+        return None
+    value = data[key]
+    if isinstance(value, bool) or not isinstance(value, int) or not _MIN_CHECK_TIMEOUT <= value <= _MAX_CHECK_TIMEOUT:
+        raise ValueError(f"{key} must be an integer in [{_MIN_CHECK_TIMEOUT}, {_MAX_CHECK_TIMEOUT}]")
+    return value
+
+
+def _parse_timeout_override(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        if value <= 0:
+            return None
+        return max(_MIN_CHECK_TIMEOUT, min(_MAX_CHECK_TIMEOUT, value))
+    if isinstance(value, str):
+        match = re.fullmatch(r"([+-]?)([0-9]+)", value.strip())
+        if match is None:
+            return None
+        sign, digits = match.groups()
+        digits = digits.lstrip("0")
+        if not digits or sign == "-":
+            return None
+        if len(digits) > len(str(_MAX_CHECK_TIMEOUT)):
+            return _MAX_CHECK_TIMEOUT
+        return max(_MIN_CHECK_TIMEOUT, min(_MAX_CHECK_TIMEOUT, int(digits)))
+    return None
+
+
+def _resolve_check_timeout(pack: RulePack | None = None, *, produce: bool = False) -> int | float:
+    default = _PRODUCE_CHECK_TIMEOUT if produce else _CHECK_TIMEOUT
+    env_key = ENV_HFLOW_RULE_PRODUCE_TIMEOUT if produce else ENV_HFLOW_RULE_CHECK_TIMEOUT
+    env_override = _parse_timeout_override(os.environ.get(env_key))
+    if env_override is not None:
+        return env_override
+    if pack is not None:
+        pack_raw = pack.produce_timeout_secs if produce else pack.timeout_secs
+        pack_override = _parse_timeout_override(pack_raw)
+        if pack_override is not None:
+            return pack_override
+    return default
+
+
 def _load_rule_pack(root: Path, config: Path, pack_id: str, *, directory_pack: bool) -> RulePack:
     raw = json.loads(config.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
@@ -519,6 +573,8 @@ def _load_rule_pack(root: Path, config: Path, pack_id: str, *, directory_pack: b
         extra_verify_commands=_strings(raw, "extra_verify_commands"), min_risk_tier=min_risk_tier,
         stages=stages, check_script=str(scripts[0]) if scripts else "",
         ui_verify=_parse_pack_ui_verify(raw), delivery=_parse_pack_delivery(raw),
+        timeout_secs=_parse_rule_timeout_field(raw, "timeout_secs"),
+        produce_timeout_secs=_parse_rule_timeout_field(raw, "produce_timeout_secs"),
     )
 
 
@@ -663,8 +719,18 @@ def resolve_repo_delivery(
 
 
 def _run_check(
-    argv: list[str], context: dict[str, Any], result: RuleStageResult, label: str,
+    argv: list[str],
+    context: dict[str, Any],
+    result: RuleStageResult,
+    label: str,
+    *,
+    timeout_secs: int | float | None = None,
 ) -> dict[str, Any]:
+    timeout = (
+        _resolve_check_timeout(produce=bool(context.get("produce", False)))
+        if timeout_secs is None
+        else timeout_secs
+    )
     env = dict(os.environ, HFLOW_HOME=context["home"])
     for field_name in (
         "pack_id", "stage", "repo_root", "work_dir", "target_sha", "base_sha",
@@ -679,7 +745,7 @@ def _run_check(
             errors="replace", start_new_session=True,
         ) as proc:
             try:
-                stdout, stderr = proc.communicate(json.dumps(context) + "\n", timeout=_CHECK_TIMEOUT)
+                stdout, stderr = proc.communicate(json.dumps(context) + "\n", timeout=timeout)
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -747,6 +813,7 @@ def _evaluate_pack(
         evidence = home / "rule-evidence" / pack.pack_id / run_key / stage
         _contained_path(home, evidence).mkdir(parents=True, exist_ok=True)
         context = dict(context, pack_id=pack.pack_id, artifact_dir=str(evidence))
+        timeout_secs = _resolve_check_timeout(pack, produce=bool(context.get("produce", False)))
         with tempfile.TemporaryDirectory(prefix="hflow-rule-") as tmp:
             result_dir = Path(tmp).resolve()
             scratch_dir = result_dir / "scratch"
@@ -755,7 +822,10 @@ def _evaluate_pack(
             command_logs = []
             for index, command in enumerate(commands, 1):
                 local = dict(context, result_file=str(result_dir / f"command-{index}.json"))
-                checked = _run_check(["/bin/sh", "-c", command], local, result, f"Command {index} ({command})")
+                checked = _run_check(
+                    ["/bin/sh", "-c", command], local, result, f"Command {index} ({command})",
+                    timeout_secs=timeout_secs,
+                )
                 command_logs.append({"command": command, **checked})
             if command_logs:
                 result.details["commands"] = command_logs
@@ -767,7 +837,10 @@ def _evaluate_pack(
                 interpreter = sys.executable if script.suffix == ".py" else "/bin/sh"
                 result_file = result_dir / "result.json"
                 local = dict(context, result_file=str(result_file))
-                checked = _run_check([interpreter, str(script)], local, result, "Check script")
+                checked = _run_check(
+                    [interpreter, str(script)], local, result, "Check script",
+                    timeout_secs=timeout_secs,
+                )
                 result.details["script"] = checked
                 if "returncode" in checked:
                     _read_hook_result(result, result_file, checked["stdout"], ran_commands=bool(commands))
