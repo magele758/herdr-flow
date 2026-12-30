@@ -639,7 +639,7 @@ def build_native_multi_agent_directive(
         if turbo:
             return (
                 f"{NATIVE_MULTI_AGENT_HEADER}\n"
-                f"- 当前为 TURBO 只读核查模式（角色: {role}），按聚焦轻量模式处理：不要扇出 4–8 个只读子 Agent，"
+                f"- 当前为 TURBO 只读核查模式（角色: {role}），按聚焦轻量模式处理：不要盲目并发扇出大量只读子 Agent，"
                 "以免只读审计超时。\n"
                 "- 默认单路精准核查；仅当核查面确实超大（跨模块/多子系统）时，才按需拆 0–2 个只读辅助子 Agent 按核查维度"
                 "（架构、边界条件、安全/回归、测试覆盖、调用链）分担，再由你统一交叉核验并汇总结论。\n"
@@ -678,7 +678,7 @@ def build_native_multi_agent_directive(
             return (
                 f"{NATIVE_MULTI_AGENT_HEADER}\n"
                 "- 当前为 TURBO 轻量任务：优先原地快速完成，最多按需拆 0–2 个只读辅助子 Agent"
-                "（1–2 个小文件且上下文清晰时直接原地完成，不必为并行而强拆；禁止为凑数强开 4–8 路全速扇出）。\n"
+                "（1–2 个小文件且上下文清晰时直接原地完成，不必为并行而强拆；禁止为凑数盲目大规模全速扇出）。\n"
                 f"- 如确需拆分：{hint}，且只派只读调研类子任务，实现与验收仍由你原地收口。\n"
                 f"- 边界红线：{boundary}{redline}"
             )
