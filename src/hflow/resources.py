@@ -1049,9 +1049,9 @@ def rank_runners_by_latency_and_complexity(
         else:
             health_band = 0
 
-        # Ignore sub-250ms synthetic/mock jitter (e.g. unmeasured 0s seeds plus a single
-        # millisecond mock run) so scheduling noise does not scramble configured slot order.
-        measured_latency_ms = latency_ms if (latency_ms is not None and latency_ms >= 250.0) else None
+        # Ignore sub-second synthetic/mock jitter (e.g. unmeasured 0s seeds plus a mock run
+        # taking tens or hundreds of ms on CI) so scheduling noise cannot scramble slot order.
+        measured_latency_ms = latency_ms if (latency_ms is not None and latency_ms >= 1000.0) else None
         eff_latency_ms = measured_latency_ms if measured_latency_ms is not None else _DEFAULT_LATENCY_PRIOR_MS
         rounded_rel = round(reliability, 4)
 
@@ -1066,8 +1066,11 @@ def rank_runners_by_latency_and_complexity(
         elif not latency_weight:
             key = (health_band, tier_rank, -rounded_rel, idx)
         elif health_band == 0:
+            # Preserve the quality-first tier boundary on `medium` tasks: `high` and `mid`
+            # slots compete on latency/reliability while `low`/other slots never jump ahead.
+            tier_band = 0 if (norm_complexity == "simple" or tier_rank <= 1) else tier_rank
             expected_ms = round(eff_latency_ms / max(reliability, 0.1), 2)
-            key = (0, expected_ms, -rounded_rel, idx)
+            key = (0, tier_band, expected_ms, -rounded_rel, idx)
         else:
             key = (health_band, -rounded_rel, round(eff_latency_ms, 2), tier_rank, idx)
 

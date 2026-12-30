@@ -3382,6 +3382,18 @@ class LatencyComplexityRankingTests(ResourceTestCase):
         ranked_complex = rank_runners_by_latency_and_complexity(candidates, telemetry, complexity="complex")
         self.assertEqual(ranked_complex, ["agy", "codex", "cursor-mid", "grok", "omp"])
 
+        # Quality-first guard on medium: healthy low-tier slot (omp) must never jump ahead of
+        # healthy high/mid slots even if omp reports faster latency.
+        low_fast = {
+            "omp": {"total": 10, "reliability": 0.95, "p50_duration_ms": 5_000, "degraded": False},
+            "cursor-mid": {"total": 10, "reliability": 0.90, "p50_duration_ms": 60_000, "degraded": False},
+            "codex": {"total": 10, "reliability": 0.90, "p50_duration_ms": 90_000, "degraded": False},
+        }
+        self.assertEqual(
+            rank_runners_by_latency_and_complexity(["omp", "codex", "cursor-mid"], low_fast, complexity="medium"),
+            ["cursor-mid", "codex", "omp"],
+        )
+
         # complex tie-break: same tier and same reliability -> faster latency wins (codex over agy).
         tied = {
             "agy": RunnerTelemetryStats(key="agy", total=10, reliability=0.92, avg_duration_secs=1086.0),
