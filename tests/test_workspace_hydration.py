@@ -25,6 +25,7 @@ from hflow.workspace_hydration import (
     discover_hydratable_paths,
     hydrate_workspace,
     is_forbidden_hydration_path,
+    preflight_hydrated_workspace,
     resolve_hydration_policy,
 )
 
@@ -539,6 +540,126 @@ class WorkspaceHydrationTests(unittest.TestCase):
         scoped_link = worktree / "node_modules/@scope/core"
         self.assertTrue(scoped_link.is_symlink())
         self.assertEqual(scoped_link.resolve(), (worktree / "packages/core").resolve())
+
+    def test_linked_node_modules_is_hydrated_without_bypassing_git_gates(self) -> None:
+        self.init_repo("node_modules/\ndist/\n")
+        shared = self.root / "shared"
+        self.write("lib/value.js", "dependency", shared)
+        link = self.repo / "node_modules"
+        link.symlink_to("../shared", target_is_directory=True)
+        (self.repo / "dist").symlink_to(shared, target_is_directory=True)
+        result = hydrate_workspace(self.repo, self.dest, mode="symlink")
+        self.assertEqual(result.hydrated_paths, ["node_modules"])
+        self.assertEqual((self.dest / "node_modules").readlink(), shared)
+        self.write(".gitignore", "node_modules/*\n")
+        self.assertEqual(discover_hydratable_paths(self.repo, self.repo, HydrationPolicy()), [])
+        self.write(".gitignore", "node_modules/\n")
+        self.git(self.repo, "add", "-f", "node_modules")
+        self.assertEqual(discover_hydratable_paths(self.repo, self.repo, HydrationPolicy()), [])
+
+    def test_invalid_dependency_links_do_not_mask_repository_fallback(self) -> None:
+        self.init_repo("node_modules/\n")
+        self.write("node_modules/tool/index.js", "fallback")
+        source = self.root / "derived"
+        source.mkdir()
+        for target in ("node_modules", "missing", self.write("file", "file"), self.repo / ".git"):
+            with self.subTest(target=target):
+                link = source / "node_modules"
+                link.symlink_to(target)
+                self.assertEqual(discover_hydratable_paths(source, self.repo, HydrationPolicy()), [
+                    (self.repo / "node_modules", "node_modules", "dep"),
+                ])
+                link.unlink()
+
+    def test_derived_mirror_rebases_workspace_and_external_bin_links(self) -> None:
+        self.init_repo("node_modules/\n", {"packages/pkg/index.js": "original"})
+        source = self.root / "derived"
+        source.mkdir()
+        (source / "node_modules").symlink_to(self.repo / "node_modules", target_is_directory=True)
+        scope = self.repo / "node_modules/@scope"
+        scope.mkdir(parents=True)
+        (scope / "pkg").symlink_to("../../packages/pkg")
+        (scope / "shared").symlink_to("../../../shared")
+        shared = self.write("shared/index.js", "shared", self.root)
+        tool = self.write("node_modules/typescript/bin/tsc", "compiler")
+        bins = self.repo / "node_modules/.bin"
+        bins.mkdir()
+        (bins / "tsc").symlink_to("../typescript/bin/tsc")
+        dest = self.root / "nested/worktree"
+        self.git(self.root, "clone", "--quiet", str(self.repo), str(dest))
+        self.write("packages/pkg/index.js", "edited", dest)
+        with patch.object(workspace_hydration, "clone_entry_cow", return_value=(False, "ENOTSUP")):
+            result = hydrate_workspace(source, dest, repo_root=self.repo)
+        self.assertEqual(result.errors, [])
+        self.assertEqual(result.items[0].source, str(source / "node_modules"))
+        self.assertEqual((dest / "node_modules/@scope/pkg/index.js").read_text(), "edited")
+        self.assertEqual((dest / "node_modules/@scope/shared/index.js").resolve(strict=True), shared)
+        binary = dest / "node_modules/.bin/tsc"
+        self.assertFalse(binary.parent.is_symlink())
+        self.assertEqual(binary.resolve(strict=True), tool)
+        self.assertEqual(result.warnings, [])
+
+    def test_preflight_reports_then_repairs_local_and_shared_links(self) -> None:
+        package = self.write("packages/pkg/index.js", "edited", self.dest)
+        scoped = "apps/site/node_modules/@scope/pkg"
+        binary = "packages/pkg/node_modules/.bin/tsc"
+        for rel in (scoped, binary):
+            link = self.dest / rel
+            link.parent.mkdir(parents=True)
+            link.symlink_to("stale")
+        (self.repo / scoped).parent.mkdir(parents=True)
+        (self.repo / scoped).symlink_to("../../../../packages/pkg")
+        tool = self.write(binary, "compiler")
+        with patch.object(subprocess, "run", side_effect=AssertionError("preflight spawned a process")):
+            dry = preflight_hydrated_workspace(self.dest, source_dir=self.repo, repair=False)
+            self.assertCountEqual(dry["broken_links"], [scoped, binary])
+            self.assertIn("tsc", dry["missing_bins"])
+            self.assertEqual((self.dest / scoped).readlink(), Path("stale"))
+            repaired = preflight_hydrated_workspace(self.dest, repo_root=self.repo)
+        self.assertEqual(repaired["repaired"], 2)
+        self.assertEqual(repaired["broken_links"], [])
+        self.assertEqual(repaired["missing_bins"], [])
+        self.assertEqual((self.dest / scoped / "index.js").resolve(strict=True), package)
+        self.assertEqual((self.dest / binary).resolve(strict=True), tool)
+
+    def test_automatic_preflight_repairs_nested_copy_and_reports_residual_breakage(self) -> None:
+        self.init_repo("node_modules/\n", {"web/package.json": "{}"})
+        script = self.write("shared/cli", "runner")
+        bins = self.repo / "web/node_modules/.bin"
+        bins.mkdir(parents=True)
+        (bins / "run").symlink_to("../../../shared/cli")
+        (bins / "tsc").symlink_to("../typescript/bin/tsc")
+        result = hydrate_workspace(self.repo, self.dest, mode="copy")
+        self.assertEqual(result.to_dict()["repaired_links"], 1)
+        self.assertEqual((self.dest / "web/node_modules/.bin/run").resolve(strict=True), script)
+        self.assertTrue(any("tsc" in warning for warning in result.to_dict()["warnings"]))
+        self.assertEqual(result.errors, [])
+
+    def test_preflight_does_not_repair_through_shared_directories(self) -> None:
+        other = self.root / "outside"
+        rel = "node_modules/.bin/tsc"
+        self.write(rel, "compiler")
+        original = other / rel
+        original.parent.mkdir(parents=True)
+        original.symlink_to("missing")
+        for parent in ("node_modules", "node_modules/.bin"):
+            with self.subTest(parent=parent):
+                dest = self.dest / Path(parent).name
+                (dest / parent).parent.mkdir(parents=True)
+                (dest / parent).symlink_to(other / parent)
+                report = preflight_hydrated_workspace(dest, source_dir=self.repo)
+                self.assertEqual(report["broken_links"], [rel])
+                self.assertEqual(report["repaired"], 0)
+                self.assertEqual(original.readlink(), Path("missing"))
+
+    def test_missing_install_and_missing_compiler_are_reported(self) -> None:
+        self.init_repo("node_modules/\n", {"package.json": "{}"})
+        self.write("package.json", "{}", self.dest)
+        result = hydrate_workspace(self.repo, self.dest)
+        self.assertTrue(any("node_modules" in warning for warning in result.warnings))
+        self.assertEqual(result.errors, [])
+        self.write("node_modules/typescript/bin/tsc", "compiler", self.dest)
+        self.assertIn("tsc", preflight_hydrated_workspace(self.dest)["missing_bins"])
 
 
 if __name__ == "__main__":
