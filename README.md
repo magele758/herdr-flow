@@ -422,6 +422,7 @@ Keep repository-specific guardrails (such as capability evaluation non-regressio
 - Packs live under `$HFLOW_HOME/rules/<pack>/` with `rule.json`, `RULES.md`, and an optional `check.py` or `check.sh` hook (or single-file `$HFLOW_HOME/rules/<pack>.rule.json`).
 - Resolves canonical repository identity across checkouts, worktrees, and shared clones via `repo_names`, `remotes`, `package_names`, `root_commits`, and `path_globs`.
 - Supports **5 stages** (configured via `stages.<stage>.commands`, `skip_script`, and hook result JSON): `briefing`, `verify`, `qa`, and `closeout` run automatically during orchestration/closeout, while `release` is invoked explicitly via `hflow rules check --stage release` (`make release` does not call it automatically). Matched packs inject constraints and acceptance criteria, raise `min_risk_tier`, supply `ui_verify` defaults, and gate `closeout --apply`.
+- Hook commands and check scripts default to a **300s** timeout (or **1800s** when invoked with `--produce` / `produce=True`). Override per pack via `timeout_secs` / `produce_timeout_secs` in `rule.json` (integer in `30–7200`), or per invocation via `HFLOW_RULE_CHECK_TIMEOUT` / `HFLOW_RULE_PRODUCE_TIMEOUT` (positive integer clamped to `30–7200`; invalid or non-positive values fall back to the pack setting or built-in default).
 - When no enabled packs exist, `hflow` skips Git identity checks entirely; when enabled packs exist, unmatched repositories skip all hooks (`no_rules`).
 
 ```bash
@@ -718,6 +719,8 @@ The global flag `-C <repo>` switches working directory before execution. Shared 
 | `HFLOW_DELIVERY_TARGET` | Override the local default with any of the six delivery targets |
 | `HFLOW_DELIVERY_INBOX` | Set to `0` or `1` to disable or enable delivery escalation in the Plannotator Inbox (enabled by default) |
 | `HFLOW_DELIVERY_JUDGE_TIMEOUT_SECS` | Override `delivery.judge_timeout_secs` for the Release Judge (default `300`, clamped `30–1800`) |
+| `HFLOW_RULE_CHECK_TIMEOUT` | Override Repo Rules non-`produce` check timeout in seconds (default `300`, positive integer clamped to `30–7200`; invalid or non-positive values fall back to `rule.json` `timeout_secs` or `300`) |
+| `HFLOW_RULE_PRODUCE_TIMEOUT` | Override Repo Rules `--produce` check timeout in seconds (default `1800`, positive integer clamped to `30–7200`; invalid or non-positive values fall back to `rule.json` `produce_timeout_secs` or `1800`) |
 | `HFLOW_DISABLE_ADAPT_HOOKS` | Set to `1` to disable post-task and post-run executor adaptation hooks |
 | `HFLOW_DISABLE_WATCHDOG` | Set to `1` to disable the background coordinator watchdog that reaps run terminals and cancels the run if the coordinator is SIGKILLed |
 | `HFLOW_DISABLE_EVOLVE` | Set to `1` / `true` / `yes` / `on` to disable post-run review and briefing lesson injection |
