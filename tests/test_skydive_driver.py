@@ -179,6 +179,14 @@ class ReportServerTests(unittest.TestCase):
                 urllib.request.urlopen(base + "/missing", timeout=2)
             self.assertIn(raised.exception.code, (400, 404))
 
+    def test_direct_skydive_report_server_defaults_to_skydive_report_filename(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-rs-direct-") as raw_dir:
+            out = Path(raw_dir)
+            fake_server = type("Srv", (), {"server_port": 12345})()
+            fake_thread = type("Thr", (), {"is_alive": lambda self: False})()
+            rs = skydive_driver.ReportServer(fake_server, fake_thread, out, "run-direct", object())
+            self.assertEqual(rs.report_path, out / "skydive-report.json")
+
 
 class PromptAndCaptureTests(unittest.TestCase):
     def test_prompt_contains_callback_and_guardrails(self) -> None:

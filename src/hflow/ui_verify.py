@@ -35,7 +35,7 @@ from .contracts import (
     new_id,
     ui_verify_config,
 )
-from . import skydive_driver, ui_review
+from . import desktop_e2e, koto_driver, skydive_driver, ui_review
 
 
 _MAX_MEDIA_BYTES = 50 * 1024 * 1024
@@ -91,7 +91,34 @@ _ALLOWED_OPS = frozenset({"goto", "click", "fill", "wait", "assert_text", "scree
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _FORBIDDEN_SCHEMES = frozenset({"javascript", "file", "data", "vbscript"})
 _BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._\-+/=]+", re.IGNORECASE)
-_SECRET_KV_RE = re.compile(r"(?i)\b(token|key|secret|password)\s*=\s*\S+")
+_SECRET_KV_RE = re.compile(
+    r"""(?i)\b(xsec_token|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|api[_-]?key|apiKey|client[_-]?secret|clientSecret|private[_-]?key|privateKey|token|key|secret|password|passwd)\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;&]+)"""
+)
+_JSON_SECRET_KV_RE = re.compile(
+    r"""(?i)(["'])(xsec_token|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|api[_-]?key|apiKey|client[_-]?secret|clientSecret|private[_-]?key|privateKey|token|secret|password|passwd|authorization|cookie|set-cookie)\1(\s*:\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
+)
+_SENSITIVE_OBJ_KEYS = frozenset({
+    "authorization",
+    "cookie",
+    "cookies",
+    "setcookie",
+    "headers",
+    "requestheaders",
+    "responseheaders",
+    "token",
+    "accesstoken",
+    "authtoken",
+    "refreshtoken",
+    "idtoken",
+    "sessiontoken",
+    "xsectoken",
+    "apikey",
+    "secret",
+    "clientsecret",
+    "privatekey",
+    "password",
+    "passwd",
+})
 _HOME_RE = re.compile(r"(?:/Users|/home)/[^\s\"']+")
 _READY_RE = re.compile(br"HFLOW_UI_READY\s+(\S+)")
 
@@ -164,10 +191,14 @@ class UiVerifyRunResult:
 
 
 def redact_text(text: str, *, limit: int = _OUTPUT_TAIL_LIMIT) -> str:
-    """Redact bearer tokens, secret assignments, and home-directory paths."""
+    """Redact bearer tokens, secret assignments, JSON credentials, and home-directory paths."""
     if not text:
         return ""
     out = _BEARER_RE.sub("Bearer <REDACTED>", text)
+    out = _JSON_SECRET_KV_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}{m.group(4)[0]}<REDACTED>{m.group(4)[0]}",
+        out,
+    )
     out = _SECRET_KV_RE.sub(lambda match: f"{match.group(1)}=<REDACTED>", out)
     home = str(Path.home())
     if home and home not in ("/", "") and home in out:
@@ -192,6 +223,9 @@ def _redact_obj(value: Any, depth: int = 0) -> Any:
         for index, (key, item) in enumerate(value.items()):
             if index >= 50:
                 break
+            norm_key = re.sub(r"[^a-z0-9]", "", str(key).lower())
+            if norm_key in _SENSITIVE_OBJ_KEYS:
+                continue
             redacted[str(key)[:80]] = _redact_obj(item, depth + 1)
         return redacted
     return redact_text(str(value), limit=_TEXT_LIMIT)
@@ -519,7 +553,7 @@ def classify_ui_task(
         return _decision(True, "mode_always", signals=["mode:always"])
 
     strong_text, weak_text, negative, text_labels = _text_signals(title, description)
-    if policy.record_command.strip() or policy.video_path.strip() or policy.driver == "skydive" or _scenario_actions(policy):
+    if policy.record_command.strip() or policy.video_path.strip() or policy.driver in ("skydive", "koto") or _scenario_actions(policy):
         return _decision(True, "explicit", signals=["explicit", *text_labels])
 
     strong_paths, weak_paths, file_labels = _partition_signals(paths)
@@ -642,13 +676,17 @@ def _prepare_output_dir(output_dir: str | Path) -> Path:
 
 
 def _write_private(path: Path, content: str) -> None:
+    if path.is_symlink() or desktop_e2e.has_symlink_component(path):
+        raise OSError(f"Refusing to write through symlink path: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
     try:
         os.write(fd, content.encode("utf-8"))
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
     finally:
         os.close(fd)
-    os.chmod(path, 0o600)
 
 
 def _loopback_url(url: str) -> bool:
@@ -1765,9 +1803,12 @@ def _capture_remote(
         return None
     from .compute_pool import ComputePool, remote_checkout_ignores_dirty_edits
 
-    if remote_checkout_ignores_dirty_edits(work_dir, subject_sha) or (
-        not subject_sha and _worktree_is_dirty(work_dir)
-    ):
+    try:
+        if remote_checkout_ignores_dirty_edits(work_dir, subject_sha) or (
+            not subject_sha and _worktree_is_dirty(work_dir)
+        ):
+            return None
+    except Exception:
         return None
     if compute_pool is None:
         compute_pool = ComputePool()
@@ -1846,7 +1887,8 @@ def merge_ui_verify_policy(
     pool = config.get("compute_pool") if isinstance(config.get("compute_pool"), dict) else config
     host = str(pool.get("ui_host", pool.get("uiHost", "")) or "").strip()
     if pool.get("enabled") and host and host.lower() != "local":
-        return replace(policy, capture_host=host)
+        merged = replace(policy, capture_host=host)
+        return merged.carry_explicit_fields(policy.explicit_fields())
     return policy
 
 
@@ -1908,7 +1950,7 @@ def _skydive_prompt(policy: UiVerifyPolicy, work_dir: str) -> tuple[str, str]:
     if not path.is_absolute():
         path = Path(work_dir).expanduser() / path
     try:
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > 256 * 1024:
+        if desktop_e2e.has_symlink_component(path) or not path.is_file() or path.stat().st_size > 256 * 1024:
             return "", "missing_skydive_prompt_file"
         return path.read_text(encoding="utf-8", errors="replace").strip(), ""
     except OSError:
@@ -1986,6 +2028,156 @@ def _capture_skydive(
         return _capture_internal_error(exc, out, mode_used="skydive", runner_used="skydive")
 
 
+def _koto_prompt(policy: UiVerifyPolicy, work_dir: str) -> tuple[str, str]:
+    """Return (prompt, error_reason); the prompt file overrides inline text."""
+    raw = (policy.koto_prompt_file or "").strip()
+    if not raw:
+        return (policy.koto_prompt or "").strip(), ""
+    path = Path(raw).expanduser()
+    base = None
+    if not path.is_absolute():
+        base = Path(work_dir).expanduser()
+        path = base / path
+    try:
+        if desktop_e2e.has_symlink_component(path, base=base) or not path.is_file() or path.stat().st_size > 256 * 1024:
+            return "", "missing_koto_prompt_file"
+        return path.read_text(encoding="utf-8", errors="replace").strip(), ""
+    except OSError:
+        return "", "missing_koto_prompt_file"
+
+
+def _koto_optional_telemetry(raw: dict[str, Any]) -> dict[str, Any]:
+    extras: dict[str, Any] = {}
+    mapping = (
+        ("report_path", "koto_report_path"),
+        ("prompt_path", "koto_prompt_path"),
+        ("koto_url", "koto_url"),
+        ("confirm_policy", "koto_confirm_policy"),
+        ("confirm_blocked", "koto_confirm_blocked"),
+        ("koto_logs", "koto_logs"),
+        ("koto_telemetry", "koto_telemetry"),
+        ("koto_snapshot", "koto_snapshot"),
+    )
+    for src, dest in mapping:
+        value = raw.get(src)
+        if value in (None, "", [], {}, False):
+            continue
+        extras[dest] = value
+    return extras
+
+
+def _capture_koto(
+    policy: UiVerifyPolicy,
+    *,
+    work_dir: str,
+    output_dir: str | Path,
+    env: dict[str, str] | None = None,
+) -> UiCaptureResult:
+    if output_dir and desktop_e2e.has_symlink_component(Path(output_dir)):
+        return UiCaptureResult(
+            status="capture_error",
+            reason="unsafe_output: symlink path rejected",
+            mode_used="koto",
+            runner_used="koto",
+            output_dir=str(output_dir),
+        )
+    out = _prepare_output_dir(output_dir)
+    try:
+        result = _with_output_dir(UiCaptureResult(mode_used="koto", runner_used="koto"), out)
+        prompt, problem = _koto_prompt(policy, work_dir)
+        if problem:
+            result.status, result.reason = "capture_error", problem
+            return result
+        raw = koto_driver.run_koto_capture(
+            output_dir=out,
+            prompt=prompt,
+            context=(policy.context or "").strip(),
+            criteria=_configured_criteria(policy),
+            koto_url=(policy.koto_url or "").strip(),
+            target_app=(policy.koto_target_app or "").strip(),
+            max_turns=policy.koto_max_turns,
+            timeout_secs=int(policy.koto_timeout_secs or 360),
+            confirm_policy=policy.koto_confirm_policy or "fail_closed",
+            server_log_paths=list(policy.server_log_paths or []),
+            server_log_command=policy.server_log_command or "",
+            work_dir=work_dir,
+        )
+        raw_status = str(raw.get("status") or "capture_error")
+        raw_reason = str(raw.get("reason") or "")
+        result.duration_ms = int(raw.get("duration_ms") or 0)
+        if (
+            (raw_status == "capture_error" and ("unsafe_output" in raw_reason.lower() or "symlink" in raw_reason.lower()))
+            or desktop_e2e.has_symlink_component(out)
+        ):
+            result.output_tail = redact_text(raw_reason)
+            result.status = "capture_error"
+            result.reason = redact_text(raw_reason or "unsafe_output: symlink path rejected", limit=200)
+            return result
+        report = raw.get("report") if isinstance(raw.get("report"), dict) else {}
+        logs = raw.get("server_logs") if isinstance(raw.get("server_logs"), list) else []
+        result.telemetry = {
+            "driver": "koto",
+            "koto_status": raw_status,
+            "agent_status": raw_status,
+            "agent_report": report,
+            "server_logs": logs,
+        }
+        result.telemetry.update(_koto_optional_telemetry(raw if isinstance(raw, dict) else {}))
+        raw_frames = raw.get("keyframe_paths", [])
+        frames = [
+            str(path)
+            for path in _iter_pngs(out)
+            if not _file_is_unsafe(path) and not desktop_e2e.has_symlink_component(path, base=out)
+        ] or [
+            str(p)
+            for p in raw_frames
+            if Path(p).is_file()
+            and not _file_is_unsafe(Path(p))
+            and not desktop_e2e.has_symlink_component(Path(p), base=out)
+        ]
+        result.keyframe_paths = _cap_keyframes(frames, _KEYFRAME_TARGET)
+        displays = raw.get("keyframe_displays")
+        if isinstance(displays, list) and len(displays) == len(raw_frames):
+            displays_by_frame = dict(zip(map(str, raw_frames), displays))
+            result.telemetry["koto_keyframe_displays"] = [
+                displays_by_frame.get(path) for path in result.keyframe_paths
+            ]
+        telemetry_path = out / "telemetry.json"
+        if desktop_e2e.has_symlink_component(telemetry_path, base=out):
+            result.status = "capture_error"
+            result.reason = "unsafe_output: symlink path rejected"
+            return result
+        try:
+            _write_private(telemetry_path, json.dumps(_redact_obj(result.telemetry), ensure_ascii=False))
+            result.telemetry_path = str(telemetry_path)
+        except OSError as exc:
+            # Preserve in-memory telemetry (especially koto_confirm_blocked) even if writing fails.
+            result.output_tail = redact_text(f"{raw_reason} telemetry_write_failed: {exc}".strip())
+            result.status = "capture_error"
+            result.reason = "telemetry_write_failed"
+            result.partial = bool(result.keyframe_paths)
+            return result
+        result.output_tail = redact_text(raw_reason)
+        if raw_status == "skipped_unavailable":
+            result.status, result.reason = "skipped_unavailable", redact_text(raw_reason or "koto_unavailable", limit=200)
+        elif raw_status == "timeout":
+            result.status, result.reason = "capture_error", "timeout"
+            result.partial = bool(result.keyframe_paths)
+        elif raw_status == "capture_error":
+            result.status, result.reason = "capture_error", redact_text(raw_reason or "koto_failed", limit=200)
+            result.partial = bool(result.keyframe_paths)
+        elif not result.keyframe_paths:
+            result.status, result.reason = "capture_error", "no_media"
+        else:
+            result.status = "captured"
+        return result
+    except Exception as exc:
+        err_result = _capture_internal_error(exc, out, mode_used="koto", runner_used="koto")
+        if "result" in locals() and isinstance(result.telemetry, dict) and result.telemetry:
+            err_result.telemetry = dict(result.telemetry)
+        return err_result
+
+
 def capture_ui(
     policy: UiVerifyPolicy,
     decision: UiTaskDecision | None = None,
@@ -2003,12 +2195,30 @@ def capture_ui(
         if decision is None and (policy.mode == "off" or policy.enabled is False) and _env_mode() != "always":
             reason = "explicit_off" if policy.enabled is False and policy.mode != "off" else "disabled"
             return UiCaptureResult(status="not_run", reason=reason, mode_used="none")
+        if output_dir and desktop_e2e.has_symlink_component(Path(output_dir)):
+            return UiCaptureResult(
+                status="capture_error",
+                reason="unsafe_output: symlink path rejected",
+                mode_used=policy.driver or "none",
+                runner_used=policy.driver or "none",
+                output_dir=str(output_dir),
+            )
         if policy.video_path.strip():
             result = _capture_existing_video(policy, work_dir=work_dir, output_dir=output_dir, env=env)
         elif policy.driver == "skydive":
             # Skydive drives the local macOS desktop; never route it to a remote host.
             result = _capture_skydive(policy, work_dir=work_dir, output_dir=output_dir, env=env)
+        elif policy.driver == "koto":
+            # Koto drives the local desktop via loopback; never route it to a remote host.
+            result = _capture_koto(policy, work_dir=work_dir, output_dir=output_dir, env=env)
         else:
+            if not policy.record_command.strip():
+                _actions, problem = _normalize_actions(policy, policy.base_url.strip())
+                if problem == "bad_scenario":
+                    result = UiCaptureResult(status="capture_error", reason="bad_scenario", mode_used="mode_b")
+                    if subject_sha and isinstance(result.telemetry, dict):
+                        result.telemetry.setdefault("subject_sha", subject_sha)
+                    return result
             host = _resolve_ui_capture_host(policy)
             remote = None
             if host.lower() != "local":
@@ -2053,9 +2263,7 @@ def _count_http_5xx(telemetry: dict[str, Any]) -> int:
     return count
 
 
-def _skydive_summary(telemetry: dict[str, Any]) -> dict[str, Any]:
-    if telemetry.get("driver") != "skydive":
-        return {}
+def _server_log_error_count(telemetry: dict[str, Any]) -> int:
     logs = telemetry.get("server_logs")
     errors = 0
     for row in logs if isinstance(logs, list) else []:
@@ -2063,11 +2271,40 @@ def _skydive_summary(telemetry: dict[str, Any]) -> dict[str, Any]:
             errors += int(row.get("error_count") or 0) if isinstance(row, dict) else 0
         except (TypeError, ValueError):
             pass
-    return {
-        "driver": "skydive",
-        "skydive_status": str(telemetry.get("skydive_status") or ""),
-        "server_log_errors": errors,
-    }
+    return errors
+
+
+def _skydive_summary(telemetry: dict[str, Any]) -> dict[str, Any]:
+    driver = telemetry.get("driver")
+    if driver == "skydive":
+        return {
+            "driver": "skydive",
+            "skydive_status": str(telemetry.get("skydive_status") or ""),
+            "server_log_errors": _server_log_error_count(telemetry),
+        }
+    if driver == "koto":
+        summary: dict[str, Any] = {
+            "driver": "koto",
+            "koto_status": str(telemetry.get("koto_status") or ""),
+            "agent_status": str(telemetry.get("agent_status") or ""),
+            "server_log_errors": _server_log_error_count(telemetry),
+        }
+        if telemetry.get("koto_confirm_blocked") is True:
+            summary["koto_confirm_blocked"] = True
+        return summary
+    return {}
+
+
+def _koto_report_failed(telemetry: dict[str, Any]) -> bool:
+    statuses = [
+        str(telemetry.get("koto_status") or "").lower(),
+        str(telemetry.get("agent_status") or "").lower(),
+    ]
+    report = telemetry.get("agent_report")
+    if isinstance(report, dict):
+        statuses.append(str(report.get("overall") or "").lower())
+        statuses.append(str(report.get("status") or "").lower())
+    return any(status in ("fail", "blocked") for status in statuses)
 
 
 def _telemetry_summary(capture: UiCaptureResult, *, video_dropped: str = "") -> dict[str, Any]:
@@ -2145,6 +2382,28 @@ def _promote_telemetry(capture: UiCaptureResult, policy: UiVerifyPolicy) -> tupl
                 "severity": "P1",
                 "category": "server_log_error",
                 "summary": "server log errors during Skydive capture",
+                "source": "server_logs",
+            })
+    elif telemetry.get("driver") == "koto":
+        if telemetry.get("koto_confirm_blocked") is True:
+            blocking.append({
+                "severity": "P0",
+                "category": "koto_confirm_blocked",
+                "summary": "Koto fail-closed policy blocked a confirmation prompt",
+                "source": "agent_report",
+            })
+        elif _koto_report_failed(telemetry):
+            blocking.append({
+                "severity": "P0",
+                "category": "koto_report_failed",
+                "summary": "Koto reported FAIL/BLOCKED",
+                "source": "agent_report",
+            })
+        if _skydive_summary(telemetry).get("server_log_errors"):
+            advisory.append({
+                "severity": "P1",
+                "category": "server_log_error",
+                "summary": "server log errors during Koto capture",
                 "source": "server_logs",
             })
     return blocking, advisory
@@ -2231,9 +2490,11 @@ def publish_ui_verify_bundle(
     """Publish one artifact manifest and one ``ui_visual`` verdict."""
     scratch = Path(scratch_dir) if scratch_dir else None
     created_scratch = False
+    if scratch is not None and desktop_e2e.has_symlink_component(scratch):
+        scratch = None
     if scratch is None:
         anchor = _regular_file(capture.telemetry_path) or _regular_file(capture.video_path)
-        if anchor is not None:
+        if anchor is not None and not desktop_e2e.has_symlink_component(anchor.parent):
             scratch = anchor.parent
         else:
             scratch = Path(tempfile.mkdtemp(prefix="hflow-ui-pub-"))
@@ -2318,7 +2579,7 @@ def _publish_ui_verify_into(
     if sheet is not None and sheet.stat().st_size <= _MAX_PUBLISH_BYTES:
         files.append(("ui_keyframe", sheet))
     telemetry_path = scratch / "telemetry.json"
-    telemetry_path.write_text(json.dumps(_redact_obj(capture.telemetry or {}), ensure_ascii=False), encoding="utf-8")
+    _write_private(telemetry_path, json.dumps(_redact_obj(capture.telemetry or {}), ensure_ascii=False))
     files.append(("ui_telemetry", telemetry_path))
 
     decision = review.decision if review.decision in ("pass", "fail", "inconclusive") else "inconclusive"
@@ -2343,7 +2604,7 @@ def _publish_ui_verify_into(
     review_path = scratch / "review.json"
     review_body = review.to_dict()
     review_body["verdict"]["decision"] = decision
-    review_path.write_text(json.dumps(review_body, ensure_ascii=False), encoding="utf-8")
+    _write_private(review_path, json.dumps(review_body, ensure_ascii=False))
     result_path = scratch / "result.json"
     result_body = {
         "schema_version": 1,
@@ -2362,7 +2623,7 @@ def _publish_ui_verify_into(
         "p0_count": len(p0),
         "p1_count": len(p1),
     }
-    result_path.write_text(json.dumps(result_body, ensure_ascii=False), encoding="utf-8")
+    _write_private(result_path, json.dumps(result_body, ensure_ascii=False))
     files.append(("ui_review", review_path))
     files.append(("ui_result", result_path))
 
@@ -2381,7 +2642,7 @@ def _publish_ui_verify_into(
             decision = "inconclusive"
         result_body["decision"] = decision
         result_body["video_dropped"] = video_dropped
-        result_path.write_text(json.dumps(result_body, ensure_ascii=False), encoding="utf-8")
+        _write_private(result_path, json.dumps(result_body, ensure_ascii=False))
         manifest = memory.publish_artifact(
             run_id, task_id, attempt_id,
             base_sha=base_sha, subject_sha=subject_sha, files=files,
@@ -2409,9 +2670,19 @@ def _publish_ui_verify_into(
     return {"manifest_id": manifest_id, "verdict_id": verdict.verdict_id, "verdict": verdict}
 
 
-def _should_block(policy: UiVerifyPolicy, decision: str, p0: int, p1: int, capture_status: str) -> bool:
+def _should_block(
+    policy: UiVerifyPolicy,
+    decision: str,
+    p0: int,
+    p1: int,
+    capture_status: str,
+    *,
+    force_block: bool = False,
+) -> bool:
     if decision == "not_run" or capture_status == "not_run":
         return False
+    if force_block:
+        return True
     if policy.on_fail == "warn":
         return False
     hit = False
@@ -2604,6 +2875,7 @@ def run_ui_verification(
             updates["cleanup_raw_capture"] = cfg_cleanup
     if isinstance(spec_or_policy, ExecutionSpec) and not policy.acceptance_criteria and spec_or_policy.criteria:
         policy.acceptance_criteria = list(spec_or_policy.criteria)
+        spec_or_policy.ui_verify.acceptance_criteria = list(policy.acceptance_criteria)
     if updates:
         policy = replace(policy, **updates).carry_explicit_fields(explicit)
         if isinstance(spec_or_policy, ExecutionSpec):
@@ -2631,27 +2903,41 @@ def run_ui_verification(
         )
     output_dir: Path | str = ""
     active_lock: Path | None = None
+    unsafe_output_dir = False
     if run_dir:
-        output_dir = Path(run_dir) / "ui-verify" / new_id("uiv")
-        try:
-            output_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(output_dir, 0o700)
-            active_lock = output_dir / ".active.pid"
-            _write_private(active_lock, f"{os.getpid()}\n")
-        except OSError:
-            active_lock = None
+        candidate_output = Path(run_dir) / "ui-verify" / new_id("uiv")
+        output_dir = candidate_output
+        if desktop_e2e.has_symlink_component(candidate_output):
+            unsafe_output_dir = True
+        else:
+            try:
+                output_dir.mkdir(parents=True, exist_ok=True)
+                os.chmod(output_dir, 0o700)
+                active_lock = output_dir / ".active.pid"
+                _write_private(active_lock, f"{os.getpid()}\n")
+            except OSError:
+                active_lock = None
     try:
-        try:
-            capture = capture_ui(
-                policy,
-                task,
-                work_dir=work_dir,
-                output_dir=output_dir,
-                subject_sha=subject_sha,
-                compute_pool=compute_pool,
+        if unsafe_output_dir:
+            capture = UiCaptureResult(
+                status="capture_error",
+                reason="unsafe_output: symlink path rejected",
+                mode_used=policy.driver or "none",
+                runner_used=policy.driver or "none",
+                output_dir=str(output_dir),
             )
-        except Exception as exc:
-            capture = UiCaptureResult(status="capture_error", reason="internal_error", output_tail=redact_text(str(exc)))
+        else:
+            try:
+                capture = capture_ui(
+                    policy,
+                    task,
+                    work_dir=work_dir,
+                    output_dir=output_dir,
+                    subject_sha=subject_sha,
+                    compute_pool=compute_pool,
+                )
+            except Exception as exc:
+                capture = UiCaptureResult(status="capture_error", reason="internal_error", output_tail=redact_text(str(exc)))
 
         review = ui_review.VlmReviewResult(decision="inconclusive", summary="")
         if capture.status == "captured" and not skip_review:
@@ -2679,6 +2965,33 @@ def run_ui_verification(
         elif capture.status == "skipped_unavailable":
             review = ui_review.VlmReviewResult(decision="inconclusive", summary=capture.reason or "skipped_unavailable")
 
+        # Hard fail-closed floor: a Koto run blocked for confirmation must NEVER pass the UI gate.
+        tel = capture.telemetry if isinstance(capture.telemetry, dict) else {}
+        koto_confirm_blocked = tel.get("driver") == "koto" and tel.get("koto_confirm_blocked") is True
+        if koto_confirm_blocked:
+            if not any(
+                isinstance(item, dict) and str(item.get("category") or "") == "koto_confirm_blocked"
+                for item in review.blocking_p0
+            ):
+                report_obj = tel.get("agent_report") if isinstance(tel.get("agent_report"), dict) else {}
+                review.blocking_p0.append({
+                    "severity": "P0",
+                    "timestamp_sec": 0,
+                    "category": "koto_confirm_blocked",
+                    "summary": "Koto fail-closed policy blocked a confirmation prompt",
+                    "evidence": redact_text(
+                        str(report_obj.get("summary") or capture.output_tail or "pendingConfirm denied fail-closed"),
+                        limit=400,
+                    ),
+                    "suggested_fix": "Avoid triggering interactive confirmation prompts during automated verification.",
+                    "confidence": 1.0,
+                    "source": "agent_report",
+                })
+            review.decision = "fail"
+            if not review.summary or review.summary.lower().startswith("pass"):
+                review.summary = "Koto fail-closed policy blocked a confirmation prompt"
+            review.error_fingerprint = ui_review.compute_ui_error_fingerprint(review.blocking_p0)
+
         decision = review.decision if review.decision in ("pass", "fail", "inconclusive") else "inconclusive"
         if capture.status == "not_run":
             status = "not_run"
@@ -2695,10 +3008,15 @@ def run_ui_verification(
             status = capture.status or "capture_error"
         p0 = len(review.blocking_p0)
         p1 = len(review.advisory_p1)
-        blocked = _should_block(policy, decision, p0, p1, capture.status)
+        blocked = _should_block(policy, decision, p0, p1, capture.status, force_block=koto_confirm_blocked)
         manifest_id = ""
         verdict_id = ""
         summary = review.summary or capture.reason or task.reason
+        unsafe_capture = (
+            unsafe_output_dir
+            or "unsafe_output" in (capture.reason or "").lower()
+            or (bool(output_dir) and desktop_e2e.has_symlink_component(Path(output_dir)))
+        )
         if memory is not None and run_id and capture.status in ("captured", "capture_error"):
             try:
                 published = publish_ui_verify_bundle(
@@ -2710,7 +3028,7 @@ def run_ui_verification(
                     subject_sha=subject_sha,
                     capture=capture,
                     review=review,
-                    scratch_dir=Path(output_dir) if output_dir else None,
+                    scratch_dir=None if unsafe_capture else (Path(output_dir) if output_dir else None),
                     reviewer_label=policy.reviewer,
                     review_mode=policy.review_mode,
                     keep_raw_alt_video=bool(policy.keep_raw_alt_video),
@@ -2724,6 +3042,29 @@ def run_ui_verification(
                         status = decision
             except Exception as exc:
                 summary = redact_text(f"{summary} publish_failed: {exc}".strip(), limit=300)
+                if koto_confirm_blocked and hasattr(memory, "submit_verdict"):
+                    # Ensure closeout never falls back to a prior same-SHA PASS if artifact I/O fails.
+                    try:
+                        fallback_verdict = AuditVerdict(
+                            passed=False,
+                            verify_passed=True,
+                            auditor_runner=policy.reviewer or "ui_verify",
+                            summary=f"UI visual: P0×{len(review.blocking_p0)} {summary}".strip(),
+                            kind="ui_visual",
+                            decision="fail",
+                            run_id=run_id,
+                            task_id=task_id,
+                            attempt_id=attempt_id,
+                            subject_sha=subject_sha,
+                            findings=[_telemetry_summary(capture), *[dict(item) for item in review.blocking_p0]],
+                            error_fingerprint=review.error_fingerprint or "",
+                        )
+                        submitted = memory.submit_verdict(fallback_verdict)
+                        if isinstance(submitted, tuple) and len(submitted) >= 2 and isinstance(submitted[1], AuditVerdict):
+                            fallback_verdict = submitted[1]
+                        verdict_id = str(fallback_verdict.verdict_id or "")
+                    except Exception:
+                        pass
     finally:
         if active_lock is not None:
             try:
@@ -2744,7 +3085,7 @@ def run_ui_verification(
                 verify_status = "error"
             ledger.save_verify_result(run_id, task_id, attempt_id, VerifyResult(
                 check_id="ui_verify",
-                command=policy.record_command or policy.base_url or ("skydive" if policy.driver == "skydive" else "ui_verify"),
+                command=policy.record_command or policy.base_url or (policy.driver if policy.driver in ("skydive", "koto") else "ui_verify"),
                 subject_sha=subject_sha,
                 status=verify_status,
                 output_tail=capture.output_tail,
@@ -2877,6 +3218,17 @@ def _verdict_criteria(verdict: AuditVerdict) -> list[dict[str, Any]]:
     return rows
 
 
+def _verdict_has_koto_confirm_block(verdict: AuditVerdict) -> bool:
+    for finding in verdict.findings or []:
+        if not isinstance(finding, dict):
+            continue
+        if str(finding.get("category") or "") == "koto_confirm_blocked":
+            return True
+        if finding.get("type") == UI_TELEMETRY_SUMMARY_TYPE and finding.get("koto_confirm_blocked") is True:
+            return True
+    return False
+
+
 def _evaluate_existing(
     verdict: AuditVerdict,
     *,
@@ -2885,12 +3237,18 @@ def _evaluate_existing(
     acceptance_criteria: list[str] | None = None,
     on_fail: str = "block",
 ) -> tuple[str, bool, str]:
+    # Precedence: an explicit same-SHA human waiver (`hflow ui-verify waive`)
+    # is the sole auditable override for closeout, including koto_confirm_blocked;
+    # automatic policy settings (on_fail=warn, block_on=never) never bypass
+    # koto_confirm_blocked.
     if verdict.auditor_runner == "human" and verdict.decision == "pass":
         if head_sha and verdict.subject_sha != head_sha:
             return "stale", True, "waived verdict does not match HEAD"
         return "pass", False, "waived"
     if head_sha and verdict.subject_sha != head_sha:
         return "stale", True, "subject_sha does not match HEAD"
+    if _verdict_has_koto_confirm_block(verdict):
+        return "blocked", True, "Koto fail-closed policy blocked a confirmation prompt"
     p0, p1 = _finding_counts(verdict)
     decision = verdict.decision or ("pass" if verdict.passed else "fail")
     criteria_unmet = bool(acceptance_criteria) and not ui_review.configured_criteria_satisfied(
@@ -2947,7 +3305,9 @@ def closeout_gate(
     verdicts = _list_ui_verdicts(ledger, run_id)
     latest = verdicts[-1] if verdicts else None
     ui_changed = _paths_hit_ui(changed_paths)
-    if mode == "off" or (mode == "auto" and not ui_changed and latest is None):
+    if (mode == "off" and not (latest is not None and _verdict_has_koto_confirm_block(latest))) or (
+        mode == "auto" and not ui_changed and latest is None
+    ):
         return UiVerifyGateResult(state="off", blocked=False, run_id=run_id, head_sha=head_sha)
     if latest is None:
         required = bool(pol.required) if policy is not None else False
@@ -3078,6 +3438,13 @@ def _paint(text: str, code: str, enabled: bool) -> str:
     return f"\033[{code}m{text}\033[0m"
 
 
+def _koto_format_bit(telemetry: dict[str, Any]) -> str:
+    if telemetry.get("driver") != "koto":
+        return ""
+    status = str(telemetry.get("koto_status") or telemetry.get("agent_status") or "").strip()
+    return f"koto {status}" if status else "koto"
+
+
 def format_ui_verify_block(
     gate_or_data: UiVerifyGateResult | dict[str, Any],
     *,
@@ -3112,7 +3479,11 @@ def format_ui_verify_block(
         health = "telemetry clean" if clean else "telemetry noted"
         show = f"hflow ui-verify show --run {rid}" if rid else "hflow ui-verify show"
         p1_paint = _paint(f"P1×{p1}", "33", use_color and bool(p1))
-        return f"UI VERIFY  {mark} {_paint('PASS', '32', use_color)}  P0×{p0} {p1_paint}  {video_bit} · {health} · {show}"
+        koto_bit = _koto_format_bit(telemetry)
+        detail = f"{video_bit} · {health}"
+        if koto_bit:
+            detail += f" · {koto_bit}"
+        return f"UI VERIFY  {mark} {_paint('PASS', '32', use_color)}  P0×{p0} {p1_paint}  {detail} · {show}"
 
     subject = str(data.get("subject_sha") or "")
     head = str(data.get("head_sha") or "")
@@ -3149,9 +3520,13 @@ def format_ui_verify_block(
         page_errors = telemetry.get("page_errors", telemetry.get("pageerrors", 0))
         failed = telemetry.get("failed_requests", 0)
         http_5xx = telemetry.get("http_5xx", 0)
-        lines.append(
+        telemetry_line = (
             f"  telemetry  console.error {console_errors} · pageerror {page_errors} · http {failed} · 5xx {http_5xx}"
         )
+        koto_bit = _koto_format_bit(telemetry)
+        if koto_bit:
+            telemetry_line += f" · {koto_bit}"
+        lines.append(telemetry_line)
     for finding in data.get("findings") or []:
         if not isinstance(finding, dict) or finding.get("type") == UI_TELEMETRY_SUMMARY_TYPE:
             continue

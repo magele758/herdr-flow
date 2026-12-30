@@ -669,10 +669,25 @@ def _enrich_ui_fix_feedback(result: Any, feedback: str) -> str:
     return "\n".join(parts)
 
 
+def _ui_payload_has_koto_confirm_block(payload: dict[str, Any] | None) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    for item in payload.get("blocking_p0") or []:
+        if isinstance(item, dict) and str(item.get("category") or "") == "koto_confirm_blocked":
+            return True
+    capture = payload.get("capture")
+    if isinstance(capture, dict):
+        tel = capture.get("telemetry")
+        if isinstance(tel, dict) and tel.get("driver") == "koto" and tel.get("koto_confirm_blocked") is True:
+            return True
+    return False
+
+
 def _ui_verify_gate(payload: dict[str, Any], *, blocked: bool | None = None) -> dict[str, Any]:
     status = str(payload.get("status") or "")
     decision = str(payload.get("decision") or "")
-    is_blocked = bool(payload.get("blocked")) if blocked is None else blocked
+    confirm_blocked = _ui_payload_has_koto_confirm_block(payload)
+    is_blocked = True if confirm_blocked else (bool(payload.get("blocked")) if blocked is None else blocked)
     if is_blocked:
         state = "blocked"
     elif decision == "inconclusive" or status == "inconclusive":
@@ -3770,8 +3785,13 @@ class FormationOrchestrator:
             if ui_payload is not None:
                 result["ui_verify"] = ui_payload
                 result["subject_sha"] = source.sha
-                if ui_payload.get("blocked") and policy.on_fail != "warn":
-                    reason = ui_payload.get("failure_domain") or "ui_verify_failed"
+                confirm_blocked = _ui_payload_has_koto_confirm_block(ui_payload)
+                if (ui_payload.get("blocked") or confirm_blocked) and (confirm_blocked or policy.on_fail != "warn"):
+                    reason = (
+                        "ui_verify_failed"
+                        if confirm_blocked
+                        else (ui_payload.get("failure_domain") or "ui_verify_failed")
+                    )
                     result.update(ok=False, passed=False, reason=reason)
                     if reason == "remote_env_error":
                         result.update(failure_domain=reason, verification=ui_payload["verification"])
@@ -4244,16 +4264,17 @@ class FormationOrchestrator:
         ui_gate = None
         if ui_payload is not None:
             context["ui_verify"] = ui_payload
-            if ui_payload.get("blocked") and self.spec.ui_verify.on_fail != "warn":
-                if ui_payload.get("failure_domain") == "remote_env_error":
+            confirm_blocked = _ui_payload_has_koto_confirm_block(ui_payload)
+            if (ui_payload.get("blocked") or confirm_blocked) and (confirm_blocked or self.spec.ui_verify.on_fail != "warn"):
+                if ui_payload.get("failure_domain") == "remote_env_error" and not confirm_blocked:
                     return {**context, "ok": False, "passed": False, "reason": "remote_env_error",
                             "failure_domain": "remote_env_error", "verification": ui_payload["verification"]}
                 return {
                     **context, "ok": False, "passed": False, "reason": "ui_verify_failed",
                     "ui_verify": ui_payload, "qa": qa, "subject_sha": active.sha,
                 }
-            warn = self.spec.ui_verify.on_fail == "warn"
-            ui_gate = _ui_verify_gate(ui_payload, blocked=False if warn else None)
+            warn = self.spec.ui_verify.on_fail == "warn" and not confirm_blocked
+            ui_gate = _ui_verify_gate(ui_payload, blocked=True if confirm_blocked else (False if warn else None))
         active = self._closeout_workspace(active)
         apply = self.spec.closeout_policy.mode in ("auto_merge", "open_pr")
 

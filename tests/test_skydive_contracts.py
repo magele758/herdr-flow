@@ -25,9 +25,11 @@ from hflow.contracts import (
 
 class SkydiveContractsTests(unittest.TestCase):
     def test_ui_verify_drivers_constant_and_normalizer(self) -> None:
-        self.assertEqual(UI_VERIFY_DRIVERS, ("playwright", "skydive"))
+        self.assertEqual(UI_VERIFY_DRIVERS, ("playwright", "skydive", "koto"))
         self.assertEqual(normalize_ui_verify_driver("playwright"), "playwright")
         self.assertEqual(normalize_ui_verify_driver("skydive"), "skydive")
+        self.assertEqual(normalize_ui_verify_driver("koto"), "koto")
+        self.assertEqual(normalize_ui_verify_driver("  KOTO  "), "koto")
         self.assertEqual(normalize_ui_verify_driver("  SKYDIVE  "), "skydive")
         self.assertEqual(normalize_ui_verify_driver("  Playwright "), "playwright")
         for invalid in ("", "   ", "selenium", "puppeteer", None, True, False, 42, ["skydive"], {}):

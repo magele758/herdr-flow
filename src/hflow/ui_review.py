@@ -275,12 +275,35 @@ _SENSITIVE_TELEMETRY_KEYS: frozenset[str] = frozenset({
     "authorization",
     "token",
     "access_token",
+    "accesstoken",
     "auth_token",
+    "authtoken",
+    "refresh_token",
+    "refreshtoken",
+    "id_token",
+    "idtoken",
+    "session_token",
+    "sessiontoken",
+    "xsec_token",
+    "xsectoken",
     "api_key",
     "apikey",
     "secret",
+    "client_secret",
+    "clientsecret",
+    "private_key",
+    "privatekey",
     "password",
+    "passwd",
 })
+
+
+def _is_sensitive_telemetry_key(key: str) -> bool:
+    low = str(key or "").strip().lower()
+    if low in _SENSITIVE_TELEMETRY_KEYS:
+        return True
+    norm = re.sub(r"[^a-z0-9]", "", low)
+    return norm in _SENSITIVE_TELEMETRY_KEYS
 
 _ANSI_FULL_RE = re.compile(
     r"(?:\x1b\]|\x9d)[\s\S]*?(?:\x07|\x1b\\|\x9c|\Z)"
@@ -359,10 +382,13 @@ _ABS_PATH_REDACT_RE = re.compile(
 )
 _WIN_PATH_REDACT_RE = re.compile(r"""(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s"'<>|,;:()]+""")
 _QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&](?:token|access_token|api_key|apikey|key|secret|auth|session|sig|signature|password)=)([^&#\s\"'<>]+)"
+    r"""(?i)([?&](?:token|access_token|api_key|apikey|key|secret|auth|session|sig|signature|password)=)((?:\\(?![\"'])|[^&#\s"'<>\\])+)"""
 )
 _SKYDRIVE_INLINE_SECRET_RE = re.compile(
-    r"(?i)\b((?:xsec_token|access_token|auth_token|api[_-]?key|token|password|passwd|secret)\s*[=:]\s*)([^\s\"'&,;]+)"
+    r"""(?i)\b((?:xsec_token|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|api[_-]?key|apiKey|client[_-]?secret|clientSecret|private[_-]?key|privateKey|token|password|passwd|secret)\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"'&,;]+)"""
+)
+_JSON_CREDENTIAL_RE = re.compile(
+    r"""(?i)(["'])(xsec_token|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|api[_-]?key|apiKey|client[_-]?secret|clientSecret|private[_-]?key|privateKey|token|password|passwd|secret|authorization|cookie|set-cookie)\1(\s*:\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
 )
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", re.IGNORECASE)
 _AGY_ERROR_RE = re.compile(r"AGY_ERROR:\s*(\{.*\})")
@@ -387,6 +413,10 @@ def _redact_text(text: str, *, max_chars: int = 500) -> str:
     out = _ANSI_FULL_RE.sub("", str(text))
     out = _WEBHOOK_RE.sub("<REDACTED_URL>", out)
     out = _CRED_URL_RE.sub("<REDACTED_URL>", out)
+    out = _JSON_CREDENTIAL_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}{m.group(4)[0]}<REDACTED_SECRET>{m.group(4)[0]}",
+        out,
+    )
     out = _QUERY_SECRET_RE.sub(r"\1<REDACTED_SECRET>", out)
     out = _HEADER_SECRET_RE.sub(r"\1<REDACTED_SECRET>", out)
     out = _BEARER_RE.sub("Bearer <REDACTED_SECRET>", out)
@@ -444,7 +474,7 @@ def _redact_value(value: Any, *, depth: int = 0) -> Any:
         clean: dict[str, Any] = {}
         for k, v in value.items():
             key = str(k)
-            if key.strip().lower() in _SENSITIVE_TELEMETRY_KEYS:
+            if _is_sensitive_telemetry_key(key):
                 continue
             clean[key] = _redact_value(v, depth=depth + 1)
         return clean
@@ -477,6 +507,7 @@ def _coerce_structured_debug_payload(value: Any) -> Any:
 
 def _redact_debug_text(text: str, *, max_chars: int = MAX_SKYDRIVE_DEBUG_CHARS) -> str:
     cleaned = _redact_text(text, max_chars=0)
+    cleaned = _JSON_CREDENTIAL_RE.sub(r"\1\2\1\3\4<REDACTED_SECRET>\4", cleaned)
     cleaned = _SKYDRIVE_INLINE_SECRET_RE.sub(r"\1<REDACTED_SECRET>", cleaned)
     if max_chars > 0 and len(cleaned) > max_chars:
         return cleaned[:max_chars]
@@ -498,7 +529,7 @@ def _redact_structured_debug_payload(value: Any, *, depth: int = 0) -> Any:
         clean: dict[str, Any] = {}
         for raw_key, raw_val in value.items():
             key = str(raw_key)
-            if key.strip().lower() in _SENSITIVE_TELEMETRY_KEYS:
+            if _is_sensitive_telemetry_key(key):
                 continue
             clean[key] = _redact_structured_debug_payload(raw_val, depth=depth + 1)
         return clean
@@ -508,6 +539,71 @@ def _redact_structured_debug_payload(value: Any, *, depth: int = 0) -> Any:
             for item in value[:MAX_TELEMETRY_LIST_ITEMS]
         ]
     return _redact_debug_text(str(value), max_chars=400)
+
+
+_AGENT_REPORT_ALIAS_KEYS: tuple[str, ...] = (
+    "agent_report",
+    "agentReport",
+    "koto_report",
+    "kotoReport",
+)
+_SKYDRIVE_REPORT_ALIAS_KEYS: tuple[str, ...] = ("skydive_report", "skydiveReport")
+_SERVER_LOG_ALIAS_KEYS: tuple[str, ...] = ("server_logs", "serverLogs")
+_KOTO_DEBUG_ALIAS_KEYS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("koto_logs", ("koto_logs", "kotoLogs")),
+    ("koto_telemetry", ("koto_telemetry", "kotoTelemetry")),
+    ("koto_snapshot", ("koto_snapshot", "kotoSnapshot")),
+)
+_AGENT_DEBUG_KEYS: tuple[tuple[str, ...], ...] = (
+    _AGENT_REPORT_ALIAS_KEYS,
+    _SKYDRIVE_REPORT_ALIAS_KEYS,
+    _SERVER_LOG_ALIAS_KEYS,
+    *(aliases for _canonical, aliases in _KOTO_DEBUG_ALIAS_KEYS),
+)
+
+
+def _lookup_alias_value(mapping: Mapping[str, Any] | None, keys: tuple[str, ...]) -> Any:
+    """Return the first non-None value among alias ``keys`` (camelCase/snake_case tolerant)."""
+    if not isinstance(mapping, Mapping):
+        return None
+    for key in keys:
+        if key in mapping and mapping.get(key) is not None:
+            return mapping.get(key)
+    return None
+
+
+def _telemetry_driver(telemetry: Mapping[str, Any] | None) -> str:
+    if not isinstance(telemetry, Mapping):
+        return ""
+    return str(telemetry.get("driver") or "").strip().lower()
+
+
+def _agent_report_label(telemetry: Mapping[str, Any] | None) -> str:
+    """Human-readable label for the structured desktop-agent report source."""
+    driver = _telemetry_driver(telemetry)
+    if driver == "koto":
+        return "Koto"
+    if driver == "skydive" or _lookup_alias_value(telemetry, _SKYDRIVE_REPORT_ALIAS_KEYS) is not None:
+        return "Skydive"
+    return "Desktop agent"
+
+
+def _lookup_agent_report(telemetry: Mapping[str, Any] | None) -> Any:
+    """Prefer agent_report for Koto; preserve skydive_report precedence otherwise."""
+    if not isinstance(telemetry, Mapping):
+        return None
+    if _telemetry_driver(telemetry) == "koto":
+        order = (*_AGENT_REPORT_ALIAS_KEYS, *_SKYDRIVE_REPORT_ALIAS_KEYS)
+    else:
+        order = (*_SKYDRIVE_REPORT_ALIAS_KEYS, *_AGENT_REPORT_ALIAS_KEYS)
+    return _lookup_alias_value(telemetry, order)
+
+
+def _has_agent_debug_payload(telemetry_obj: Mapping[str, Any] | None) -> bool:
+    """True when any structured desktop-agent report/log payload is present."""
+    if not isinstance(telemetry_obj, Mapping):
+        return False
+    return any(_lookup_alias_value(telemetry_obj, keys) is not None for keys in _AGENT_DEBUG_KEYS)
 
 
 def _redact_telemetry(telemetry: dict[str, Any] | None) -> dict[str, Any]:
@@ -524,10 +620,22 @@ def _redact_telemetry(telemetry: dict[str, Any] | None) -> dict[str, Any]:
     if logs is not None:
         sanitized["server_logs"] = _redact_structured_debug_payload(logs)
         sanitized.pop("serverLogs", None)
+    agent_report = _lookup_alias_value(telemetry, _AGENT_REPORT_ALIAS_KEYS)
+    if agent_report is not None:
+        sanitized["agent_report"] = _redact_structured_debug_payload(agent_report)
+    for alias in _AGENT_REPORT_ALIAS_KEYS[1:]:
+        sanitized.pop(alias, None)
+    for canonical, aliases in _KOTO_DEBUG_ALIAS_KEYS:
+        debug_value = _lookup_alias_value(telemetry, aliases)
+        if debug_value is not None:
+            sanitized[canonical] = _redact_structured_debug_payload(debug_value)
+        for alias in aliases:
+            if alias != canonical:
+                sanitized.pop(alias, None)
     return sanitized
 
 
-def _skydive_report_cases(report: Any) -> list[Any]:
+def _agent_report_cases(report: Any) -> list[Any]:
     report = _coerce_structured_debug_payload(report)
     if not isinstance(report, Mapping):
         return []
@@ -538,34 +646,61 @@ def _skydive_report_cases(report: Any) -> list[Any]:
     return []
 
 
-def _format_skydive_vlm_section(telemetry_obj: Mapping[str, Any] | None) -> list[str]:
+def _skydive_report_cases(report: Any) -> list[Any]:
+    """Backward-compatible alias for :func:`_agent_report_cases`."""
+    return _agent_report_cases(report)
+
+
+def _format_agent_vlm_section(telemetry_obj: Mapping[str, Any] | None) -> list[str]:
+    """Render structured desktop-agent report/log context for the VLM prompt (Koto/Skydive/agent)."""
     if not isinstance(telemetry_obj, Mapping):
         return []
-    report = _telemetry_lookup(telemetry_obj, "skydive_report", "skydiveReport")
-    logs = _telemetry_lookup(telemetry_obj, "server_logs", "serverLogs")
+    label = _agent_report_label(telemetry_obj)
+    report = _lookup_agent_report(telemetry_obj)
+    logs = _lookup_alias_value(telemetry_obj, _SERVER_LOG_ALIAS_KEYS)
+    koto_extras: list[tuple[str, str, Any]] = []
+    for canonical, aliases in _KOTO_DEBUG_ALIAS_KEYS:
+        value = _lookup_alias_value(telemetry_obj, aliases)
+        if value is not None and value != {} and value != []:
+            koto_extras.append((canonical, canonical.replace("_", " ").capitalize(), value))
     if report is None and logs is None:
-        return []
+        if not koto_extras:
+            return []
 
     lines: list[str] = [
         "",
-        "Skydive structured report and correlated server logs:",
-        "You MAY use the provided Skydive report and server/application logs as debugging evidence in addition to visible keyframes.",
-        "Cross-check Skydive case statuses (PASS/FAIL/BLOCKED) and evidence against the captured keyframes.",
+        f"{label} structured report and correlated server logs:",
+        f"You MAY use the provided {label} report and server/application logs as debugging evidence in addition to visible keyframes.",
+        f"Cross-check {label} case statuses (PASS/FAIL/BLOCKED) and evidence against the captured keyframes.",
         "Correlate any UI failures or BLOCKED cases with server_logs error lines and stack traces to pinpoint actionable root causes.",
         "Put those root causes and concrete fix suggestions in blocking_p0 defects (suggested_fix + evidence).",
     ]
 
     report_obj = _coerce_structured_debug_payload(report)
     if isinstance(report_obj, Mapping):
-        status = str(report_obj.get("status") or report_obj.get("overall") or "").strip()
+        status = str(
+            report_obj.get("status") or report_obj.get("overall") or report_obj.get("overall_status") or ""
+        ).strip()
         if status:
-            lines.append(f"Skydive overall status: {_redact_debug_text(status, max_chars=80)}")
+            lines.append(f"{label} overall status: {_redact_debug_text(status, max_chars=80)}")
         notes = report_obj.get("notes") or report_obj.get("summary")
         if isinstance(notes, str) and notes.strip():
-            lines.append(f"Skydive notes: {_redact_debug_text(notes, max_chars=400)}")
-        cases = _skydive_report_cases(report_obj)
+            lines.append(f"{label} notes: {_redact_debug_text(notes, max_chars=400)}")
+        observations = report_obj.get("observations")
+        if isinstance(observations, str):
+            observations = [observations]
+        if isinstance(observations, list) and observations:
+            rendered_obs: list[str] = []
+            for obs in observations[:12]:
+                text = _redact_debug_text(_extract_entry_text(obs), max_chars=300).strip()
+                if text:
+                    rendered_obs.append(f"- {text}")
+            if rendered_obs:
+                lines.append(f"{label} observations:")
+                lines.extend(rendered_obs)
+        cases = _agent_report_cases(report_obj)
         if cases:
-            lines.append("Skydive cases:")
+            lines.append(f"{label} cases:")
             for index, case in enumerate(cases[:20], 1):
                 if isinstance(case, Mapping):
                     name = str(
@@ -578,15 +713,21 @@ def _format_skydive_vlm_section(telemetry_obj: Mapping[str, Any] | None) -> list
                     case_status = str(case.get("status") or case.get("result") or "").strip() or "UNKNOWN"
                     evidence = case.get("evidence") or case.get("notes") or case.get("detail") or ""
                     evidence_text = _redact_debug_text(str(evidence), max_chars=240) if evidence else ""
-                    label = _redact_debug_text(name, max_chars=160)
+                    case_label = _redact_debug_text(name, max_chars=160)
                     if evidence_text:
-                        lines.append(f"- [{case_status}] {label}: {evidence_text}")
+                        lines.append(f"- [{case_status}] {case_label}: {evidence_text}")
                     else:
-                        lines.append(f"- [{case_status}] {label}")
+                        lines.append(f"- [{case_status}] {case_label}")
                 else:
                     lines.append(f"- {_redact_debug_text(str(case), max_chars=240)}")
     elif report is not None:
-        lines.append(f"Skydive report: {_redact_debug_text(str(report), max_chars=800)}")
+        lines.append(f"{label} report: {_redact_debug_text(str(report), max_chars=800)}")
+
+    for _canonical, title, extra_value in koto_extras:
+        dumped_extra = json.dumps(extra_value, ensure_ascii=False, separators=(",", ":"))
+        if len(dumped_extra) > MAX_SKYDRIVE_DEBUG_CHARS:
+            dumped_extra = dumped_extra[:MAX_SKYDRIVE_DEBUG_CHARS] + "...(truncated)"
+        lines.extend([f"{title}:", dumped_extra])
 
     log_items = _coerce_structured_debug_payload(logs)
     if isinstance(log_items, Mapping):
@@ -613,15 +754,31 @@ def _format_skydive_vlm_section(telemetry_obj: Mapping[str, Any] | None) -> list
 
     compact = {
         key: telemetry_obj.get(key)
-        for key in ("driver", "skydive_report", "server_logs")
+        for key in (
+            "driver",
+            *_AGENT_REPORT_ALIAS_KEYS,
+            *_SKYDRIVE_REPORT_ALIAS_KEYS,
+            *_SERVER_LOG_ALIAS_KEYS,
+            *(alias for _canonical, aliases in _KOTO_DEBUG_ALIAS_KEYS for alias in aliases),
+        )
         if key in telemetry_obj
     }
     if compact:
         dumped = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
         if len(dumped) > MAX_SKYDRIVE_PROMPT_CHARS:
             dumped = dumped[:MAX_SKYDRIVE_PROMPT_CHARS] + "...(truncated)"
-        lines.extend(["Redacted Skydive/server-log payload:", dumped])
+        header = (
+            "Redacted Skydive/server-log payload:"
+            if label == "Skydive"
+            else f"Redacted {label}/logs payload:"
+        )
+        lines.extend([header, dumped])
     return lines
+
+
+def _format_skydive_vlm_section(telemetry_obj: Mapping[str, Any] | None) -> list[str]:
+    """Backward-compatible alias for :func:`_format_agent_vlm_section`."""
+    return _format_agent_vlm_section(telemetry_obj)
 
 
 # ---------------------------------------------------------------------------
@@ -1525,14 +1682,18 @@ def run_stage0_precheck(
     elif isinstance(req_failed, int) and not isinstance(req_failed, bool) and req_failed > 0:
         soft_signals.append(f"Failed network requests={req_failed}")
 
-    # Skydive FAIL/BLOCKED cases and correlated server-log errors are soft signals for VLM;
-    # they must not Stage-0 short-circuit, so reviewers can still inspect keyframes + logs.
-    report = _coerce_structured_debug_payload(_telemetry_lookup(tel, "skydive_report", "skydiveReport"))
+    # Desktop-agent (Skydive/Koto) FAIL/BLOCKED cases and correlated server-log errors are
+    # soft signals for VLM; they must not Stage-0 short-circuit, so reviewers can still
+    # inspect keyframes + report + logs.
+    report_label = _agent_report_label(tel)
+    report = _coerce_structured_debug_payload(_lookup_agent_report(tel))
     if isinstance(report, Mapping):
-        overall = str(report.get("status") or report.get("overall") or "").strip().upper()
+        overall = str(
+            report.get("status") or report.get("overall") or report.get("overall_status") or ""
+        ).strip().upper()
         if overall in {"FAIL", "BLOCKED"}:
-            soft_signals.append(f"Skydive report status={overall}")
-        for case in _skydive_report_cases(report)[:12]:
+            soft_signals.append(f"{report_label} report status={overall}")
+        for case in _agent_report_cases(report)[:12]:
             if not isinstance(case, Mapping):
                 continue
             case_status = str(case.get("status") or case.get("result") or "").strip().upper()
@@ -1540,7 +1701,7 @@ def run_stage0_precheck(
                 continue
             case_name = str(case.get("name") or case.get("criterion") or case.get("id") or "case")
             soft_signals.append(
-                _redact_text(f"Skydive case {case_status}: {case_name}", max_chars=240)
+                _redact_text(f"{report_label} case {case_status}: {case_name}", max_chars=240)
             )
     server_logs = _coerce_structured_debug_payload(_telemetry_lookup(tel, "server_logs", "serverLogs"))
     if isinstance(server_logs, Mapping):
@@ -1585,8 +1746,9 @@ def run_stage0_precheck(
             duration_ms=duration_ms,
         )
 
-    # Keyframe-only captures, including Skydive desktop E2E (telemetry.driver=='skydive'
-    # with PNG keyframes and no .mp4), are valid media when at least one keyframe exists.
+    # Keyframe-only captures, including Skydive/Koto desktop E2E (telemetry.driver in
+    # ('skydive', 'koto') with PNG keyframes and no .mp4), are valid media when at least
+    # one non-blank keyframe exists.
     if not video_valid and not valid_keyframes:
         reason = (
             "corrupt_video"
@@ -2460,17 +2622,15 @@ def _build_vlm_prompt(
     visual_files.extend(keyframe_names)
     norm_cli = _normalize_cli_name(selection.cli)
 
-    has_skydive_debug = bool(
-        _telemetry_lookup(telemetry_obj, "skydive_report", "skydiveReport") is not None
-        or _telemetry_lookup(telemetry_obj, "server_logs", "serverLogs") is not None
-    )
+    has_agent_debug = _has_agent_debug_payload(telemetry_obj)
+    agent_report_label = _agent_report_label(telemetry_obj)
     lines: list[str] = [
         "You are an automated visual QA reviewer inspecting captured UI artifacts.",
         "Do NOT modify any files or run shell commands.",
     ]
-    if has_skydive_debug:
+    if has_agent_debug:
         lines.append(
-            "Cite visible keyframes first. You MAY also use the provided Skydive structured report "
+            f"Cite visible keyframes first. You MAY also use the provided {agent_report_label} structured report "
             "and correlated server/application logs as debugging evidence."
         )
     else:
@@ -3984,6 +4144,52 @@ def _compact_secondary_review(selection: ReviewerSelection, outcome: Mapping[str
     }
 
 
+def _apply_koto_confirm_block_floor(
+    result: VlmReviewResult,
+    redacted_tel: Mapping[str, Any] | None,
+) -> VlmReviewResult:
+    """Enforce a hard fail-closed P0 floor on all VLM review exit paths when Koto blocked a confirmation."""
+    if not isinstance(redacted_tel, Mapping):
+        return result
+    if _telemetry_driver(redacted_tel) != "koto" or redacted_tel.get("koto_confirm_blocked") is not True:
+        return result
+    final_p0 = list(result.blocking_p0 or [])
+    if not any(
+        isinstance(item, Mapping) and str(item.get("category") or "") == "koto_confirm_blocked"
+        for item in final_p0
+    ):
+        report_obj = _coerce_structured_debug_payload(_lookup_agent_report(redacted_tel))
+        evidence_src = (
+            str(report_obj.get("summary") or report_obj.get("notes") or "")
+            if isinstance(report_obj, Mapping)
+            else ""
+        )
+        final_p0.append({
+            "severity": "P0",
+            "timestamp_sec": 0,
+            "category": "koto_confirm_blocked",
+            "summary": "Koto fail-closed policy blocked a confirmation prompt",
+            "evidence": _redact_debug_text(
+                evidence_src or "Koto encountered pendingConfirm and stopped fail-closed.",
+                max_chars=400,
+            ),
+            "suggested_fix": "Avoid triggering interactive confirmation dialogs during automated verification.",
+            "confidence": 1.0,
+            "source": "agent_report",
+        })
+    result.blocking_p0 = final_p0
+    result.decision = "fail"
+    result.error_fingerprint = compute_ui_error_fingerprint(final_p0)
+    if (
+        not result.summary
+        or result.summary.lower().startswith("pass")
+        or result.summary.lower().startswith("inconclusive")
+        or "no valid" in result.summary.lower()
+    ):
+        result.summary = "Koto fail-closed policy blocked a confirmation prompt"
+    return result
+
+
 def run_vlm_review(
     *,
     video_path: str | Path | None = None,
@@ -4073,16 +4279,19 @@ def run_vlm_review(
                 "estimated_usd": 0.0,
             },
         }
-        return VlmReviewResult(
-            decision=evaluated["decision"],
-            summary=evaluated["summary"],
-            inspected_artifacts=evaluated["inspected_artifacts"],
-            blocking_p0=evaluated["blocking_p0"],
-            advisory_p1=evaluated["advisory_p1"],
-            gate_policy=evaluated["gate_policy"],
-            review_meta=review_meta,
-            error_fingerprint=evaluated["error_fingerprint"],
-            raw_output_tail="",
+        return _apply_koto_confirm_block_floor(
+            VlmReviewResult(
+                decision=evaluated["decision"],
+                summary=evaluated["summary"],
+                inspected_artifacts=evaluated["inspected_artifacts"],
+                blocking_p0=evaluated["blocking_p0"],
+                advisory_p1=evaluated["advisory_p1"],
+                gate_policy=evaluated["gate_policy"],
+                review_meta=review_meta,
+                error_fingerprint=evaluated["error_fingerprint"],
+                raw_output_tail="",
+            ),
+            redacted_tel,
         )
 
     # Stage 1: Resolve multimodal reviewer & effective tier
@@ -4103,13 +4312,79 @@ def run_vlm_review(
             selection.downgrade_reason = "video_exceeds_size_limit"
         else:
             evaluated = evaluate_gate_policy(None, policy=eff_policy, stage0=stage0)
-            return VlmReviewResult(
-                decision=evaluated["decision"],
-                summary=(
-                    evaluated["summary"]
-                    if evaluated["decision"] == "fail"
-                    else "Video exceeds 20 MB VLM input cap and no valid keyframes exist."
+            return _apply_koto_confirm_block_floor(
+                VlmReviewResult(
+                    decision=evaluated["decision"],
+                    summary=(
+                        evaluated["summary"]
+                        if evaluated["decision"] == "fail"
+                        else "Video exceeds 20 MB VLM input cap and no valid keyframes exist."
+                    ),
+                    inspected_artifacts=evaluated["inspected_artifacts"],
+                    blocking_p0=evaluated["blocking_p0"],
+                    advisory_p1=evaluated["advisory_p1"],
+                    gate_policy=evaluated["gate_policy"],
+                    review_meta={
+                        "runner_id": _redact_model_id(selection.runner_id),
+                        "cli": selection.cli,
+                        "model_id": _redact_model_id(selection.model_id),
+                        "model_family": selection.model_family,
+                        "effort": selection.effort,
+                        "capability": selection.capability,
+                        "requested_tier": selection.requested_tier,
+                        "effective_tier": selection.effective_tier,
+                        "downgrade_reason": "video_exceeds_size_limit",
+                        "fallback_attempts": [],
+                        "conversation_id": "",
+                        "media_inputs": _build_media_inputs_meta(
+                            video_name=video_basename,
+                            video_codec=str(video_info.get("codec") or ""),
+                            video_duration_secs=eff_duration,
+                            video_bytes=int(video_info.get("size_bytes") or 0),
+                            keyframe_count=0,
+                            keyframe_total_bytes=0,
+                            telemetry_bytes=tel_bytes,
+                        ),
+                        "tokens": {
+                            "source": "none",
+                            "input_tokens": 0,
+                            "cache_read_tokens": 0,
+                            "cache_write_tokens": 0,
+                            "output_tokens": 0,
+                            "thinking_tokens": 0,
+                            "total_tokens": 0,
+                            "estimated_media_tokens": 0,
+                            "harness_overhead_tokens": 0,
+                        },
+                        "timing": {
+                            "stage0_ms": stage0.duration_ms,
+                            "stage_media_ms": 0,
+                            "vlm_duration_ms": 0,
+                            "total_ms": int((time.monotonic() - total_started) * 1000),
+                            "num_turns": 0,
+                        },
+                        "cost_usd": {"source": "unknown", "actual_usd": None, "estimated_usd": None},
+                    },
+                    error_fingerprint=evaluated["error_fingerprint"],
+                    raw_output_tail="",
                 ),
+                redacted_tel,
+            )
+
+    # Guard unsupported CLI or keyframes-tier with zero keyframes
+    if selection.capability == "unsupported_visual" or (
+        selection.effective_tier == "keyframes" and not stage0.valid_keyframes
+    ):
+        evaluated = evaluate_gate_policy(None, policy=eff_policy, stage0=stage0)
+        reason_text = (
+            f"Reviewer {selection.cli!r} does not support visual inspection."
+            if selection.capability == "unsupported_visual"
+            else "Selected reviewer requires keyframes, but no valid PNG keyframes were provided."
+        )
+        return _apply_koto_confirm_block_floor(
+            VlmReviewResult(
+                decision=evaluated["decision"],
+                summary=evaluated["summary"] if evaluated["decision"] == "fail" else reason_text,
                 inspected_artifacts=evaluated["inspected_artifacts"],
                 blocking_p0=evaluated["blocking_p0"],
                 advisory_p1=evaluated["advisory_p1"],
@@ -4123,7 +4398,7 @@ def run_vlm_review(
                     "capability": selection.capability,
                     "requested_tier": selection.requested_tier,
                     "effective_tier": selection.effective_tier,
-                    "downgrade_reason": "video_exceeds_size_limit",
+                    "downgrade_reason": selection.downgrade_reason,
                     "fallback_attempts": [],
                     "conversation_id": "",
                     "media_inputs": _build_media_inputs_meta(
@@ -4131,8 +4406,8 @@ def run_vlm_review(
                         video_codec=str(video_info.get("codec") or ""),
                         video_duration_secs=eff_duration,
                         video_bytes=int(video_info.get("size_bytes") or 0),
-                        keyframe_count=0,
-                        keyframe_total_bytes=0,
+                        keyframe_count=len(stage0.valid_keyframes),
+                        keyframe_total_bytes=kf_total_bytes,
                         telemetry_bytes=tel_bytes,
                     ),
                     "tokens": {
@@ -4157,68 +4432,8 @@ def run_vlm_review(
                 },
                 error_fingerprint=evaluated["error_fingerprint"],
                 raw_output_tail="",
-            )
-
-    # Guard unsupported CLI or keyframes-tier with zero keyframes
-    if selection.capability == "unsupported_visual" or (
-        selection.effective_tier == "keyframes" and not stage0.valid_keyframes
-    ):
-        evaluated = evaluate_gate_policy(None, policy=eff_policy, stage0=stage0)
-        reason_text = (
-            f"Reviewer {selection.cli!r} does not support visual inspection."
-            if selection.capability == "unsupported_visual"
-            else "Selected reviewer requires keyframes, but no valid PNG keyframes were provided."
-        )
-        return VlmReviewResult(
-            decision=evaluated["decision"],
-            summary=evaluated["summary"] if evaluated["decision"] == "fail" else reason_text,
-            inspected_artifacts=evaluated["inspected_artifacts"],
-            blocking_p0=evaluated["blocking_p0"],
-            advisory_p1=evaluated["advisory_p1"],
-            gate_policy=evaluated["gate_policy"],
-            review_meta={
-                "runner_id": _redact_model_id(selection.runner_id),
-                "cli": selection.cli,
-                "model_id": _redact_model_id(selection.model_id),
-                "model_family": selection.model_family,
-                "effort": selection.effort,
-                "capability": selection.capability,
-                "requested_tier": selection.requested_tier,
-                "effective_tier": selection.effective_tier,
-                "downgrade_reason": selection.downgrade_reason,
-                "fallback_attempts": [],
-                "conversation_id": "",
-                "media_inputs": _build_media_inputs_meta(
-                    video_name=video_basename,
-                    video_codec=str(video_info.get("codec") or ""),
-                    video_duration_secs=eff_duration,
-                    video_bytes=int(video_info.get("size_bytes") or 0),
-                    keyframe_count=len(stage0.valid_keyframes),
-                    keyframe_total_bytes=kf_total_bytes,
-                    telemetry_bytes=tel_bytes,
-                ),
-                "tokens": {
-                    "source": "none",
-                    "input_tokens": 0,
-                    "cache_read_tokens": 0,
-                    "cache_write_tokens": 0,
-                    "output_tokens": 0,
-                    "thinking_tokens": 0,
-                    "total_tokens": 0,
-                    "estimated_media_tokens": 0,
-                    "harness_overhead_tokens": 0,
-                },
-                "timing": {
-                    "stage0_ms": stage0.duration_ms,
-                    "stage_media_ms": 0,
-                    "vlm_duration_ms": 0,
-                    "total_ms": int((time.monotonic() - total_started) * 1000),
-                    "num_turns": 0,
-                },
-                "cost_usd": {"source": "unknown", "actual_usd": None, "estimated_usd": None},
-            },
-            error_fingerprint=evaluated["error_fingerprint"],
-            raw_output_tail="",
+            ),
+            redacted_tel,
         )
 
     # Stage 2: Execute VLM call with OS isolation and at most ONE failover
@@ -4466,17 +4681,20 @@ def run_vlm_review(
         "cost_usd": cost_meta,
     }
 
-    return VlmReviewResult(
-        decision=evaluated["decision"],
-        summary=summary,
-        inspected_artifacts=evaluated["inspected_artifacts"],
-        blocking_p0=evaluated["blocking_p0"],
-        advisory_p1=evaluated["advisory_p1"],
-        gate_policy=evaluated["gate_policy"],
-        review_meta=review_meta,
-        error_fingerprint=evaluated["error_fingerprint"],
-        raw_output_tail=last_raw_tail,
-        criteria_results=list(evaluated.get("criteria_results") or []),
-        visual_evidence=list(evaluated.get("visual_evidence") or []),
-        secondary_review=secondary_review,
+    return _apply_koto_confirm_block_floor(
+        VlmReviewResult(
+            decision=evaluated["decision"],
+            summary=summary,
+            inspected_artifacts=evaluated["inspected_artifacts"],
+            blocking_p0=list(evaluated["blocking_p0"]),
+            advisory_p1=evaluated["advisory_p1"],
+            gate_policy=evaluated["gate_policy"],
+            review_meta=review_meta,
+            error_fingerprint=evaluated["error_fingerprint"],
+            raw_output_tail=last_raw_tail,
+            criteria_results=list(evaluated.get("criteria_results") or []),
+            visual_evidence=list(evaluated.get("visual_evidence") or []),
+            secondary_review=secondary_review,
+        ),
+        redacted_tel,
     )

@@ -26,7 +26,7 @@ _RESOLVED_CLI_ENTRY = (
 )
 
 from . import config_ui, delivery, executor_manifest, graph, model_stack, repo_rules, retro, evolve_loop, notify_sound, selftest, sre_bridge, ui_verify, v1_driver, viz_tui, viz_web
-from . import adapt_hooks, agy_switch, prune, shadow_sandbox, worktree_gc
+from . import adapt_hooks, agy_switch, koto_driver, prune, shadow_sandbox, worktree_gc
 from .comms import EventComms
 from .contracts import (
     AuditVerdict, BoardTask, COMPUTE_POOL_MODES, CONTROL_PLANE_COMMANDS, ComputeRunResult, DEFAULT_DELIVERY_JUDGE_TIMEOUT_SECS,
@@ -37,7 +37,7 @@ from .contracts import (
     DEFAULT_SPECULATIVE_REPAIR_MIN_SCORE, DEFAULT_SPECULATIVE_REPAIR_MODE, SPECULATIVE_REPAIR_MODES,
     EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT,
     FORMATION_MODES, HFLOW_VERSION, MAX_CONCURRENT_JOBS, MAX_QUOTA_FAILOVERS, NextCheckpoint, RISK_TIERS, SHORTCUT_MODES, SOUND_PRESETS, SOUND_TRIGGERS, TaskBoard,
-    UI_VERIFY_BLOCK_ON, UI_VERIFY_DRIVERS, UI_VERIFY_MODES, UI_VERIFY_REVIEW_MODES, UiVerifyPolicy,
+    KOTO_CONFIRM_POLICIES, UI_VERIFY_BLOCK_ON, UI_VERIFY_DRIVERS, UI_VERIFY_MODES, UI_VERIFY_REVIEW_MODES, UiVerifyPolicy,
     VERDICT_DECISIONS, VERDICT_KINDS, VerifyResult, WORKER_DATA_PLANE_COMMANDS, WORKER_VIEW_MODES,
     WORKER_VIEW_OPTIONS, WorkerIdentity, RunnerTelemetryStats,
     compute_pool_config, default_ledger_path, delivery_config, execution_profile_config, hflow_home, load_user_config,
@@ -776,10 +776,17 @@ def _ui_verify_subparser(sub) -> None:
     ui.add_argument("--ui-dual-review", action="store_true", help="启用第二审查员复核关键帧")
     ui.add_argument("--max-duration", type=int, metavar="SECONDS")
     ui.add_argument("--scenario-file", metavar="FILE")
-    ui.add_argument("--driver", choices=UI_VERIFY_DRIVERS, help="界面验证驱动：playwright（默认）| skydive（OpenAI Skydive 桌面 E2E，仅 macOS 本机）")
+    ui.add_argument("--driver", choices=UI_VERIFY_DRIVERS, help="界面验证驱动：playwright（默认）| skydive（OpenAI Skydive 桌面 E2E，仅 macOS 本机）| koto（本机 Koto 桌面 E2E，无额度限制）")
     ui.add_argument("--skydive-prompt", metavar="TEXT", help="Skydive 任务提示词（隐含 --driver skydive）")
     ui.add_argument("--skydive-prompt-file", metavar="FILE", help="从文件读取 Skydive 提示词（优先于 --skydive-prompt，隐含 --driver skydive）")
     ui.add_argument("--skydive-timeout", type=int, metavar="SECONDS", help="Skydive 等待结构化报告的超时秒数，30–1800")
+    ui.add_argument("--koto-prompt", metavar="TEXT", help="Koto 任务提示词（隐含 --driver koto）")
+    ui.add_argument("--koto-prompt-file", metavar="FILE", help="从文件读取 Koto 提示词（优先于 --koto-prompt，隐含 --driver koto）")
+    ui.add_argument("--koto-url", metavar="URL", help="Koto 回环地址，覆盖 HFLOW_KOTO_URL")
+    ui.add_argument("--koto-target-app", metavar="APP", help="Koto 目标桌面应用名称")
+    ui.add_argument("--koto-max-turns", type=int, metavar="N", help="Koto 最大回合数，1–200")
+    ui.add_argument("--koto-timeout", type=int, metavar="SECONDS", help="Koto 等待结构化报告的超时秒数，30–1800")
+    ui.add_argument("--koto-confirm-policy", choices=KOTO_CONFIRM_POLICIES, default=None, help="Koto 确认策略")
     ui.add_argument("--server-log", action="append", default=None, metavar="PATH", help="捕获期间关联的服务端日志文件，可重复；只取捕获窗口内新增内容")
     ui.add_argument("--server-log-command", metavar="CMD", help="捕获结束后执行的服务端日志命令，输出并入关联日志")
     ui.add_argument("--allow-remote", action="store_true")
@@ -2185,12 +2192,48 @@ def _ui_cli_policy(base: UiVerifyPolicy, args: argparse.Namespace) -> UiVerifyPo
         updates["skydive_prompt_file"] = args.skydive_prompt_file
     if "skydive_prompt" in updates or "skydive_prompt_file" in updates:
         driver = driver or "skydive"
+    if getattr(args, "koto_prompt", None) is not None:
+        updates["koto_prompt"] = args.koto_prompt
+    if getattr(args, "koto_prompt_file", None):
+        updates["koto_prompt_file"] = args.koto_prompt_file
+    if "koto_prompt" in updates or "koto_prompt_file" in updates:
+        driver = driver or "koto"
+    koto_flag_names = (
+        "koto_prompt", "koto_prompt_file", "koto_url", "koto_target_app",
+        "koto_max_turns", "koto_timeout", "koto_confirm_policy",
+    )
+    koto_flags_used = any(getattr(args, name, None) not in (None, "") for name in koto_flag_names)
+    skydive_flags_used = (
+        getattr(args, "skydive_prompt", None) is not None
+        or bool(getattr(args, "skydive_prompt_file", None))
+        or getattr(args, "skydive_timeout", None) is not None
+    )
+    if driver == "skydive" and koto_flags_used:
+        raise ValueError("--driver skydive 不能与 --koto-* 选项同时使用")
+    if driver == "koto" and skydive_flags_used:
+        raise ValueError("--driver koto 不能与 --skydive-* 选项同时使用")
+    if skydive_flags_used and koto_flags_used:
+        raise ValueError("不能同时使用 --skydive-* 与 --koto-* 选项")
     if driver:
         updates["driver"] = driver
     if getattr(args, "skydive_timeout", None) is not None:
         if not 30 <= args.skydive_timeout <= 1800:
             raise ValueError("--skydive-timeout 必须在 30–1800 秒之间")
         updates["skydive_timeout_secs"] = args.skydive_timeout
+    if getattr(args, "koto_url", None):
+        updates["koto_url"] = koto_driver.validate_koto_url(args.koto_url)
+    if getattr(args, "koto_target_app", None) is not None:
+        updates["koto_target_app"] = args.koto_target_app
+    if getattr(args, "koto_max_turns", None) is not None:
+        if not 1 <= args.koto_max_turns <= 200:
+            raise ValueError("--koto-max-turns 必须在 1–200 之间")
+        updates["koto_max_turns"] = args.koto_max_turns
+    if getattr(args, "koto_timeout", None) is not None:
+        if not 30 <= args.koto_timeout <= 1800:
+            raise ValueError("--koto-timeout 必须在 30–1800 秒之间")
+        updates["koto_timeout_secs"] = args.koto_timeout
+    if getattr(args, "koto_confirm_policy", None):
+        updates["koto_confirm_policy"] = args.koto_confirm_policy
     if getattr(args, "server_log", None):
         updates["server_log_paths"] = [str(item) for item in args.server_log if str(item).strip()]
     if getattr(args, "server_log_command", None):
@@ -2203,7 +2246,7 @@ def _ui_cli_policy(base: UiVerifyPolicy, args: argparse.Namespace) -> UiVerifyPo
     ui_host = getattr(args, "ui_host", None)
     if ui_host is not None:
         updates["capture_host"] = _normalize_compute_endpoint(ui_host, "--ui-host")
-    if updates.get("driver") == "skydive" or any(key in updates for key in ("record_command", "base_url", "dev_server_command", "video_path", "scenario")) or updates.get("required"):
+    if updates.get("driver") in ("skydive", "koto") or any(key in updates for key in ("record_command", "base_url", "dev_server_command", "video_path", "scenario")) or updates.get("required"):
         updates["mode"] = "always"
         updates["enabled"] = True
     if not updates:
