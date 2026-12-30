@@ -19,6 +19,8 @@ import socket
 import stat
 import subprocess
 import tempfile
+import threading
+import time
 from typing import Any, Callable, Sequence
 
 try:
@@ -338,6 +340,56 @@ def wrap_remote_command(remote_cmd: str, *, wsl_distro: str = "") -> str:
         raise ValueError(f"unsafe wsl_distro name: {wsl_distro!r}")
     encoded = base64.b64encode(remote_cmd.encode("utf-8")).decode("ascii")
     return f'wsl -d {distro} -- bash -c "bash <(echo {encoded} | base64 -d)"'
+
+
+# Windows cmd.exe truncates SSH command lines beyond 8191 chars, and the base64 inline form is
+# ~1.37x the script size, so anything above this bound moves to the stdin channel instead.
+WSL_INLINE_MAX_LEN = 3500
+
+
+def wsl_stdin_argv(
+    host: str,
+    wsl_distro: str,
+    *,
+    control_master: bool = False,
+) -> list[str]:
+    """SSH argv that runs ``bash -s`` inside WSL so a long script can arrive on stdin."""
+    distro = (wsl_distro or "").strip()
+    if not distro:
+        raise ValueError("wsl_distro is required for the WSL stdin channel")
+    if not _SAFE_WSL_DISTRO.fullmatch(distro):
+        raise ValueError(f"unsafe wsl_distro name: {wsl_distro!r}")
+    opts: list[str] = list(SSH_BASE_OPTS)
+    if control_master:
+        opts.extend(ssh_control_opts(True))
+    return ["ssh", *opts, "--", host, f"wsl -d {distro} -- bash -s"]
+
+
+def prepare_ssh_command(
+    host: str,
+    remote_cmd: str,
+    *,
+    wsl_distro: str = "",
+    control_master: bool = True,
+    max_inline_len: int = WSL_INLINE_MAX_LEN,
+) -> tuple[list[str], str | None]:
+    """Build SSH argv and the optional stdin payload for one remote command.
+
+    Short WSL commands keep ``wrap_remote_command`` (identical argv to ``ssh_argv_for_node``).
+    Once the wrapped one-liner would exceed ``max_inline_len`` the command switches to
+    ``wsl -d <distro> -- bash -s`` and the raw UTF-8 script is returned as the stdin payload:
+    no cmd.exe length limit, no cmd.exe quoting, no GBK mangling. POSIX nodes are unchanged
+    (returned payload is always ``None``).
+    """
+    distro = (wsl_distro or "").strip()
+    if not distro:
+        return ssh_argv_for_node(host, remote_cmd, control_master=control_master), None
+    if not _SAFE_WSL_DISTRO.fullmatch(distro):
+        raise ValueError(f"unsafe wsl_distro name: {wsl_distro!r}")
+    inline = wrap_remote_command(remote_cmd, wsl_distro=distro)
+    if len(inline) <= max(0, int(max_inline_len)):
+        return ssh_argv_for_node(host, remote_cmd, wsl_distro=distro, control_master=control_master), None
+    return wsl_stdin_argv(host, distro, control_master=control_master), remote_cmd
 
 
 def ssh_argv_for_node(
@@ -834,6 +886,9 @@ def _node_from_probe(
     wsl_distro: str = "",
 ) -> FleetNode:
     os_name = "linux" if wsl_distro else str(parsed["os"] or "linux")
+    if not wsl_distro and is_windows_os_name(os_name):
+        # uname on Windows reports MINGW/MSYS strings; a Windows node without WSL cannot run POSIX work.
+        os_name = "windows"
     caps_input = {**parsed, "wsl": bool(wsl_distro), "wsl_distro": wsl_distro}
     return FleetNode(
         id=fallback.id,
@@ -987,6 +1042,182 @@ def probe_fleet(
         return list(pool.map(_one, jobs))
 
 
+# Machine-readable reasons returned by node/selection helpers.
+WINDOWS_MISSING_WSL_DISTRO = "windows_missing_wsl_distro"
+REMOTE_INFRA_CIRCUIT_OPEN = "remote_infra_circuit_open"
+NO_ELIGIBLE_NODE = "no_eligible_node"
+
+_WINDOWS_OS_MARKERS: tuple[str, ...] = ("windows", "mingw", "msys", "cygwin", "win32")
+
+
+def is_windows_os_name(value: str) -> bool:
+    """True for native Windows and its POSIX-ish shell shims (Git Bash/MSYS/Cygwin)."""
+    text = (value or "").strip().lower()
+    return any(marker in text for marker in _WINDOWS_OS_MARKERS)
+
+
+def _valid_wsl_distro(value: str) -> bool:
+    return bool(_SAFE_WSL_DISTRO.fullmatch((value or "").strip()))
+
+
+def node_unavailable_reason(node: FleetNode) -> str:
+    """Non-empty when a node would be sent a POSIX command it cannot run."""
+    if getattr(node, "is_local", False):
+        return ""
+    if is_windows_os_name(getattr(node, "os", "")) and not _valid_wsl_distro(getattr(node, "wsl_distro", "")):
+        return WINDOWS_MISSING_WSL_DISTRO
+    return ""
+
+
+def _circuit_key(host: str) -> str:
+    return (host or "").strip().lower()
+
+
+class RemoteInfraCircuitBreaker:
+    """Thread-safe consecutive-failure breaker for remote transport/infra steps.
+
+    ``threshold`` consecutive failures for one host open the circuit for ``cooldown_secs``;
+    the host is skipped by ``select_node`` until then (``is_tripped`` turns False again once
+    the cooldown elapses, so the next attempt is a half-open probe). Any success clears the
+    host's counter and its open state.
+    """
+
+    def __init__(self, threshold: int = 3, cooldown_secs: float = 600.0) -> None:
+        if int(threshold) < 1:
+            raise ValueError("threshold must be >= 1")
+        if float(cooldown_secs) < 0:
+            raise ValueError("cooldown_secs must be >= 0")
+        self._threshold = int(threshold)
+        self._cooldown_secs = float(cooldown_secs)
+        self._lock = threading.Lock()
+        self._hosts: dict[str, str] = {}
+        self._failures: dict[str, int] = {}
+        self._reasons: dict[str, str] = {}
+        self._tripped_at: dict[str, float] = {}
+        self._open_until: dict[str, float] = {}
+
+    @property
+    def threshold(self) -> int:
+        return self._threshold
+
+    @property
+    def cooldown_secs(self) -> float:
+        return self._cooldown_secs
+
+    def record_failure(
+        self,
+        host: str,
+        reason: str = "",
+        *,
+        threshold: int | None = None,
+        cooldown_secs: float | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        key = _circuit_key(host)
+        if not key:
+            return self.state(host, now=now)
+        limit = self._threshold if threshold is None else max(1, int(threshold))
+        cooldown = self._cooldown_secs if cooldown_secs is None else max(0.0, float(cooldown_secs))
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._hosts[key] = (host or "").strip()
+            count = self._failures.get(key, 0) + 1
+            self._failures[key] = count
+            self._reasons[key] = str(reason or "")
+            if count >= limit:
+                self._tripped_at[key] = ts
+                self._open_until[key] = ts + cooldown
+            return self._state_locked(key, ts)
+
+    def record_success(self, host: str) -> None:
+        key = _circuit_key(host)
+        if not key:
+            return
+        with self._lock:
+            for store in (self._hosts, self._failures, self._reasons, self._tripped_at, self._open_until):
+                store.pop(key, None)
+
+    def is_tripped(self, host: str, *, now: float | None = None) -> bool:
+        key = _circuit_key(host)
+        if not key:
+            return False
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            return self._open_locked(key, ts)
+
+    def state(self, host: str, *, now: float | None = None) -> dict[str, Any]:
+        ts = time.time() if now is None else float(now)
+        key = _circuit_key(host)
+        with self._lock:
+            return self._state_locked(key, ts)
+
+    def reset(self) -> None:
+        with self._lock:
+            for store in (self._hosts, self._failures, self._reasons, self._tripped_at, self._open_until):
+                store.clear()
+
+    def _open_locked(self, key: str, ts: float) -> bool:
+        open_until = self._open_until.get(key)
+        return open_until is not None and ts < open_until
+
+    def _state_locked(self, key: str, ts: float) -> dict[str, Any]:
+        failures = self._failures.get(key, 0)
+        open_until = self._open_until.get(key)
+        tripped = open_until is not None and ts < open_until
+        return {
+            "host": self._hosts.get(key, (key or "").strip()),
+            "failures": failures,
+            "threshold": self._threshold,
+            "cooldown_secs": self._cooldown_secs,
+            "tripped": tripped,
+            "half_open": failures >= self._threshold and not tripped,
+            "reason": self._reasons.get(key, ""),
+            "tripped_at": self._tripped_at.get(key),
+            "open_until": open_until if tripped else None,
+            "remaining_secs": max(0.0, open_until - ts) if tripped and open_until is not None else 0.0,
+        }
+
+
+_REMOTE_INFRA_CIRCUIT = RemoteInfraCircuitBreaker()
+
+
+def default_remote_infra_circuit() -> RemoteInfraCircuitBreaker:
+    """Process-wide breaker shared by select_node and every remote launch path."""
+    return _REMOTE_INFRA_CIRCUIT
+
+
+def record_remote_infra_failure(
+    host: str,
+    reason: str = "",
+    *,
+    threshold: int = 3,
+    cooldown_secs: float = 600.0,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Record one remote infra failure for ``host``; returns the resulting circuit state."""
+    return _REMOTE_INFRA_CIRCUIT.record_failure(
+        host, reason, threshold=threshold, cooldown_secs=cooldown_secs, now=now,
+    )
+
+
+def record_remote_infra_success(host: str) -> None:
+    """Clear ``host``'s consecutive failure count and any open circuit."""
+    _REMOTE_INFRA_CIRCUIT.record_success(host)
+
+
+def is_remote_host_tripped(host: str, *, now: float | None = None) -> bool:
+    return _REMOTE_INFRA_CIRCUIT.is_tripped(host, now=now)
+
+
+def remote_host_circuit_state(host: str, *, now: float | None = None) -> dict[str, Any]:
+    return _REMOTE_INFRA_CIRCUIT.state(host, now=now)
+
+
+def reset_remote_infra_circuits() -> None:
+    """Drop every recorded circuit state (test isolation and operator recovery)."""
+    _REMOTE_INFRA_CIRCUIT.reset()
+
+
 def _normalized_load(node: FleetNode) -> float:
     load = float(node.load1 or 0.0)
     cpus = int(node.ncpu or 0)
@@ -1035,6 +1266,8 @@ def _eligible(
     default_limit: int | None = None,
     planned_jobs: dict[str, int] | None = None,
 ) -> bool:
+    if node_unavailable_reason(node):
+        return False
     if not node.online:
         return False
     if node.host_alias in exclude or node.id in exclude:
@@ -1060,6 +1293,88 @@ def _eligible(
     return True
 
 
+def _node_tripped(breaker: RemoteInfraCircuitBreaker, node: FleetNode) -> bool:
+    """Local nodes are never circuit-broken: their failures are not remote infra."""
+    if node.is_local:
+        return False
+    return breaker.is_tripped(node.host_alias) or breaker.is_tripped(node.id)
+
+
+def _node_block_reason(breaker: RemoteInfraCircuitBreaker, node: FleetNode) -> str:
+    reason = node_unavailable_reason(node)
+    if reason:
+        return reason
+    if not node.online:
+        return "offline"
+    if _node_tripped(breaker, node):
+        return REMOTE_INFRA_CIRCUIT_OPEN
+    return ""
+
+
+def _pool_reason(breaker: RemoteInfraCircuitBreaker, candidates: Sequence[FleetNode]) -> str:
+    reasons = [_node_block_reason(breaker, node) for node in candidates]
+    for wanted in (WINDOWS_MISSING_WSL_DISTRO, REMOTE_INFRA_CIRCUIT_OPEN):
+        if wanted in reasons:
+            return wanted
+    return NO_ELIGIBLE_NODE
+
+
+def select_node_with_reason(
+    nodes: list[FleetNode],
+    *,
+    preferred_host: str = "auto",
+    required_cli: str | None = None,
+    need_gpu: bool = False,
+    exclude_hosts: set[str] | None = None,
+    machine_limits: dict[str, int] | None = None,
+    default_limit: int | None = None,
+    planned_jobs: dict[str, int] | None = None,
+    circuit_breaker: RemoteInfraCircuitBreaker | None = None,
+) -> tuple[FleetNode | None, str]:
+    """``select_node`` plus a machine-readable reason when no node is usable.
+
+    Circuit-broken remote hosts are skipped: ``auto`` falls back to the local node, and an
+    explicitly pinned remote host is replaced by any other healthy candidate. ``local`` never
+    trips. ``reason`` is ``""`` on success, otherwise one of ``windows_missing_wsl_distro``,
+    ``remote_infra_circuit_open`` or ``no_eligible_node``.
+    """
+    breaker = circuit_breaker if circuit_breaker is not None else default_remote_infra_circuit()
+    exclude = set(exclude_hosts or ())
+    pref = (preferred_host or "auto").strip()
+    pref_key = pref.lower()
+    cap_kwargs = {
+        "machine_limits": machine_limits,
+        "default_limit": default_limit,
+        "planned_jobs": planned_jobs,
+    }
+
+    def eligible(candidates: Sequence[FleetNode]) -> list[FleetNode]:
+        return [node for node in candidates if _eligible(node, required_cli, need_gpu, exclude, **cap_kwargs)]
+
+    def healthy(candidates: Sequence[FleetNode]) -> list[FleetNode]:
+        return [node for node in candidates if not _node_tripped(breaker, node)]
+
+    if pref_key == "local":
+        candidates = [node for node in nodes if node.is_local]
+        pool = healthy(eligible(candidates))
+    elif pref_key != "auto":
+        candidates = [
+            node for node in nodes
+            if node.host_alias == pref or node.id == pref or node.host_alias.lower() == pref_key
+        ]
+        pool = healthy(eligible(candidates))
+        if not pool and any(_node_tripped(breaker, node) for node in candidates):
+            # A pinned remote host that is circuit-broken must not block a healthy fallback.
+            candidates = list(nodes)
+            pool = healthy(eligible(candidates))
+    else:
+        candidates = list(nodes)
+        pool = healthy(eligible(candidates))
+    if not pool:
+        return None, _pool_reason(breaker, candidates)
+    return min(pool, key=lambda node: _rank_key(node, required_cli, planned_jobs)), ""
+
+
 def select_node(
     nodes: list[FleetNode],
     *,
@@ -1070,31 +1385,21 @@ def select_node(
     machine_limits: dict[str, int] | None = None,
     default_limit: int | None = None,
     planned_jobs: dict[str, int] | None = None,
+    circuit_breaker: RemoteInfraCircuitBreaker | None = None,
 ) -> FleetNode | None:
     """Pick an online node within its concurrency limit. Explicit aliases pin; ``auto``/``local`` score the pool."""
-    exclude = set(exclude_hosts or ())
-    pref = (preferred_host or "auto").strip()
-    pref_key = pref.lower()
-    cap_kwargs = {
-        "machine_limits": machine_limits,
-        "default_limit": default_limit,
-        "planned_jobs": planned_jobs,
-    }
-    if pref_key == "local":
-        pool = [node for node in nodes if node.is_local and _eligible(node, required_cli, need_gpu, exclude, **cap_kwargs)]
-    elif pref_key != "auto":
-        matched = [
-            node for node in nodes
-            if node.host_alias == pref or node.id == pref or node.host_alias.lower() == pref_key
-        ]
-        pool = [node for node in matched if _eligible(node, required_cli, need_gpu, exclude, **cap_kwargs)]
-        if not pool:
-            return None
-    else:
-        pool = [node for node in nodes if _eligible(node, required_cli, need_gpu, exclude, **cap_kwargs)]
-    if not pool:
-        return None
-    return min(pool, key=lambda node: _rank_key(node, required_cli, planned_jobs))
+    node, _ = select_node_with_reason(
+        nodes,
+        preferred_host=preferred_host,
+        required_cli=required_cli,
+        need_gpu=need_gpu,
+        exclude_hosts=exclude_hosts,
+        machine_limits=machine_limits,
+        default_limit=default_limit,
+        planned_jobs=planned_jobs,
+        circuit_breaker=circuit_breaker,
+    )
+    return node
 
 
 def _resolve_wsl_distro_for_host(host: str, wsl_distro: str, cache: dict[str, str]) -> str:
@@ -1121,6 +1426,7 @@ class GitBranchHub:
         hub_base: str | None = None,
         run_cmd: RunCmd | None = None,
         wsl_distros: dict[str, str] | None = None,
+        circuit_breaker: RemoteInfraCircuitBreaker | None = None,
     ):
         from .contracts import default_git_hub_base, default_git_hub_host
 
@@ -1133,6 +1439,9 @@ class GitBranchHub:
             for k, v in (wsl_distros or {}).items()
             if str(k).strip() and str(v).strip()
         }
+        self._circuit_breaker = (
+            circuit_breaker if circuit_breaker is not None else default_remote_infra_circuit()
+        )
 
     def _resolve_wsl_distro(self, host: str, wsl_distro: str = "") -> str:
         return _resolve_wsl_distro_for_host(host, wsl_distro, self._wsl_distros)
@@ -1280,6 +1589,7 @@ class GitBranchHub:
         *,
         wsl_distro: str = "",
         local_repo: str = "",
+        node: FleetNode | None = None,
     ) -> dict[str, Any]:
         """Check out the baseline on a worker, streaming a Git bundle if it cannot reach the hub.
 
@@ -1305,6 +1615,9 @@ class GitBranchHub:
             "base_sha": "",
             "error": "",
         }
+        blocked = node_unavailable_reason(node) if node is not None else ""
+        if blocked:
+            return {**result, "error": f"{blocked}: {host} has no usable wsl_distro", "reason": blocked}
         if base_sha is not None and not _OBJECT_ID.fullmatch(base_sha):
             return {**result, "error": "base_sha must be a full commit SHA"}
         source = base_branch if base_branch.startswith("refs/heads/") else f"refs/heads/{base_branch}"
@@ -1339,15 +1652,19 @@ class GitBranchHub:
             ]
         )
         distro = self._resolve_wsl_distro(host, wsl_distro)
+        # Keep the prepare script inline (`bash <(echo b64 | base64 -d)`): SSH stdin must stay
+        # free, because `git clone/fetch` children would otherwise eat a `bash -s` script.
         try:
             proc = self._run(_ssh_argv(host, script, wsl_distro=distro), timeout=180)
         except Exception as exc:
+            self._circuit_breaker.record_failure(host, "prepare_remote_worktree: ssh failed")
             return {**result, "error": str(exc) or "ssh failed"}
         code, stdout, _ = _proc_fields(proc)
         if code:
             error = _command_error(proc, "remote worktree preparation failed")
             # ssh itself exits 255, meaning the worker is unreachable and a bundle would fail too.
             if self_hub or not local_repo or code == 255 or not self._is_hub_connect_error(error):
+                self._circuit_breaker.record_failure(host, f"prepare_remote_worktree: {error}")
                 return {**result, "error": error}
             try:
                 sha = base_sha or self._commit_sha(local_repo, base_branch)
@@ -1355,8 +1672,15 @@ class GitBranchHub:
                     host, local_repo, safe_slug, task, worker, branch, sha, wsl_distro=distro,
                 )
             except Exception as exc:
+                self._circuit_breaker.record_failure(
+                    host, f"prepare_remote_worktree bundle fallback: {str(exc) or 'unknown error'}",
+                )
                 return {**result, "error": f"{error}; bundle fallback failed: {str(exc) or 'unknown error'}"}
+            self._circuit_breaker.record_success(host)
             return {**result, **bundled}
+        # ssh/git reached the host and completed: the transport is healthy even if the payload
+        # below is rejected locally, so clear any open circuit for this host.
+        self._circuit_breaker.record_success(host)
         lines = stdout.rstrip("\n").splitlines()
         push_remote_url = remote_url
         if self_hub and len(lines) >= 3 and _OBJECT_ID.fullmatch(lines[-3]) and lines[-2].startswith("/") and lines[-1].startswith("/"):
@@ -1620,7 +1944,12 @@ class RemoteTmuxExecutor:
 
     _PATH_SUFFIX = 'export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"'
 
-    def __init__(self, run_cmd: RunCmd | None = None, wsl_distros: dict[str, str] | None = None):
+    def __init__(
+        self,
+        run_cmd: RunCmd | None = None,
+        wsl_distros: dict[str, str] | None = None,
+        circuit_breaker: RemoteInfraCircuitBreaker | None = None,
+    ):
         self._run_cmd = run_cmd
         self._launches: dict[tuple[str, str, str], tuple[str, str]] = {}
         self._wsl_distros: dict[str, str] = {
@@ -1628,9 +1957,12 @@ class RemoteTmuxExecutor:
             for k, v in (wsl_distros or {}).items()
             if str(k).strip() and str(v).strip()
         }
+        self._circuit_breaker = (
+            circuit_breaker if circuit_breaker is not None else default_remote_infra_circuit()
+        )
 
-    def _run(self, argv: Sequence[str], timeout: int) -> Any:
-        return _call(self._run_cmd, argv, timeout)
+    def _run(self, argv: Sequence[str], timeout: int, *, input: bytes | None = None) -> Any:
+        return _call(self._run_cmd, argv, timeout, input=input)
 
     def _resolve_wsl_distro(self, host: str, wsl_distro: str = "") -> str:
         return _resolve_wsl_distro_for_host(host, wsl_distro, self._wsl_distros)
@@ -1642,8 +1974,14 @@ class RemoteTmuxExecutor:
     def spawn(
         self, host: str, session_name: str, work_dir: str, command: str, ready_file: str,
         attempt_id: str = "", push_command: str = "", *, wsl_distro: str = "",
+        node: FleetNode | None = None,
     ) -> dict[str, Any]:
-        """Run the command, then run the optional push only after runner success."""
+        """Run the command, then run the optional push only after runner success.
+
+        ``node`` (when supplied) lets spawn refuse a Windows host that declares no usable
+        ``wsl_distro`` instead of pushing a POSIX script into cmd.exe (see
+        ``WINDOWS_MISSING_WSL_DISTRO``).
+        """
         launch_id = new_id()
         label = re.sub(r"[^A-Za-z0-9_-]+", "-", attempt_id).strip("-")[:80]
         marker_name = f"done-{label + '-' if label else ''}{launch_id}.json"
@@ -1687,25 +2025,73 @@ class RemoteTmuxExecutor:
                 "printf '{\"exit_code\":%s,\"ok\":%s,\"attempt_id\":%s,\"push_ok\":%s}\\n' "
                 f'\"$rc\" \"$ok\" {shlex.quote(json.dumps(attempt_id))} \"$ok\" > "$tmp" || exit 1',
                 'mv -f -- "$tmp" "$done_file" || exit 1',
+                # Only set for the stdin-script channel; inline launches leave it empty.
+                '[ -n "${HFLOW_SPAWN_SCRIPT:-}" ] && rm -f -- "$HFLOW_SPAWN_SCRIPT" 2>/dev/null || true',
                 'exit "$rc"',
             ]
         )
         work_path = work_dir if work_dir.startswith(("/", "~/")) else f"~/{work_dir}"
+        resolve_arg = (wsl_distro or "").strip()
+        if not resolve_arg and node is not None:
+            resolve_arg = str(getattr(node, "wsl_distro", "") or "").strip()
+        distro = self._resolve_wsl_distro(host, resolve_arg)
+        if node is not None and not node.is_local and is_windows_os_name(node.os) and not _valid_wsl_distro(distro):
+            return {
+                **result,
+                "error": f"{WINDOWS_MISSING_WSL_DISTRO}: {host} declares os=windows with no usable wsl_distro",
+                "reason": WINDOWS_MISSING_WSL_DISTRO,
+            }
+        marker_dir_path = _remote_path(posixpath.dirname(done_file))
         remote = (
             f"{self._PATH_SUFFIX} && "
-            f"mkdir -p -- {_remote_path(posixpath.dirname(done_file))} && "
+            f"mkdir -p -- {marker_dir_path} && "
             "tmux new-session -d -s "
             f"{shlex.quote(session_name)} -c {_remote_path(work_path)} "
             f"bash -lc {shlex.quote(inner)}"
         )
+        argv, oversized = prepare_ssh_command(host, remote, wsl_distro=distro, control_master=False)
+        stdin_text: str | None = None
+        if oversized is not None:
+            # The inline base64 one-liner would blow past Windows' 8191-char cmd.exe limit (or get
+            # mangled by cmd/GBK); park the script on the remote side and launch tmux on the file.
+            argv = wsl_stdin_argv(host, distro)
+            stdin_text = self._spawn_bootstrap(inner, session_name, work_path, posixpath.dirname(done_file))
         try:
-            proc = self._run(self._ssh(host, remote, wsl_distro=wsl_distro), timeout=20)
+            proc = self._run(argv, 20, input=stdin_text.encode("utf-8") if stdin_text is not None else None)
         except Exception as exc:
+            self._circuit_breaker.record_failure(host, f"tmux spawn: {str(exc) or 'ssh failed'}")
             return {**result, "error": str(exc) or "ssh failed"}
         if _proc_fields(proc)[0]:
-            return {**result, "error": _command_error(proc, "tmux spawn failed")}
+            error = _command_error(proc, "tmux spawn failed")
+            self._circuit_breaker.record_failure(host, f"tmux spawn: {error}")
+            return {**result, "error": error}
+        self._circuit_breaker.record_success(host)
         self._launches[host, session_name, ready_file] = (done_file, attempt_id)
         return {**result, "ok": True}
+
+    def _spawn_bootstrap(
+        self, inner: str, session_name: str, work_path: str, done_dir: str,
+    ) -> str:
+        """Stdin script (``bash -s``) that parks ``inner`` in a 0700 temp file and starts tmux on it.
+
+        The temp file is self-removing: ``inner`` carries the ``HFLOW_SPAWN_SCRIPT`` assignment
+        prepended here and deletes that path before exiting.
+        """
+        encoded = base64.b64encode(inner.encode("utf-8")).decode("ascii")
+        return "\n".join(
+            [
+                "set -eu",
+                'sp=$(mktemp "${TMPDIR:-/tmp}/hflow-spawn.XXXXXX")',
+                "printf 'HFLOW_SPAWN_SCRIPT=%q\\n' \"$sp\" > \"$sp\"",
+                f"printf '%s' '{encoded}' | base64 -d >> \"$sp\"",
+                'chmod 700 "$sp"',
+                "printf -v sp_cmd 'bash %q' \"$sp\"",
+                self._PATH_SUFFIX,
+                f"mkdir -p -- {_remote_path(done_dir)}",
+                f"tmux new-session -d -s {shlex.quote(session_name)} -c {_remote_path(work_path)} "
+                'bash -lc "$sp_cmd"',
+            ]
+        )
 
     def poll(
         self, host: str, session_name: str, ready_file: str, attempt_id: str = "",
