@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import inspect
+import math
 import os
 from pathlib import Path
 import platform
@@ -18,6 +19,8 @@ import tempfile
 import threading
 import time
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 from . import executor_manifest, model_stack, v1_driver
 from .compute_pool import ComputePool, extract_failed_targets, remote_checkout_ignores_dirty_edits
@@ -93,6 +96,7 @@ _QUOTA_EXHAUSTED_PATTERN_TEXTS = (
     r"\bRESOURCE_EXHAUSTED\b",
     r"\b402\s+payment\s+required\b|\bpayment\s+required\b",
     r"credit\s+balance\s+is\s+too\s+low|insufficient\s+(?:credits?|balance|funds)\b",
+    r"(?:usage|credit|account)\s+balance\s+(?:is\s+)?(?:exhausted|depleted)\b",
     r"account\s+balance\s+is\s+insufficient|out\s+of\s+(?:credits?|quota|extra\s+usage|fast\s+requests)\b",
     r"exceeded\s+your\s+(?:current\s+)?(?:quota|usage\s+limit|monthly\s+limit|billing\s+limit)",
     r"(?:hit|reached)\s+(?:your\s+)?(?:[\w-]+\s+){0,3}(?:usage|weekly|monthly|daily|5-hour|spending|billing|credit)\s+limit\b",
@@ -134,6 +138,67 @@ _MODEL_CAPACITY_RE = re.compile(
 _QUOTA_CODE_LINE_SKIP_RE = re.compile(
     r"^(?:[|+\-`\"'#>]|//|[rRbBuUfF]{1,2}[\"']|def\s|class\s|import\s|from\s)"
 )
+_QUOTA_HANDOFF_START_RE = re.compile(
+    r"^\s*(?:[-*•]\s+|(?:[❯›>]\s+|(?:User|Prompt|System)\s*:\s+))?\[(?:Quota\s+)?Failover\s+Handoff\b[^\]]*\]",
+    re.IGNORECASE,
+)
+_QUOTA_HANDOFF_CONT_RE = re.compile(
+    r"^\s*(?:Continue\s+the\s+same\s+task|First\s+inspect\b|You\s+are\s+taking\s+over\b|"
+    r"Do\s+not\s+discard\b|preserve\s+valid\s+progress\b|exhaustion\s*\(|[a-z])",
+)
+_QUOTA_PROMPT_SECTION_HEADER_RE = re.compile(
+    r"^\s*(?:"
+    r"#+\s*Briefing\s*:"
+    r"|##+\s*(?:目标|非目标|允许路径|验收标准|约束|背景|要求|"
+    r"(?:Objective|Goals?|Non-Goals?|Allowed\s+Paths|Constraints|Acceptance\s+Criteria)\b)"
+    r"|(?:Task|Role|Briefing|Allowed\s+paths)\s*:"
+    r")",
+    re.IGNORECASE,
+)
+_QUOTA_PROMPT_CONTINUATION_LINE_RE = re.compile(
+    r"^\s*(?:#+\s|>\s?|[-*•]\s+|\d+[.)]\s+|(?:Task|Role|Briefing|Allowed\s+paths|run_id|attempt_id|base_sha|target_ref)\s*:)",
+    re.IGNORECASE,
+)
+_QUOTA_REAL_ERROR_LINE_RE = re.compile(
+    r"^\s*(?:Error|APIError|RateLimitError|Fatal|Exception|Traceback|"
+    r"HTTP\s+402|RESOURCE_EXHAUSTED|openai\.\w*Error|anthropic\.\w*Error|"
+    r"google\.\w*Error|Cursor:|Claude\s+usage\s+limit|请求失败[：:]|\[(?:ERROR|402)\])",
+    re.IGNORECASE,
+)
+_QUOTA_BLOCKQUOTE_RE = re.compile(r"^\s*>")
+_QUOTA_TEST_ASSERT_OR_REGEX_RE = re.compile(
+    r"\bassert(?:Equal|NotEqual|True|False|IsNone|IsNotNone|In|NotIn|Raises|Regex)?\s*(?:\(|\s)"
+    r"|\bself\.assert\w*\s*\("
+    r"|\bexpect\s*\("
+    r"|\b\w*(?:regex|regexp|pattern|patterns)\s*[:=]"
+    r"|re\.(?:compile|search|match|fullmatch)\s*\("
+    r"|QUOTA_EXHAUSTED_PATTERNS|_QUOTA_EXHAUSTED_PATTERN_TEXTS",
+    re.IGNORECASE,
+)
+_QUOTA_STRUCTURED_ERROR_PAYLOAD_RE = re.compile(
+    r"""\{[^{}]*["'](?:error|message|status|code|detail|type)["']\s*:"""
+    r"""|\b(?:desc|message|detail|error)\s*=\s*["']""",
+    re.IGNORECASE,
+)
+_QUOTA_QUOTED_LITERAL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"`[^`\n]+`"),
+    re.compile(r'"[^"\n]+"'),
+    re.compile(r"(?<!\w)'(?:[^'\n]|(?<=\w)'(?=\w))+'(?!\w)"),
+    re.compile(r"“[^”\n]+”"),
+    re.compile(r"「[^」\n]+」"),
+    re.compile(r"『[^』\n]+』"),
+    re.compile(r"‘[^’\n]+’"),
+)
+
+
+def _strip_quoted_quota_literals(line: str) -> str:
+    """Remove inline quoted/backtick literal spans on non-error-payload lines."""
+    if _QUOTA_STRUCTURED_ERROR_PAYLOAD_RE.search(line):
+        return line
+    cleaned = line
+    for pat in _QUOTA_QUOTED_LITERAL_PATTERNS:
+        cleaned = pat.sub(" ", cleaned)
+    return cleaned
 
 _FAILURE_RULES = (
     ("model_not_found", "degraded", 300,
@@ -450,6 +515,72 @@ def quota_block_skip_mask(
     for i, marked in enumerate(final_headerless):
         if marked:
             skip_idx[i] = True
+
+    in_handoff = False
+    handoff_lines = 0
+    handoff_ended_sentence = False
+    in_prompt_section = False
+    in_prompt_paragraph = False
+    for idx, raw_ln in enumerate(raw_lines):
+        if skip_idx[idx]:
+            in_handoff = False
+            handoff_lines = 0
+            handoff_ended_sentence = False
+            in_prompt_paragraph = False
+            continue
+        stripped = raw_ln.strip()
+        if not stripped:
+            in_handoff = False
+            handoff_lines = 0
+            handoff_ended_sentence = False
+            in_prompt_paragraph = False
+            continue
+        if _QUOTA_BLOCKQUOTE_RE.match(raw_ln):
+            skip_idx[idx] = True
+            in_handoff = False
+            handoff_lines = 0
+            handoff_ended_sentence = False
+            continue
+        if _QUOTA_HANDOFF_START_RE.match(raw_ln):
+            skip_idx[idx] = True
+            in_handoff = True
+            handoff_lines = 1
+            handoff_ended_sentence = stripped.endswith((".", "。", "!"))
+            continue
+        if _QUOTA_PROMPT_SECTION_HEADER_RE.match(raw_ln):
+            skip_idx[idx] = True
+            in_handoff = False
+            handoff_lines = 0
+            handoff_ended_sentence = False
+            in_prompt_section = True
+            in_prompt_paragraph = True
+            continue
+        if in_handoff:
+            if (
+                stripped.startswith(("{", "["))
+                or _QUOTA_REAL_ERROR_LINE_RE.match(raw_ln)
+                or handoff_lines >= 6
+                or (handoff_ended_sentence and not _QUOTA_HANDOFF_CONT_RE.match(raw_ln))
+            ):
+                in_handoff = False
+                handoff_lines = 0
+                handoff_ended_sentence = False
+            else:
+                skip_idx[idx] = True
+                handoff_lines += 1
+                handoff_ended_sentence = stripped.endswith((".", "。", "!"))
+                continue
+        if in_prompt_section:
+            if stripped.startswith(("{", "[")) or _QUOTA_REAL_ERROR_LINE_RE.match(raw_ln):
+                in_prompt_section = False
+                in_prompt_paragraph = False
+            elif in_prompt_paragraph or _QUOTA_PROMPT_CONTINUATION_LINE_RE.match(raw_ln):
+                skip_idx[idx] = True
+                in_prompt_paragraph = True
+                continue
+            else:
+                in_prompt_section = False
+                in_prompt_paragraph = False
     return skip_idx
 
 
@@ -473,13 +604,15 @@ def match_quota_annotated_window(
         ln, skip_block, is_nonzero_warn = window[pos]
         if skip_block or is_nonzero_warn:
             continue
-        if _QUOTA_CODE_LINE_SKIP_RE.match(ln):
-            continue
         if (
-            "re.compile(" in ln
-            or "QUOTA_EXHAUSTED_PATTERNS" in ln
-            or "_QUOTA_EXHAUSTED_PATTERN_TEXTS" in ln
+            _QUOTA_CODE_LINE_SKIP_RE.match(ln)
+            or _QUOTA_HANDOFF_START_RE.match(ln)
+            or _QUOTA_PROMPT_SECTION_HEADER_RE.match(ln)
+            or _QUOTA_TEST_ASSERT_OR_REGEX_RE.search(ln)
         ):
+            continue
+        effective_ln = _strip_quoted_quota_literals(ln)
+        if not effective_ln.strip():
             continue
         use_rl = include_rate_limit or (rl_flags is not None and bool(rl_flags[pos]))
         patterns = rl_patterns if use_rl else base_patterns
@@ -487,7 +620,7 @@ def match_quota_annotated_window(
         prev_was_warn = pos > 0 and window[pos - 1][2]
         active_patterns = hard_patterns if prev_was_warn else patterns
         for pat in active_patterns:
-            if pat.search(ln):
+            if pat.search(effective_ln):
                 return ln[:180]
     return None
 
@@ -727,6 +860,200 @@ def filter_quality_runners(
         admitted = relaxed_reliability if meets_minima(relaxed_reliability) else all_candidates
     admitted.sort(key=lambda entry: entry[0])
     return [candidate for _, candidate, _ in admitted]
+
+
+_LATENCY_HEALTHY_RELIABILITY = 0.70
+_DEFAULT_LATENCY_PRIOR_MS = 300_000.0
+
+
+def _telemetry_field(stat: Any, key: str) -> Any:
+    if isinstance(stat, Mapping):
+        return stat.get(key)
+    return getattr(stat, key, None)
+
+
+def _telemetry_has_field(stat: Any, key: str) -> bool:
+    if isinstance(stat, Mapping):
+        return key in stat and stat[key] is not None
+    return hasattr(stat, key) and getattr(stat, key, None) is not None
+
+
+def _extract_telemetry_latency_ms(stat: Any) -> float | None:
+    if stat is None:
+        return None
+    for key, scale in (
+        ("p50_duration_ms", 1.0),
+        ("p50_duration_secs", 1000.0),
+        ("avg_duration_ms", 1.0),
+        ("avg_duration_secs", 1000.0),
+        ("duration_ms", 1.0),
+        ("duration_secs", 1000.0),
+    ):
+        raw = _telemetry_field(stat, key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            val = float(raw) * scale
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(val) and val > 0.0:
+            return val
+    return None
+
+
+def _extract_runner_routing_stats(
+    candidate: str,
+    rid: str,
+    telemetry: Mapping[str, RunnerTelemetryStats | Mapping[str, Any]] | None,
+    profiles: dict[str, RunnerProfile] | None,
+    stack: model_stack.ModelStack | None,
+) -> tuple[int, bool, float, bool, float | None]:
+    """Return ``(samples, has_samples, reliability, degraded, latency_ms)``."""
+    prior = model_stack.DEFAULT_RELIABILITY_PRIOR
+    stat: Any = None
+    if telemetry:
+        if stack is not None or (profiles and rid in profiles):
+            profile = profiles.get(rid) if profiles else None
+            stat = _runner_telemetry_stat(candidate, telemetry, profile, stack)
+        else:
+            stat = telemetry.get(rid)
+            if stat is None:
+                stat = telemetry.get(candidate)
+    if stat is None:
+        return 0, False, prior, False, None
+
+    has_samples = False
+    samples = 0
+    for skey in ("total", "samples", "count"):
+        if _telemetry_has_field(stat, skey):
+            raw_s = _telemetry_field(stat, skey)
+            if isinstance(raw_s, bool):
+                continue
+            try:
+                samples = max(0, int(raw_s))
+                has_samples = True
+                break
+            except (TypeError, ValueError):
+                pass
+
+    reliability = prior
+    rel_found = False
+    for rkey in ("reliability", "success_rate"):
+        if _telemetry_has_field(stat, rkey):
+            raw_r = _telemetry_field(stat, rkey)
+            if isinstance(raw_r, bool):
+                continue
+            try:
+                val = float(raw_r)
+                if math.isfinite(val):
+                    reliability = max(0.0, min(1.0, val))
+                    rel_found = True
+                    break
+            except (TypeError, ValueError, OverflowError):
+                pass
+    if not rel_found and samples > 0:
+        for okey in ("ok_count", "successes", "passed"):
+            if _telemetry_has_field(stat, okey):
+                raw_o = _telemetry_field(stat, okey)
+                if isinstance(raw_o, bool):
+                    continue
+                try:
+                    ok_val = float(raw_o)
+                    if math.isfinite(ok_val):
+                        reliability = max(0.0, min(1.0, ok_val / float(samples)))
+                        break
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+    degraded = bool(_telemetry_field(stat, "degraded") or False)
+    latency_ms = _extract_telemetry_latency_ms(stat)
+    return samples, has_samples, reliability, degraded, latency_ms
+
+
+def rank_runners_by_latency_and_complexity(
+    runners: Iterable[str],
+    telemetry: Mapping[str, RunnerTelemetryStats | Mapping[str, Any]] | None,
+    *,
+    complexity: str = "medium",
+    profiles: dict[str, RunnerProfile] | None = None,
+    latency_weight: bool = True,
+) -> list[str]:
+    """Deterministically rank runners by health, complexity tier, reliability, and latency.
+
+    - Degraded and low-reliability runners (``reliability < 0.70`` with sufficient samples
+      or explicit low score) are always ranked after healthy candidates.
+    - For ``simple`` and ``medium`` complexity (with ``latency_weight=True``), healthy
+      candidates favor fast and steady slots (lowest reliability-adjusted P50/avg latency).
+    - For ``complex`` complexity, healthy candidates favor higher tier and higher reliability
+      first, breaking ties by lower latency.
+    """
+    norm_complexity = str(complexity or "medium").strip().lower()
+    if norm_complexity not in {"simple", "medium", "complex"}:
+        norm_complexity = "medium"
+
+    deduped: list[tuple[int, str, str]] = []
+    seen: set[str] = set()
+    for idx, candidate in enumerate(runners):
+        rid = _runner_id(candidate)
+        if not rid or rid in seen:
+            continue
+        seen.add(rid)
+        deduped.append((idx, candidate, rid))
+    if not deduped:
+        return []
+
+    needs_model_lookup = bool(
+        telemetry and any((":" in str(k) or "|" in str(k)) for k in telemetry)
+    )
+    needs_tier_stack = any(
+        not (profiles and rid in profiles and profiles[rid].tier)
+        for _, _, rid in deduped
+    )
+    stack = model_stack.ModelStack(auto_refresh_stale=False) if (needs_model_lookup or needs_tier_stack) else None
+
+    def _slot_tier(rid: str) -> str:
+        if profiles and rid in profiles and profiles[rid].tier:
+            return profiles[rid].tier
+        return _runner_tier(rid, profiles, stack)
+
+    scored: list[tuple[tuple[Any, ...], str]] = []
+    for idx, candidate, rid in deduped:
+        samples, has_samples, reliability, degraded, latency_ms = _extract_runner_routing_stats(
+            candidate, rid, telemetry, profiles, stack,
+        )
+        tier_rank = _tier_rank(_slot_tier(rid))
+        if degraded:
+            health_band = 2
+        elif reliability < _LATENCY_HEALTHY_RELIABILITY and (
+            not has_samples or samples >= DEFAULT_MIN_RELIABILITY_SAMPLES
+        ):
+            health_band = 1
+        else:
+            health_band = 0
+
+        eff_latency_ms = latency_ms if latency_ms is not None else _DEFAULT_LATENCY_PRIOR_MS
+        rounded_rel = round(reliability, 4)
+
+        if norm_complexity == "complex":
+            key: tuple[Any, ...] = (
+                health_band,
+                tier_rank,
+                -rounded_rel,
+                round(eff_latency_ms, 2) if latency_weight else 0.0,
+                idx,
+            )
+        elif not latency_weight:
+            key = (health_band, tier_rank, -rounded_rel, idx)
+        elif health_band == 0:
+            expected_ms = round(eff_latency_ms / max(reliability, 0.1), 2)
+            key = (0, expected_ms, -rounded_rel, idx)
+        else:
+            key = (health_band, -rounded_rel, round(eff_latency_ms, 2), tier_rank, idx)
+
+        scored.append((key, candidate))
+
+    scored.sort(key=lambda item: item[0])
+    return [candidate for _, candidate in scored]
 
 
 def runner_quota_bucket(runner_id: str, profiles: dict[str, RunnerProfile] | None = None) -> str:
@@ -1068,9 +1395,204 @@ def _write_verify_log(log_dir: Path, output: bytes) -> str:
     return str(path)
 
 
+_SCP_REMOTE_RE = re.compile(
+    r"^(?:[^/\s:@]+@([^/\s:@]+)|([A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,})):(.+)$"
+)
+_DEFAULT_REMOTE_PORTS: dict[str, int] = {
+    "http": 80,
+    "https": 443,
+    "ssh": 22,
+    "git": 9418,
+    "git+ssh": 22,
+    "git+https": 443,
+}
+_GIT_OVERRIDE_ENV_VARS: tuple[str, ...] = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+
+
+def _looks_like_git_workspace(path: Path) -> bool:
+    """Fast filesystem check to skip spawning git on nonexistent or non-git directories."""
+    if not path.is_dir():
+        return False
+    if (path / "HEAD").is_file() and (path / "config").is_file():
+        return True
+    cur = path
+    while True:
+        if (cur / ".git").exists():
+            return True
+        parent = cur.parent
+        if parent == cur:
+            return False
+        cur = parent
+
+
+def _normalize_git_remote_url(raw_url: str) -> tuple[str, str]:
+    """Classify a git remote URL as ``('remote', canonical_id)`` or ``('local', path)``."""
+    url = str(raw_url or "").strip()
+    if not url:
+        return "", ""
+
+    if "://" in url:
+        parsed = urlsplit(url)
+        scheme = (parsed.scheme or "").lower()
+        if scheme == "file":
+            host = (parsed.hostname or "").lower()
+            if host in ("", "localhost"):
+                return "local", url2pathname(parsed.path or "")
+            clean_path = url2pathname(parsed.path or "").strip("/")
+            if clean_path.lower().endswith(".git"):
+                clean_path = clean_path[:-4].rstrip("/")
+            return "remote", f"remote:{host}/{clean_path}" if clean_path else f"remote:{host}"
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return "", ""
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if port is not None and port != _DEFAULT_REMOTE_PORTS.get(scheme):
+            host_part = f"{host}:{port}"
+        else:
+            host_part = host
+        clean_path = (parsed.path or "").strip("/")
+        if clean_path.lower().endswith(".git"):
+            clean_path = clean_path[:-4].rstrip("/")
+        return "remote", f"remote:{host_part}/{clean_path}" if clean_path else f"remote:{host_part}"
+
+    scp = _SCP_REMOTE_RE.match(url)
+    if scp is not None:
+        host = (scp.group(1) or scp.group(2) or "").strip().lower()
+        clean_path = scp.group(3).strip().strip("/")
+        if clean_path.lower().endswith(".git"):
+            clean_path = clean_path[:-4].rstrip("/")
+        return "remote", f"remote:{host}/{clean_path}" if clean_path else f"remote:{host}"
+
+    return "local", url
+
+
+def _git_stdout(repo_dir: str | Path, *args: str) -> str | None:
+    clean_env: dict[str, str] | None = None
+    if any(key in os.environ for key in _GIT_OVERRIDE_ENV_VARS):
+        clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_OVERRIDE_ENV_VARS}
+    try:
+        kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "timeout": 10,
+            "check": False,
+        }
+        if clean_env is not None:
+            kwargs["env"] = clean_env
+        proc = subprocess.run(["git", "-C", str(repo_dir), *args], **kwargs)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return (proc.stdout or b"").decode("utf-8", errors="replace")
+
+
+def _canonical_git_repo_id(repo_dir: Path, initial_common_dir: Path) -> str:
+    """Resolve a canonical repository ID consistent across worktrees and local audit clones."""
+    cur_dir = repo_dir
+    cur_common = initial_common_dir
+    chain: list[str] = [str(cur_common)]
+
+    for _ in range(5):
+        origin_out = _git_stdout(cur_dir, "config", "--get", "remote.origin.url")
+        origin_raw = (origin_out or "").strip()
+        if not origin_raw:
+            return f"gitdir:{cur_common}"
+
+        kind, value = _normalize_git_remote_url(origin_raw)
+        if kind == "remote" and value:
+            return value
+        if kind != "local" or not value:
+            return f"gitdir:{cur_common}"
+
+        target = Path(value).expanduser()
+        if not target.is_absolute():
+            toplevel = (_git_stdout(cur_dir, "rev-parse", "--show-toplevel") or "").strip()
+            if toplevel:
+                base_dir = Path(toplevel)
+            else:
+                base_dir = cur_common.parent if cur_common.name == ".git" else cur_common
+            target = base_dir / target
+        try:
+            target_resolved = target.resolve()
+        except OSError:
+            return f"gitdir:{cur_common}"
+
+        if not _looks_like_git_workspace(target_resolved):
+            bare_alt = target_resolved.with_name(target_resolved.name + ".git")
+            if _looks_like_git_workspace(bare_alt):
+                target_resolved = bare_alt
+            else:
+                return f"gitdir:{cur_common}"
+
+        next_common_out = _git_stdout(target_resolved, "rev-parse", "--git-common-dir")
+        if next_common_out is None:
+            return f"gitdir:{cur_common}"
+        next_common_raw = next_common_out.strip()
+        if not next_common_raw:
+            return f"gitdir:{cur_common}"
+        next_common = Path(next_common_raw)
+        if not next_common.is_absolute():
+            next_common = target_resolved / next_common
+        try:
+            next_common_resolved = next_common.resolve()
+        except OSError:
+            return f"gitdir:{cur_common}"
+
+        next_key = str(next_common_resolved)
+        if next_key in chain:
+            cycle_nodes = chain[chain.index(next_key):]
+            return f"gitdir:{min(cycle_nodes)}"
+        chain.append(next_key)
+        cur_dir = target_resolved
+        cur_common = next_common_resolved
+
+    return f"gitdir:{cur_common}"
+
+
+def canonical_verify_repo_key(work_dir: str) -> str:
+    """Return a stable canonical repo+subdir identifier for ``verify_cache``.
+
+    Produces the same key across linked git worktrees and temporary local audit clones
+    of the same repository while isolating distinct repositories and monorepo
+    subdirectories. Falls back to ``str(Path(work_dir).resolve())`` for non-git paths.
+    """
+    resolved = Path(work_dir).resolve()
+    if not _looks_like_git_workspace(resolved):
+        return str(resolved)
+    rev_out = _git_stdout(resolved, "rev-parse", "--git-common-dir", "--show-prefix")
+    if rev_out is None:
+        return str(resolved)
+    lines = rev_out.splitlines()
+    if not lines or not lines[0].strip():
+        return str(resolved)
+    common_raw = lines[0].strip()
+    rel_prefix = lines[1].strip().strip("/") if len(lines) > 1 else ""
+    common_path = Path(common_raw)
+    if not common_path.is_absolute():
+        common_path = resolved / common_path
+    try:
+        common_resolved = common_path.resolve()
+    except OSError:
+        return str(resolved)
+    repo_id = _canonical_git_repo_id(resolved, common_resolved)
+    return f"{repo_id}::{rel_prefix}"
+
+
 def _verify_cache_cwd_key(work_dir: str) -> str:
-    """Stable cache dimension for the directory the command actually runs in."""
-    return hashlib.sha256(str(Path(work_dir).resolve()).encode("utf-8")).hexdigest()
+    """Stable cache dimension for the canonical repository and relative working directory."""
+    return hashlib.sha256(canonical_verify_repo_key(work_dir).encode("utf-8")).hexdigest()
 
 
 def _pool_eligible_remote_hosts(
@@ -1716,6 +2238,94 @@ class ResourceManager:
         cursor_unified = self._is_unified_cursor(str(meta.get("bin") or cli)) if cli == "cursor-agent" else None
         return model_stack.effective_canary_rule(stack, rule, unified_cursor=cursor_unified) is not None
 
+    def _runner_bucket_for_cooldown(
+        self,
+        runner_id: str,
+        *,
+        profile: RunnerProfile | None = None,
+    ) -> str:
+        if profile is not None and profile.quota_bucket:
+            return str(profile.quota_bucket).strip()
+        rid = _runner_id(runner_id)
+        if not rid or rid == "mock":
+            return ""
+        base, sep, explicit_model = rid.partition(":")
+        try:
+            stack = self._stack()
+            if (executor := stack.runner_executor(rid)) is not None:
+                cli, meta, rule = executor
+                if cli == "omp" and not sep and rule is not None:
+                    return str(stack.resolve_slot(rid, refresh=False).quota_bucket or "").strip()
+                return str(
+                    stack._quota_bucket(
+                        cli, explicit_model, slot_rule=None if sep else rule, executor_meta=meta,
+                    ) or ""
+                ).strip()
+        except Exception:
+            pass
+        return str(runner_quota_bucket(rid) or "").strip()
+
+    def _active_bucket_quota_cooldown(
+        self,
+        runner_id: str,
+        *,
+        host_id: str = "local",
+        profile: RunnerProfile | None = None,
+        now: float | None = None,
+    ) -> RunnerHealth | None:
+        """Return an active cross-run quota cooldown inherited from a sibling slot in the same bucket."""
+        list_fn = getattr(self.ledger, "list_runner_health", None)
+        if not callable(list_fn):
+            return None
+        try:
+            rows = list_fn(host_id=host_id)
+        except TypeError:
+            try:
+                rows = [h for h in list_fn() if getattr(h, "host_id", "local") == host_id]
+            except Exception:
+                return None
+        except Exception:
+            return None
+        if not rows:
+            return None
+        target_id = _runner_id(runner_id)
+        check_now = time.time() if now is None else float(now)
+
+        def _is_model_scoped(health_row: RunnerHealth) -> bool:
+            reason_text = str(getattr(health_row, "reason", "") or "")
+            matched = detect_quota_exhausted(reason_text)
+            return is_model_capacity_error(matched if matched is not None else reason_text)
+
+        active_quota = [
+            h for h in rows
+            if getattr(h, "failure_domain", "") == "quota_exhausted"
+            and _runner_id(str(getattr(h, "runner_id", "") or "")) != target_id
+            and v1_driver.is_health_in_active_backoff(h, now=check_now)
+            and not _is_model_scoped(h)
+        ]
+        if not active_quota:
+            return None
+        target_bucket = self._runner_bucket_for_cooldown(target_id, profile=profile)
+        if not target_bucket or target_bucket == "mock":
+            return None
+        active_quota.sort(key=lambda h: float(getattr(h, "retry_after", 0.0) or 0.0), reverse=True)
+        for health in active_quota:
+            source_bucket = self._runner_bucket_for_cooldown(str(health.runner_id))
+            if source_bucket and source_bucket == target_bucket:
+                return RunnerHealth(
+                    runner_id=target_id,
+                    host_id=host_id,
+                    status="blocked",
+                    failure_domain="quota_exhausted",
+                    reason=(
+                        f"Quota bucket '{target_bucket}' in active cooldown "
+                        f"(from {health.runner_id}): {health.reason}"
+                    )[:4000],
+                    checked_at=float(health.checked_at or check_now),
+                    retry_after=float(health.retry_after or 0.0),
+                )
+        return None
+
     def probe_runner_health(self, runner_id: str, *, force: bool = False) -> RunnerHealth:
         return self._probe_runner_health(runner_id, force=force, profile=None)
 
@@ -1854,6 +2464,17 @@ class ResourceManager:
         if not force and cached is not None and cached.failure_domain != "config":
             if cached.retry_after > now:
                 return cached
+        if not force:
+            bucket_cooldown = self._active_bucket_quota_cooldown(
+                runner_id, host_id="local", profile=profile, now=now,
+            )
+            if bucket_cooldown is not None and (
+                cached is None
+                or cached.status != "healthy"
+                or float(cached.checked_at or 0.0) <= float(bucket_cooldown.checked_at or 0.0)
+            ):
+                return bucket_cooldown
+        if not force and cached is not None and cached.failure_domain != "config":
             retry_blocked = cached.status == "blocked" and cached.retry_after > 0
             if not retry_blocked and now - cached.checked_at < self.health_ttl_secs:
                 return cached
@@ -1873,7 +2494,7 @@ class ResourceManager:
             problem = f"Executable not found: {profile.binary}"
         else:
             try:
-                problem = self._probe_cli(profile, binary, executor)
+                problem = self._probe_cli(profile, binary, executor, force=force)
             except subprocess.TimeoutExpired as exc:
                 return self.record_runtime_failure(
                     runner_id,
@@ -1898,18 +2519,39 @@ class ResourceManager:
         self.ledger.upsert_runner_health(health)
         return health
 
-    def _probe_cli(self, profile: RunnerProfile, binary: str, executor) -> str:
+    def _probe_cli(
+        self,
+        profile: RunnerProfile,
+        binary: str,
+        executor,
+        *,
+        force: bool = False,
+    ) -> str:
         if profile.id == "mock":
             return ""
         cli, meta, _ = executor
-        help_cmd = [binary, "exec", "--help"] if cli == "codex" else [binary, "--help"]
+        help_args = ("exec", "--help") if cli == "codex" else ("--help",)
         help_label = "exec --help" if cli == "codex" else "--help"
-        proc = subprocess.run(
-            help_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
+        probe_ttl = (
+            min(model_stack.DEFAULT_CLI_PROBE_CACHE_TTL_SECS, float(self.health_ttl_secs))
+            if self.health_ttl_secs > 0
+            else 0.0
         )
-        help_text = v1_driver.strip_ansi(_process_output(proc).decode("utf-8", errors="replace"))
-        if proc.returncode != 0:
-            return f"{profile.binary} {help_label} exited {proc.returncode}: {help_text.strip()}"
+        probe_home = self._stack()._hflow_home_override()
+        probe_now = time.time()
+        help_rc, help_out, help_err = model_stack.run_cached_cli_probe(
+            binary,
+            help_args,
+            run_cmd=subprocess.run,
+            timeout=10,
+            ttl_secs=probe_ttl,
+            force=force,
+            home=probe_home,
+            now=probe_now,
+        )
+        help_text = v1_driver.strip_ansi(help_out + help_err)
+        if help_rc != 0:
+            return f"{profile.binary} {help_label} exited {help_rc}: {help_text.strip()}"
 
         # Check the options emitted by the L3 builder, including its explicit-model path.
         advertised = set(_HELP_FLAGS.findall(help_text))
@@ -1925,12 +2567,19 @@ class ResourceManager:
             return f"{profile.binary} --help is missing {', '.join(sorted(missing))}"
 
         if cli == "cursor-agent" and profile.model_id:
-            proc = subprocess.run(
-                [binary, "--list-models"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+            models_rc, models_out, models_err = model_stack.run_cached_cli_probe(
+                binary,
+                ("--list-models",),
+                run_cmd=subprocess.run,
+                timeout=15,
+                ttl_secs=probe_ttl,
+                force=force,
+                home=probe_home,
+                now=probe_now,
             )
-            models_text = v1_driver.strip_ansi(_process_output(proc).decode("utf-8", errors="replace"))
-            if proc.returncode != 0:
-                return f"{profile.binary} --list-models exited {proc.returncode}: {models_text.strip()}"
+            models_text = v1_driver.strip_ansi(models_out + models_err)
+            if models_rc != 0:
+                return f"{profile.binary} --list-models exited {models_rc}: {models_text.strip()}"
             unified = self._is_unified_cursor(profile.binary)
             discovered, default_m = model_stack.parse_cursor_models(models_text, unified=unified)
             listed = {m.model_id for m in discovered}
@@ -2039,7 +2688,11 @@ class ResourceManager:
         health_key = self._canary_scoped_health_key(runner_id, resolved_model, policy=policy) or runner_id
         health: RunnerHealth | None = None
         for domain, status, seconds, pattern in _FAILURE_RULES:
-            if re.search(pattern, reason, re.IGNORECASE):
+            if domain == "quota_exhausted":
+                matched = detect_quota_exhausted(reason) is not None
+            else:
+                matched = re.search(pattern, reason, re.IGNORECASE) is not None
+            if matched:
                 health = self._store_failure(health_key, reason, host_id, domain, status, seconds)
                 break
         if health is None:
@@ -2130,6 +2783,16 @@ class ResourceManager:
                     if not (health.retry_after > 0 and now >= health.retry_after):
                         node_ok = False
                         break
+                bucket_cooldown = self._active_bucket_quota_cooldown(
+                    profile.id, host_id=host_key, profile=profile, now=now,
+                )
+                if bucket_cooldown is not None and (
+                    health is None
+                    or health.status != "healthy"
+                    or float(health.checked_at or 0.0) <= float(bucket_cooldown.checked_at or 0.0)
+                ):
+                    node_ok = False
+                    break
             if not node_ok:
                 continue
             if executor is not None:
