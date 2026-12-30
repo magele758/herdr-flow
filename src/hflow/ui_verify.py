@@ -2469,9 +2469,11 @@ def publish_ui_verify_bundle(
     """Publish one artifact manifest and one ``ui_visual`` verdict."""
     scratch = Path(scratch_dir) if scratch_dir else None
     created_scratch = False
+    if scratch is not None and desktop_e2e.has_symlink_component(scratch):
+        scratch = None
     if scratch is None:
         anchor = _regular_file(capture.telemetry_path) or _regular_file(capture.video_path)
-        if anchor is not None:
+        if anchor is not None and not desktop_e2e.has_symlink_component(anchor.parent):
             scratch = anchor.parent
         else:
             scratch = Path(tempfile.mkdtemp(prefix="hflow-ui-pub-"))
@@ -2880,15 +2882,20 @@ def run_ui_verification(
         )
     output_dir: Path | str = ""
     active_lock: Path | None = None
+    unsafe_output_dir = False
     if run_dir:
-        output_dir = Path(run_dir) / "ui-verify" / new_id("uiv")
-        try:
-            output_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(output_dir, 0o700)
-            active_lock = output_dir / ".active.pid"
-            _write_private(active_lock, f"{os.getpid()}\n")
-        except OSError:
-            active_lock = None
+        candidate_output = Path(run_dir) / "ui-verify" / new_id("uiv")
+        output_dir = candidate_output
+        if desktop_e2e.has_symlink_component(candidate_output):
+            unsafe_output_dir = True
+        else:
+            try:
+                output_dir.mkdir(parents=True, exist_ok=True)
+                os.chmod(output_dir, 0o700)
+                active_lock = output_dir / ".active.pid"
+                _write_private(active_lock, f"{os.getpid()}\n")
+            except OSError:
+                active_lock = None
     try:
         try:
             capture = capture_ui(
@@ -2975,6 +2982,11 @@ def run_ui_verification(
         manifest_id = ""
         verdict_id = ""
         summary = review.summary or capture.reason or task.reason
+        unsafe_capture = (
+            unsafe_output_dir
+            or "unsafe_output" in (capture.reason or "").lower()
+            or (bool(output_dir) and desktop_e2e.has_symlink_component(Path(output_dir)))
+        )
         if memory is not None and run_id and capture.status in ("captured", "capture_error"):
             try:
                 published = publish_ui_verify_bundle(
@@ -2986,7 +2998,7 @@ def run_ui_verification(
                     subject_sha=subject_sha,
                     capture=capture,
                     review=review,
-                    scratch_dir=Path(output_dir) if output_dir else None,
+                    scratch_dir=None if unsafe_capture else (Path(output_dir) if output_dir else None),
                     reviewer_label=policy.reviewer,
                     review_mode=policy.review_mode,
                     keep_raw_alt_video=bool(policy.keep_raw_alt_video),

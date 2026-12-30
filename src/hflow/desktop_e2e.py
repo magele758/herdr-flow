@@ -34,8 +34,6 @@ _K_AX_VALUE_CGSIZE = 2
 _AX_MESSAGING_TIMEOUT_SECS = 0.5
 _IGNORED_DISPLAY_OWNERS = frozenset({
     "skydive",
-    "koto",
-    "iah-desktop",
     "dock",
     "control center",
     "notification center",
@@ -45,6 +43,7 @@ _IGNORED_DISPLAY_OWNERS = frozenset({
     "screensaverengine",
     "loginwindow",
 })
+_KOTO_IGNORED_DISPLAY_OWNERS = _IGNORED_DISPLAY_OWNERS | frozenset({"koto", "iah-desktop"})
 
 _BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._+\-/=]+", re.I)
 _SECRET_KEY_PATTERN = (
@@ -1189,6 +1188,7 @@ __all__ = [
     "_CGRect",
     "_CGSize",
     "_IGNORED_DISPLAY_OWNERS",
+    "_KOTO_IGNORED_DISPLAY_OWNERS",
     "_atomic_json",
     "_ax_focused_window_rect",
     "_bounded_tail",

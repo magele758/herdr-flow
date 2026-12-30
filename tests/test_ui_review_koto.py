@@ -422,6 +422,27 @@ class UiReviewKotoTests(unittest.TestCase):
         self.assertNotIn(secret, cleaned)
         self.assertIn("<REDACTED_SECRET>", cleaned)
 
+    def test_direct_vlm_review_enforces_koto_confirm_block_without_media(self) -> None:
+        res = ui_review.run_vlm_review(
+            video_path=None,
+            keyframe_paths=[],
+            telemetry={
+                "driver": "koto",
+                "koto_status": "blocked",
+                "koto_confirm_blocked": True,
+                "agent_report": {"overall": "BLOCKED", "summary": "Denied pendingConfirm"},
+            },
+            policy=UiVerifyPolicy(mode="always", driver="koto"),
+        )
+        self.assertEqual(res.decision, "fail")
+        self.assertTrue(any(f.get("category") == "koto_confirm_blocked" for f in res.blocking_p0))
+
+    def test_query_string_redaction_does_not_leak_escaped_json_secret_suffix(self) -> None:
+        raw = r'{"token": "https://a.test/?token=abc\"suffix-secret-99"}'
+        cleaned = ui_review._redact_text(raw)
+        self.assertNotIn("suffix-secret-99", cleaned)
+        self.assertNotIn("abc", cleaned)
+
 
 if __name__ == "__main__":
     unittest.main()

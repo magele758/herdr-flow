@@ -382,7 +382,7 @@ _ABS_PATH_REDACT_RE = re.compile(
 )
 _WIN_PATH_REDACT_RE = re.compile(r"""(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s"'<>|,;:()]+""")
 _QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&](?:token|access_token|api_key|apikey|key|secret|auth|session|sig|signature|password)=)([^&#\s\"'<>]+)"
+    r"(?i)([?&](?:token|access_token|api_key|apikey|key|secret|auth|session|sig|signature|password)=)([^&#\s\"'<>\\]+)"
 )
 _SKYDRIVE_INLINE_SECRET_RE = re.compile(
     r"""(?i)\b((?:xsec_token|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|api[_-]?key|apiKey|client[_-]?secret|clientSecret|private[_-]?key|privateKey|token|password|passwd|secret)\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"'&,;]+)"""
@@ -413,11 +413,11 @@ def _redact_text(text: str, *, max_chars: int = 500) -> str:
     out = _ANSI_FULL_RE.sub("", str(text))
     out = _WEBHOOK_RE.sub("<REDACTED_URL>", out)
     out = _CRED_URL_RE.sub("<REDACTED_URL>", out)
-    out = _QUERY_SECRET_RE.sub(r"\1<REDACTED_SECRET>", out)
     out = _JSON_CREDENTIAL_RE.sub(
         lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}{m.group(4)[0]}<REDACTED_SECRET>{m.group(4)[0]}",
         out,
     )
+    out = _QUERY_SECRET_RE.sub(r"\1<REDACTED_SECRET>", out)
     out = _HEADER_SECRET_RE.sub(r"\1<REDACTED_SECRET>", out)
     out = _BEARER_RE.sub("Bearer <REDACTED_SECRET>", out)
     out = _SECRET_TOKEN_RE.sub("<REDACTED_SECRET>", out)
@@ -4144,6 +4144,52 @@ def _compact_secondary_review(selection: ReviewerSelection, outcome: Mapping[str
     }
 
 
+def _apply_koto_confirm_block_floor(
+    result: VlmReviewResult,
+    redacted_tel: Mapping[str, Any] | None,
+) -> VlmReviewResult:
+    """Enforce a hard fail-closed P0 floor on all VLM review exit paths when Koto blocked a confirmation."""
+    if not isinstance(redacted_tel, Mapping):
+        return result
+    if _telemetry_driver(redacted_tel) != "koto" or redacted_tel.get("koto_confirm_blocked") is not True:
+        return result
+    final_p0 = list(result.blocking_p0 or [])
+    if not any(
+        isinstance(item, Mapping) and str(item.get("category") or "") == "koto_confirm_blocked"
+        for item in final_p0
+    ):
+        report_obj = _coerce_structured_debug_payload(_lookup_agent_report(redacted_tel))
+        evidence_src = (
+            str(report_obj.get("summary") or report_obj.get("notes") or "")
+            if isinstance(report_obj, Mapping)
+            else ""
+        )
+        final_p0.append({
+            "severity": "P0",
+            "timestamp_sec": 0,
+            "category": "koto_confirm_blocked",
+            "summary": "Koto fail-closed policy blocked a confirmation prompt",
+            "evidence": _redact_debug_text(
+                evidence_src or "Koto encountered pendingConfirm and stopped fail-closed.",
+                max_chars=400,
+            ),
+            "suggested_fix": "Avoid triggering interactive confirmation dialogs during automated verification.",
+            "confidence": 1.0,
+            "source": "agent_report",
+        })
+    result.blocking_p0 = final_p0
+    result.decision = "fail"
+    result.error_fingerprint = compute_ui_error_fingerprint(final_p0)
+    if (
+        not result.summary
+        or result.summary.lower().startswith("pass")
+        or result.summary.lower().startswith("inconclusive")
+        or "no valid" in result.summary.lower()
+    ):
+        result.summary = "Koto fail-closed policy blocked a confirmation prompt"
+    return result
+
+
 def run_vlm_review(
     *,
     video_path: str | Path | None = None,
@@ -4233,16 +4279,19 @@ def run_vlm_review(
                 "estimated_usd": 0.0,
             },
         }
-        return VlmReviewResult(
-            decision=evaluated["decision"],
-            summary=evaluated["summary"],
-            inspected_artifacts=evaluated["inspected_artifacts"],
-            blocking_p0=evaluated["blocking_p0"],
-            advisory_p1=evaluated["advisory_p1"],
-            gate_policy=evaluated["gate_policy"],
-            review_meta=review_meta,
-            error_fingerprint=evaluated["error_fingerprint"],
-            raw_output_tail="",
+        return _apply_koto_confirm_block_floor(
+            VlmReviewResult(
+                decision=evaluated["decision"],
+                summary=evaluated["summary"],
+                inspected_artifacts=evaluated["inspected_artifacts"],
+                blocking_p0=evaluated["blocking_p0"],
+                advisory_p1=evaluated["advisory_p1"],
+                gate_policy=evaluated["gate_policy"],
+                review_meta=review_meta,
+                error_fingerprint=evaluated["error_fingerprint"],
+                raw_output_tail="",
+            ),
+            redacted_tel,
         )
 
     # Stage 1: Resolve multimodal reviewer & effective tier
@@ -4263,13 +4312,79 @@ def run_vlm_review(
             selection.downgrade_reason = "video_exceeds_size_limit"
         else:
             evaluated = evaluate_gate_policy(None, policy=eff_policy, stage0=stage0)
-            return VlmReviewResult(
-                decision=evaluated["decision"],
-                summary=(
-                    evaluated["summary"]
-                    if evaluated["decision"] == "fail"
-                    else "Video exceeds 20 MB VLM input cap and no valid keyframes exist."
+            return _apply_koto_confirm_block_floor(
+                VlmReviewResult(
+                    decision=evaluated["decision"],
+                    summary=(
+                        evaluated["summary"]
+                        if evaluated["decision"] == "fail"
+                        else "Video exceeds 20 MB VLM input cap and no valid keyframes exist."
+                    ),
+                    inspected_artifacts=evaluated["inspected_artifacts"],
+                    blocking_p0=evaluated["blocking_p0"],
+                    advisory_p1=evaluated["advisory_p1"],
+                    gate_policy=evaluated["gate_policy"],
+                    review_meta={
+                        "runner_id": _redact_model_id(selection.runner_id),
+                        "cli": selection.cli,
+                        "model_id": _redact_model_id(selection.model_id),
+                        "model_family": selection.model_family,
+                        "effort": selection.effort,
+                        "capability": selection.capability,
+                        "requested_tier": selection.requested_tier,
+                        "effective_tier": selection.effective_tier,
+                        "downgrade_reason": "video_exceeds_size_limit",
+                        "fallback_attempts": [],
+                        "conversation_id": "",
+                        "media_inputs": _build_media_inputs_meta(
+                            video_name=video_basename,
+                            video_codec=str(video_info.get("codec") or ""),
+                            video_duration_secs=eff_duration,
+                            video_bytes=int(video_info.get("size_bytes") or 0),
+                            keyframe_count=0,
+                            keyframe_total_bytes=0,
+                            telemetry_bytes=tel_bytes,
+                        ),
+                        "tokens": {
+                            "source": "none",
+                            "input_tokens": 0,
+                            "cache_read_tokens": 0,
+                            "cache_write_tokens": 0,
+                            "output_tokens": 0,
+                            "thinking_tokens": 0,
+                            "total_tokens": 0,
+                            "estimated_media_tokens": 0,
+                            "harness_overhead_tokens": 0,
+                        },
+                        "timing": {
+                            "stage0_ms": stage0.duration_ms,
+                            "stage_media_ms": 0,
+                            "vlm_duration_ms": 0,
+                            "total_ms": int((time.monotonic() - total_started) * 1000),
+                            "num_turns": 0,
+                        },
+                        "cost_usd": {"source": "unknown", "actual_usd": None, "estimated_usd": None},
+                    },
+                    error_fingerprint=evaluated["error_fingerprint"],
+                    raw_output_tail="",
                 ),
+                redacted_tel,
+            )
+
+    # Guard unsupported CLI or keyframes-tier with zero keyframes
+    if selection.capability == "unsupported_visual" or (
+        selection.effective_tier == "keyframes" and not stage0.valid_keyframes
+    ):
+        evaluated = evaluate_gate_policy(None, policy=eff_policy, stage0=stage0)
+        reason_text = (
+            f"Reviewer {selection.cli!r} does not support visual inspection."
+            if selection.capability == "unsupported_visual"
+            else "Selected reviewer requires keyframes, but no valid PNG keyframes were provided."
+        )
+        return _apply_koto_confirm_block_floor(
+            VlmReviewResult(
+                decision=evaluated["decision"],
+                summary=evaluated["summary"] if evaluated["decision"] == "fail" else reason_text,
                 inspected_artifacts=evaluated["inspected_artifacts"],
                 blocking_p0=evaluated["blocking_p0"],
                 advisory_p1=evaluated["advisory_p1"],
@@ -4283,7 +4398,7 @@ def run_vlm_review(
                     "capability": selection.capability,
                     "requested_tier": selection.requested_tier,
                     "effective_tier": selection.effective_tier,
-                    "downgrade_reason": "video_exceeds_size_limit",
+                    "downgrade_reason": selection.downgrade_reason,
                     "fallback_attempts": [],
                     "conversation_id": "",
                     "media_inputs": _build_media_inputs_meta(
@@ -4291,8 +4406,8 @@ def run_vlm_review(
                         video_codec=str(video_info.get("codec") or ""),
                         video_duration_secs=eff_duration,
                         video_bytes=int(video_info.get("size_bytes") or 0),
-                        keyframe_count=0,
-                        keyframe_total_bytes=0,
+                        keyframe_count=len(stage0.valid_keyframes),
+                        keyframe_total_bytes=kf_total_bytes,
                         telemetry_bytes=tel_bytes,
                     ),
                     "tokens": {
@@ -4317,68 +4432,8 @@ def run_vlm_review(
                 },
                 error_fingerprint=evaluated["error_fingerprint"],
                 raw_output_tail="",
-            )
-
-    # Guard unsupported CLI or keyframes-tier with zero keyframes
-    if selection.capability == "unsupported_visual" or (
-        selection.effective_tier == "keyframes" and not stage0.valid_keyframes
-    ):
-        evaluated = evaluate_gate_policy(None, policy=eff_policy, stage0=stage0)
-        reason_text = (
-            f"Reviewer {selection.cli!r} does not support visual inspection."
-            if selection.capability == "unsupported_visual"
-            else "Selected reviewer requires keyframes, but no valid PNG keyframes were provided."
-        )
-        return VlmReviewResult(
-            decision=evaluated["decision"],
-            summary=evaluated["summary"] if evaluated["decision"] == "fail" else reason_text,
-            inspected_artifacts=evaluated["inspected_artifacts"],
-            blocking_p0=evaluated["blocking_p0"],
-            advisory_p1=evaluated["advisory_p1"],
-            gate_policy=evaluated["gate_policy"],
-            review_meta={
-                "runner_id": _redact_model_id(selection.runner_id),
-                "cli": selection.cli,
-                "model_id": _redact_model_id(selection.model_id),
-                "model_family": selection.model_family,
-                "effort": selection.effort,
-                "capability": selection.capability,
-                "requested_tier": selection.requested_tier,
-                "effective_tier": selection.effective_tier,
-                "downgrade_reason": selection.downgrade_reason,
-                "fallback_attempts": [],
-                "conversation_id": "",
-                "media_inputs": _build_media_inputs_meta(
-                    video_name=video_basename,
-                    video_codec=str(video_info.get("codec") or ""),
-                    video_duration_secs=eff_duration,
-                    video_bytes=int(video_info.get("size_bytes") or 0),
-                    keyframe_count=len(stage0.valid_keyframes),
-                    keyframe_total_bytes=kf_total_bytes,
-                    telemetry_bytes=tel_bytes,
-                ),
-                "tokens": {
-                    "source": "none",
-                    "input_tokens": 0,
-                    "cache_read_tokens": 0,
-                    "cache_write_tokens": 0,
-                    "output_tokens": 0,
-                    "thinking_tokens": 0,
-                    "total_tokens": 0,
-                    "estimated_media_tokens": 0,
-                    "harness_overhead_tokens": 0,
-                },
-                "timing": {
-                    "stage0_ms": stage0.duration_ms,
-                    "stage_media_ms": 0,
-                    "vlm_duration_ms": 0,
-                    "total_ms": int((time.monotonic() - total_started) * 1000),
-                    "num_turns": 0,
-                },
-                "cost_usd": {"source": "unknown", "actual_usd": None, "estimated_usd": None},
-            },
-            error_fingerprint=evaluated["error_fingerprint"],
-            raw_output_tail="",
+            ),
+            redacted_tel,
         )
 
     # Stage 2: Execute VLM call with OS isolation and at most ONE failover
@@ -4626,49 +4681,20 @@ def run_vlm_review(
         "cost_usd": cost_meta,
     }
 
-    final_decision = evaluated["decision"]
-    final_p0 = list(evaluated["blocking_p0"])
-    final_fp = evaluated["error_fingerprint"]
-    if _telemetry_driver(redacted_tel) == "koto" and redacted_tel.get("koto_confirm_blocked") is True:
-        if not any(
-            isinstance(item, Mapping) and str(item.get("category") or "") in {"koto_confirm_blocked", "koto_report_failed"}
-            for item in final_p0
-        ):
-            report_obj = _coerce_structured_debug_payload(_lookup_agent_report(redacted_tel))
-            evidence_src = (
-                str(report_obj.get("summary") or report_obj.get("notes") or "")
-                if isinstance(report_obj, Mapping)
-                else ""
-            )
-            final_p0.append({
-                "severity": "P0",
-                "timestamp_sec": 0,
-                "category": "koto_confirm_blocked",
-                "summary": "Koto fail-closed policy blocked a confirmation prompt",
-                "evidence": _redact_debug_text(
-                    evidence_src or "Koto encountered pendingConfirm and stopped fail-closed.",
-                    max_chars=400,
-                ),
-                "suggested_fix": "Avoid triggering interactive confirmation dialogs during automated verification.",
-                "confidence": 1.0,
-                "source": "agent_report",
-            })
-        final_decision = "fail"
-        final_fp = compute_ui_error_fingerprint(final_p0)
-        if not summary or summary.lower().startswith("pass"):
-            summary = "Koto fail-closed policy blocked a confirmation prompt"
-
-    return VlmReviewResult(
-        decision=final_decision,
-        summary=summary,
-        inspected_artifacts=evaluated["inspected_artifacts"],
-        blocking_p0=final_p0,
-        advisory_p1=evaluated["advisory_p1"],
-        gate_policy=evaluated["gate_policy"],
-        review_meta=review_meta,
-        error_fingerprint=final_fp,
-        raw_output_tail=last_raw_tail,
-        criteria_results=list(evaluated.get("criteria_results") or []),
-        visual_evidence=list(evaluated.get("visual_evidence") or []),
-        secondary_review=secondary_review,
+    return _apply_koto_confirm_block_floor(
+        VlmReviewResult(
+            decision=evaluated["decision"],
+            summary=summary,
+            inspected_artifacts=evaluated["inspected_artifacts"],
+            blocking_p0=list(evaluated["blocking_p0"]),
+            advisory_p1=evaluated["advisory_p1"],
+            gate_policy=evaluated["gate_policy"],
+            review_meta=review_meta,
+            error_fingerprint=evaluated["error_fingerprint"],
+            raw_output_tail=last_raw_tail,
+            criteria_results=list(evaluated.get("criteria_results") or []),
+            visual_evidence=list(evaluated.get("visual_evidence") or []),
+            secondary_review=secondary_review,
+        ),
+        redacted_tel,
     )

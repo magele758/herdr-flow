@@ -624,6 +624,58 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertNotIn(secret, out)
         self.assertIn("<REDACTED>", out)
 
+    def test_formation_ui_verify_gate_preserves_koto_confirm_block_under_warn(self):
+        from hflow import formations
+
+        payload = {
+            "status": "fail",
+            "decision": "fail",
+            "blocked": True,
+            "reason": "Koto fail-closed policy blocked a confirmation prompt",
+            "p0_count": 1,
+            "blocking_p0": [{"severity": "P0", "category": "koto_confirm_blocked"}],
+            "capture": {"telemetry": {"driver": "koto", "koto_confirm_blocked": True}},
+        }
+        gate = formations._ui_verify_gate(payload, blocked=False)
+        self.assertTrue(gate["blocked"])
+        self.assertEqual(gate["state"], "blocked")
+
+    def test_run_ui_verification_with_symlink_run_dir_writes_nothing_through_symlink(self):
+        from hflow.contracts import AuditVerdict
+
+        class _FakeMemory:
+            def __init__(self) -> None:
+                self.published_files: list[str] = []
+
+            def publish_artifact(self, _run_id, _task_id, _attempt_id, *, base_sha, subject_sha, files):
+                self.published_files.extend(str(p) for _kind, p in files)
+                return type("M", (), {"manifest_id": "man-1"})()
+
+            def submit_verdict(self, verdict: AuditVerdict):
+                return True, verdict
+
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as victim_raw:
+            victim = Path(victim_raw)
+            symlink_run_dir = Path(tmp) / "linked_run"
+            symlink_run_dir.symlink_to(victim)
+            mem = _FakeMemory()
+            policy = UiVerifyPolicy(mode="always", driver="koto", koto_prompt="check")
+            result = ui_verify.run_ui_verification(
+                policy,
+                work_dir=tmp,
+                run_dir=symlink_run_dir,
+                memory=mem,
+                run_id="run-symlink",
+                task_id="t1",
+                attempt_id="a1",
+                skip_review=True,
+            )
+            self.assertEqual(result.status, "capture_error")
+            self.assertIn("unsafe_output", result.capture.get("reason", ""))
+            self.assertEqual(list(victim.iterdir()), [])
+            for path_str in mem.published_files:
+                self.assertFalse(Path(path_str).resolve().is_relative_to(victim.resolve()))
+
 
 if __name__ == "__main__":
     unittest.main()

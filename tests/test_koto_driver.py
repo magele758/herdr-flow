@@ -1066,6 +1066,171 @@ class KotoCaptureTests(unittest.TestCase):
             self.assertIsInstance(srv, skydive_driver.ReportServer)
             self.assertEqual(srv.report_path.name, skydive_driver.REPORT_FILENAME)
 
+    def test_terminal_post_waits_past_idless_idle_and_stale_terminal_and_task_running(self) -> None:
+        for scenario in ("idless_idle", "stale_terminal", "done_but_running", "idless_confirm_obj"):
+            with self.subTest(scenario=scenario):
+                task_started = threading.Event()
+                polls = [0]
+
+                def task(_request: _Request, mode: str = scenario) -> dict[str, Any]:
+                    task_started.set()
+                    if mode == "done_but_running":
+                        return {"state": "accepted", "taskId": "task-r3"}
+                    if mode == "idless_confirm_obj":
+                        return {"state": "accepted", "taskId": "task-r3-obj"}
+                    return {"state": "completed", "taskId": "task-r3", "summary": "Claimed done"}
+
+                def status(_request: _Request, mode: str = scenario) -> dict[str, Any]:
+                    if not task_started.is_set():
+                        if mode == "stale_terminal":
+                            return {"state": "done", "lastSummary": "old"}
+                        return {"state": "idle"}
+                    polls[0] += 1
+                    if polls[0] == 1:
+                        if mode == "idless_idle":
+                            return {"state": "idle"}
+                        if mode == "stale_terminal":
+                            return {"state": "done", "lastSummary": "old"}
+                        if mode == "done_but_running":
+                            return {"state": "done", "taskId": "task-r3", "taskRunning": True}
+                        return {"state": "working", "pendingConfirm": {"reason": "delete without id"}}
+                    return {"state": "working", "taskId": "task-r3", "pendingConfirm": {"id": "c-r3"}}
+
+                self.service.routes["POST", COMPUTER_USE + "task"] = task
+                self.service.routes["GET", COMPUTER_USE + "status"] = status
+                result = self._capture(timeout_secs=4)
+                self.assertTrue(result["confirm_blocked"], (scenario, result))
+                self._assert_report(result, "BLOCKED", "")
+                self.assertGreaterEqual(len(self.service.calls(method="POST", endpoint="emergency-stop")), 1)
+
+    def test_inflight_post_last_error_and_idle_success_false_override_structured_pass(self) -> None:
+        # 1. Status finishes before POST returns lastError; driver waits for POST so error is not lost.
+        release_post = threading.Event()
+        polls = [0]
+
+        def slow_error_task(_request: _Request) -> dict[str, Any]:
+            release_post.wait(1.0)
+            return {"state": "completed", "lastError": "Late POST failure"}
+
+        def status_fast_done(_request: _Request) -> dict[str, Any]:
+            polls[0] += 1
+            if polls[0] == 1:
+                return {"state": "idle"}
+            if polls[0] == 2:
+                return {"state": "working"}
+            release_post.set()
+            return {"state": "done", "lastSummary": '{"overall":"PASS","summary":"Premature pass"}'}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = slow_error_task
+        self.service.routes["GET", COMPUTER_USE + "status"] = status_fast_done
+        result = self._capture(timeout_secs=4)
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(result["report"]["overall"], "FAIL")
+        self.assertTrue(any("Late POST failure" in obs for obs in result["report"]["observations"]))
+
+        # 2. Explicit state=idle with success=false and same lastError as initial still fails.
+        task_started = threading.Event()
+        polls2 = [0]
+
+        def task2(_request: _Request) -> dict[str, Any]:
+            task_started.set()
+            return {"state": "accepted", "taskId": "task-sfalse"}
+
+        def status2(_request: _Request) -> dict[str, Any]:
+            if not task_started.is_set():
+                return {"state": "idle", "lastError": "Persistent error"}
+            polls2[0] += 1
+            if polls2[0] == 1:
+                return {"state": "working", "lastError": "Persistent error"}
+            return {
+                "state": "idle",
+                "success": False,
+                "lastError": "Persistent error",
+                "lastSummary": '{"overall":"PASS","summary":"Claimed pass"}',
+            }
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = task2
+        self.service.routes["GET", COMPUTER_USE + "status"] = status2
+        result2 = self._capture(timeout_secs=4)
+        self.assertEqual(result2["status"], "fail")
+        self.assertEqual(result2["report"]["overall"], "FAIL")
+        self.assertTrue(any("Persistent error" in obs for obs in result2["report"]["observations"]))
+
+    def test_slow_getaddrinfo_and_422_body_timeout_enforce_end_to_end_deadline(self) -> None:
+        # 1. Slow DNS resolution must fail within the request budget.
+        def slow_dns(*_args: Any, **_kwargs: Any) -> list[Any]:
+            time.sleep(0.12)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 8790))]
+
+        with patch.object(koto_driver.socket, "getaddrinfo", side_effect=slow_dns):
+            started = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                koto_driver._http_json("GET", "http://localhost:8790/api/health", timeout=0.03)
+            self.assertLess(time.monotonic() - started, 0.10)
+
+        # 2. Timeout while reading a 422 body must raise TimeoutError, not _KotoHTTPError.
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(1)
+
+        def _serve_422() -> None:
+            try:
+                srv.settimeout(2.0)
+                conn, _ = srv.accept()
+                with conn:
+                    conn.settimeout(1.0)
+                    try:
+                        conn.recv(4096)
+                    except OSError:
+                        pass
+                    conn.sendall(b"HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: 50\r\n\r\n{")
+                    time.sleep(0.25)
+            except OSError:
+                pass
+            finally:
+                srv.close()
+
+        t = threading.Thread(target=_serve_422, daemon=True)
+        t.start()
+        with self.assertRaises(TimeoutError):
+            koto_driver._http_json("POST", f"http://127.0.0.1:{port}/api/computer-use/task", payload={"text": "x"}, timeout=0.08)
+        t.join(timeout=2)
+
+    def test_json_escaped_quoted_confirm_policy_triggers_legacy_retry(self) -> None:
+        def task(request: _Request) -> _Response | dict[str, Any]:
+            if "confirmPolicy" in request.body:
+                return _Response(422, {"error": 'Unknown field "confirmPolicy"'})
+            return {"state": "completed", "summary": "Retried JSON-escaped field error"}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = task
+        result = self._capture()
+        self._assert_report(result, "PASS", "Retried JSON-escaped field error")
+        self.assertEqual(len(self.service.calls(method="POST", endpoint="task")), 2)
+
+    def test_skydive_cg_fallback_preserves_koto_foreground_window_while_koto_ignores_self(self) -> None:
+        from hflow import desktop_e2e, skydive_driver
+
+        windows = [
+            {"id": 1, "pid": 100, "owner": "Koto", "name": "Koto", "rect": (10.0, 20.0, 600.0, 400.0)},
+            {"id": 2, "pid": 200, "owner": "Safari", "name": "Safari", "rect": (1200.0, 20.0, 800.0, 600.0)},
+        ]
+        # Skydive must keep selecting a foreground Koto window (baseline compatibility).
+        self.assertEqual(
+            skydive_driver._cg_frontmost_window_rect(frontmost_app=(100, "Koto"), app_windows=windows),
+            (10.0, 20.0, 600.0, 400.0),
+        )
+        # Koto driver ignores its own overlay and selects the target app window.
+        self.assertEqual(
+            desktop_e2e._cg_frontmost_window_rect(
+                frontmost_app=(100, "Koto"),
+                app_windows=windows,
+                ignored_owners=desktop_e2e._KOTO_IGNORED_DISPLAY_OWNERS,
+            ),
+            (1200.0, 20.0, 800.0, 600.0),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
