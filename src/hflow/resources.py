@@ -1031,9 +1031,9 @@ def rank_runners_by_latency_and_complexity(
         else:
             health_band = 0
 
-        # Ignore sub-second (<1000ms) synthetic/mock jitter so unmeasured or in-process
-        # runs do not override configured slot priority on millisecond scheduling noise.
-        measured_latency_ms = latency_ms if (latency_ms is not None and latency_ms >= 1000.0) else None
+        # Ignore sub-250ms synthetic/mock jitter (e.g. unmeasured 0s seeds plus a single
+        # millisecond mock run) so scheduling noise does not scramble configured slot order.
+        measured_latency_ms = latency_ms if (latency_ms is not None and latency_ms >= 250.0) else None
         eff_latency_ms = measured_latency_ms if measured_latency_ms is not None else _DEFAULT_LATENCY_PRIOR_MS
         rounded_rel = round(reliability, 4)
 
