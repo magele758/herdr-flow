@@ -16,6 +16,7 @@ import re
 import shutil
 import signal
 import subprocess
+from statistics import median
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread, current_thread, main_thread
@@ -24,6 +25,8 @@ from typing import Any, Protocol
 
 from . import (
     evolve_loop,
+    fleet as fleet_module,
+    ledger as ledger_module,
     memory as memory_module,
     model_stack,
     repo_rules,
@@ -57,7 +60,8 @@ from .fleet import select_node
 from .ledger import Ledger, LedgerConflictError
 from .memory import SharedMemory, compare_verdicts, parse_strict_verdict_json, validate_board_dag
 from .qa_closeout import (
-    _qa_risk, _verify_result, compute_error_fingerprint, run_closeout, run_qa_loop, runner_family,
+    _qa_risk, _verify_result, classify_audit_defects, compute_error_fingerprint, run_closeout, run_qa_loop,
+    runner_family,
 )
 from .resources import ResourceManager, _BUILTINS, _runner_id
 from .workspace_hydration import hydrate_workspace, resolve_hydration_policy
@@ -214,6 +218,7 @@ class _Attempt:
     verification: VerifyResult | None = None
     previous_verification: VerifyResult | None = None
     fix_handle: Any = None
+    usage_log_path: str = ""
 
     def cancelled(self) -> bool:
         return self.cancel_requested is not None and self.cancel_requested.is_set()
@@ -777,6 +782,7 @@ class FormationOrchestrator:
         self.delivery_engine = delivery_engine
         self.emitter = emitter or getattr(self.comms, "emitter", None) or EventEmitter()
         self.fleet_nodes = fleet_nodes if fleet_nodes is not None else getattr(executor, "fleet_nodes", [])
+        self._fleet_warnings: set[tuple[str, str]] = set()
         self._compute_pool: ComputePool | None = None
         self.repo = str(Path(spec.repo_path).expanduser().resolve())
         self.run_id = ""
@@ -1043,7 +1049,7 @@ class FormationOrchestrator:
         ordered = [*def_ids, *req_ids, *builtin_ids] if (readonly and mode != "audit") else [*req_ids, *def_ids, *builtin_ids]
         ids = list(dict.fromkeys(ordered))
         candidates = []
-        target_nodes = self._target_fleet_nodes(shared_local_only=readonly) if turbo else self.fleet_nodes
+        target_nodes = self._target_fleet_nodes(shared_local_only=readonly)
         for runner in ids:
             base, explicit, model = runner.partition(":")
             if turbo and (model_stack.canonical_slot(base) in disabled or self._fast_model(model or base)):
@@ -1078,29 +1084,42 @@ class FormationOrchestrator:
                     ro = (not v1_driver.cursor_agent_is_unified(binary)) if cli == "cursor-agent" else bool(rule and rule.readonly_capable)
                 if not ro:
                     continue
-            if any(
-                node.online and binary in node.available_clis and (
-                    turbo or self.spec.fleet.target_host == "auto"
-                    or self.spec.fleet.target_host == "local" and node.is_local
-                    or self.spec.fleet.target_host in (node.id, node.host_alias)
-                ) for node in target_nodes
-            ):
+            if any(node.online and binary in node.available_clis for node in target_nodes):
                 candidates.append(runner)
             elif (not self.fleet_nodes or readonly) and shutil.which(binary):
                 candidates.append(runner)
         return self._interleave_quota_buckets(candidates) if turbo else candidates
 
+    def _remote_blocked(self, node: FleetNode) -> bool:
+        if node.is_local:
+            return False
+        reason = fleet_module.node_unavailable_reason(node)
+        if not reason and any(fleet_module.is_remote_host_tripped(host) for host in (node.host_alias, node.id)):
+            reason = fleet_module.REMOTE_INFRA_CIRCUIT_OPEN
+        if not reason:
+            return False
+        warning = (node.host_alias, reason)
+        if warning not in self._fleet_warnings:
+            self._fleet_warnings.add(warning)
+            print(f"[hflow] skipping remote {node.host_alias}: {reason}; preferring local", file=sys.stderr)
+            if self.run_id and self.ledger is not None:
+                self._event("fleet.node_unavailable", host=node.host_alias, reason=reason)
+        return True
+
     def _target_fleet_nodes(self, *, shared_local_only: bool = False) -> list[FleetNode]:
         if not self.fleet_nodes:
             return []
-        target = "local" if shared_local_only else self.spec.fleet.target_host
-        if self._is_turbo() and target in ("", "auto"):
+        target = (self.spec.fleet.target_host or "auto").strip() or "auto"
+        local_only = shared_local_only or target == "local" or (
+            target == "auto" and not self.spec.fleet.allow_remote_spillover
+        )
+        if local_only:
             return [node for node in self.fleet_nodes if node.is_local]
-        if target in ("", "auto"):
-            return list(self.fleet_nodes)
-        if target == "local":
+        candidates = [node for node in self.fleet_nodes if target == "auto" or target in (node.id, node.host_alias)]
+        healthy = [node for node in candidates if not self._remote_blocked(node)]
+        if candidates and not healthy:
             return [node for node in self.fleet_nodes if node.is_local]
-        return [node for node in self.fleet_nodes if target in (node.id, node.host_alias)]
+        return healthy
 
     def _machine_limit(self, host: str, *, local: bool = False) -> int:
         fleet = self.spec.fleet
@@ -1211,7 +1230,6 @@ class FormationOrchestrator:
     def _compute_wave_budget(self, *, shared: bool = False) -> int:
         external_attempts = self._external_running_attempts()
         external_counts = {} if external_attempts is not None else self._external_running_by_host()
-        turbo = self._is_turbo()
 
         def _local_external() -> int:
             local_node = next((n for n in (self.fleet_nodes or ()) if n.is_local), None)
@@ -1230,7 +1248,7 @@ class FormationOrchestrator:
         if self.fleet_nodes:
             if shared:
                 return max(1, self._machine_limit("local", local=True) - _local_external())
-            target = (self.spec.fleet.target_host or "auto").strip()
+            target = (self.spec.fleet.target_host or "auto").strip() or "auto"
             if target.lower() != "auto":
                 target_nodes = self._target_fleet_nodes()
                 node = next((n for n in target_nodes if n.online), None) or next(iter(target_nodes), None)
@@ -1249,7 +1267,7 @@ class FormationOrchestrator:
                     )
                 )
                 return max(1, self._machine_limit(target, local=target.lower() == "local") - ext_target)
-            nodes = self._target_fleet_nodes() if turbo else self.fleet_nodes
+            nodes = self._target_fleet_nodes()
             online_nodes = [n for n in nodes if n.online]
             if online_nodes:
                 total = sum(
@@ -1272,6 +1290,27 @@ class FormationOrchestrator:
             candidates, require_readonly=readonly,
             fleet_nodes=target_nodes,
         )
+        # A local canary draw can be cooling down remotely while the stable provider is healthy.
+        # Re-resolve rejected canary slots on the actual host before excluding them.
+        remotes = [n for n in target_nodes or () if not n.is_local and n.online]
+        if remotes and isinstance(self.resources, ResourceManager):
+            by_id = {profile.id: profile for profile in profiles}
+            stack = self.resources._stack()
+            for runner in candidates:
+                rid = _runner_id(runner)
+                if rid in by_id:
+                    continue
+                executor = stack.runner_executor(rid)
+                if not self.resources._is_canary_slot(rid, stack, executor):
+                    continue
+                for node in remotes:
+                    profile = self.resources._configured_profile(
+                        rid, stack, executor, host_ids=(node.id, node.host_alias),
+                    )
+                    if profile and self.resources.usable_fleet_nodes(profile, [node]):
+                        by_id[rid] = profile
+                        break
+            profiles = [by_id[rid] for rid in dict.fromkeys(map(_runner_id, candidates)) if rid in by_id]
         if self._is_turbo():
             stack = model_stack.ModelStack()
             eligible_profiles = []
@@ -1860,6 +1899,8 @@ class FormationOrchestrator:
         if attempt.handle is None:
             return True
         handle = attempt.handle
+        if isinstance(handle, Mapping) and handle.get("log_path"):
+            attempt.usage_log_path = str(handle["log_path"])
         self._capture_handle_telemetry(attempt, handle)
         cleanup_one = getattr(self.executor, "cleanup_worker", None)
         if callable(cleanup_one):
@@ -1997,7 +2038,16 @@ class FormationOrchestrator:
         if result["status"] == "paused":
             self._event("run.paused", **result)
         self._event("run.finished", **result)
-        self._event("execution_finished", **result)
+        summary = {key: result[key] for key in ("ok", "passed", "status", "subject_sha") if key in result}
+        if result.get("reason"):
+            summary["reason"] = str(result["reason"])[:240]
+        summary["task_count"] = len(result.get("tasks") or [])
+        summary["failed_tasks"] = {
+            key: str(error)[:240] for key, error in (result.get("failed_tasks") or {}).items()
+        }
+        if isinstance(qa := result.get("qa"), Mapping):
+            summary["qa"] = {key: qa[key] for key in ("passed", "round", "max_rounds", "circuit_breaker") if key in qa}
+        self._event("execution_finished", **summary)
         self._publish_viz()
         self._schedule_post_run_adapt()
         return result
@@ -2050,6 +2100,7 @@ class FormationOrchestrator:
         dependencies: list[dict[str, Any]] | None = None,
         planned_jobs: dict[str, int] | None = None,
         extra_constraints: list[str] | None = None,
+        force_local: bool = False, audit_scope: Mapping[str, Any] | None = None,
     ) -> _Attempt:
         task_id = task_id or self.spec.task_id
         attempt_id = attempt_id or new_id("att")
@@ -2068,9 +2119,11 @@ class FormationOrchestrator:
         node = None
         if self.fleet_nodes and not readonly and runner in self._profiles:
             # Shared-isolation workers (no task worktree branch) cannot run over remote SSH/tmux.
-            shared_local = branch is None and self._isolation(mode) == "shared"
-            hosts = "local" if shared_local else self.spec.fleet.target_host
+            shared_local = force_local or (branch is None and self._isolation(mode) == "shared")
+            hosts = (self.spec.fleet.target_host or "auto").strip() or "auto"
             target_nodes = self._target_fleet_nodes(shared_local_only=shared_local)
+            if target_nodes and all(n.is_local for n in target_nodes):
+                hosts = "local"
             eligible_nodes = (
                 self.resources.usable_fleet_nodes(self._profiles[runner], target_nodes)
                 if self.resources is not None and callable(getattr(self.resources, "usable_fleet_nodes", None))
@@ -2140,7 +2193,7 @@ class FormationOrchestrator:
             and not is_qa_fix
             and role not in ("integrator", "auditor", "judge")
         )
-        is_scoped_briefing = is_decompose_shard or is_qa_fix
+        is_scoped_briefing = is_decompose_shard or is_qa_fix or bool(audit_scope)
         if self._repo_rules:
             rules = repo_rules.evaluate_repo_rules(
                 self.repo, stage="briefing", work_dir=work_dir, base_sha=base_sha,
@@ -2168,6 +2221,11 @@ class FormationOrchestrator:
             constraints = list(dict.fromkeys([*constraints, repo_rules.SHARD_SCOPE_TEST_CONSTRAINT]))
         if is_qa_fix:
             constraints = list(dict.fromkeys([*constraints, QA_FIX_SCOPE_CONSTRAINT]))
+        if audit_scope:
+            objective = f"{audit_scope['title']}\n\n{audit_scope['description']}"
+            paths = list(audit_scope["allowed_paths"])
+            criteria = list(audit_scope["required_checks"])
+            verify_commands = list(criteria)
         if not readonly:  # auditors stay unbiased
             try:
                 lessons = evolve_loop.format_briefing_lessons(
@@ -2214,9 +2272,25 @@ class FormationOrchestrator:
         )
         self._publish_viz()
 
+    def _dispatch_worker(self, task: WorkerTask) -> Any:
+        node = task.node
+        if node is None or node.is_local:
+            return self.executor.spawn_worker(task)
+        if self._remote_blocked(node):
+            raise RuntimeError(f"Remote host unavailable: {node.host_alias}")
+        try:
+            handle = self.executor.spawn_worker(task)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            if not self._quota_failure_reason({}, str(exc)):
+                fleet_module.record_remote_infra_failure(node.host_alias, self._redact_quota_excerpt(str(exc)))
+                self._remote_blocked(node)
+            raise
+        fleet_module.record_remote_infra_success(node.host_alias)
+        return handle
+
     def _spawn(self, attempt: _Attempt) -> None:
         attempt.started_at = time.monotonic()
-        attempt.handle = self.executor.spawn_worker(attempt.task)
+        attempt.handle = self._dispatch_worker(attempt.task)
         self._record_spawn(attempt)
 
     def _record_spawn(self, attempt: _Attempt) -> None:
@@ -2388,14 +2462,19 @@ class FormationOrchestrator:
         return out
 
     @staticmethod
-    def _supported_telemetry_metadata(record_fn: Any, metadata: dict[str, str]) -> dict[str, str]:
+    def _supported_kwargs(record_fn: Any, metadata: dict[str, Any]) -> dict[str, Any]:
         try:
             params = inspect.signature(record_fn).parameters
         except (TypeError, ValueError):
             return {}
         if any(item.kind is inspect.Parameter.VAR_KEYWORD for item in params.values()):
             return metadata
-        return {key: value for key, value in metadata.items() if key in params}
+        return {
+            key: value for key, value in metadata.items()
+            if key in params and params[key].kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
+            )
+        }
 
     def _schedule_post_task_adapt(self, attempt: _Attempt) -> None:
         if self._adapt_hooks_disabled():
@@ -2564,12 +2643,12 @@ class FormationOrchestrator:
                 "failure_domain": dom,
                 "duration_secs": duration_secs,
             }
-            usage = self._supported_telemetry_metadata(record_fn, self._cli_usage_for_attempt(attempt))
+            usage = self._supported_kwargs(record_fn, self._cli_usage_for_attempt(attempt))
             record_kwargs.update(usage)
             metadata = {"policy": policy, "dialect": dialect, "scope_id": scope_id}
             if provider_model:
                 metadata["provider_reported_model"] = provider_model
-            record_kwargs.update(self._supported_telemetry_metadata(record_fn, metadata))
+            record_kwargs.update(self._supported_kwargs(record_fn, metadata))
             record_fn(**record_kwargs)
         except Exception:
             pass
@@ -2639,7 +2718,7 @@ class FormationOrchestrator:
                 return cleaned[:max_len]
         except Exception:
             pass
-        return " ".join(raw.split())[:max_len]
+        return fallback
 
     @staticmethod
     def _quota_failure_reason(attempt_or_result: Any, error_text: str = "") -> str | None:
@@ -2769,7 +2848,7 @@ class FormationOrchestrator:
                 }
                 if telemetry_meta.get("policy"):
                     failure_meta["policy"] = str(telemetry_meta.get("policy") or "")
-                extra_kwargs = self._supported_telemetry_metadata(record_fn, failure_meta)
+                extra_kwargs = self._supported_kwargs(record_fn, failure_meta)
             record_fn(rid or runner, failure_text, host_id=host_id, **extra_kwargs)
 
     def _pick_failover_runner(
@@ -2834,7 +2913,7 @@ class FormationOrchestrator:
                     if self.fleet_nodes and not require_readonly and profile is not None:
                         target_nodes = self._target_fleet_nodes(shared_local_only=shared_local_only)
                         eligible_nodes = self.resources.usable_fleet_nodes(profile, target_nodes)
-                        hosts = "local" if shared_local_only else self.spec.fleet.target_host
+                        hosts = "local" if all(n.is_local for n in target_nodes) else self.spec.fleet.target_host
                         usable = select_node(
                             eligible_nodes,
                             preferred_host=hosts,
@@ -2851,14 +2930,13 @@ class FormationOrchestrator:
             return candidate
         return None
 
-    @classmethod
-    def _failover_handoff_note(cls, from_runner: str, error_excerpt: str, failover_round: int) -> str:
-        excerpt = cls._redact_quota_excerpt(error_excerpt, fallback="quota exhausted", max_len=160)
+    @staticmethod
+    def _failover_handoff_note(from_runner: str, error_excerpt: str, failover_round: int) -> str:
+        # Diagnostics belong only in the event and stderr, never in the next runner's input.
         return (
-            f"[Failover Handoff #{failover_round}] Previous runner `{from_runner}` stopped due to quota "
-            f"exhaustion ({excerpt}). You are taking over the SAME workspace and branch. "
-            "First inspect `git status`, `git diff`, and any existing commits or edits in this workspace, "
-            "preserve valid progress, and finish the remaining task."
+            f"[Failover Handoff #{failover_round}] Taking over workspace and branch from previous runner `{from_runner}` "
+            "(handoff_code=capacity_switch). First inspect `git status`, `git diff`, and any existing commits or edits "
+            "in this workspace, preserve valid progress, and finish the remaining task."
         )
 
     def _emit_failover(
@@ -2900,7 +2978,7 @@ class FormationOrchestrator:
         )
         print(
             f"[hflow] 额度耗尽自动补位: task '{task_name}' ({from_runner}) -> ({to_runner}) "
-            f"(failover {failover_round}/{max_failovers})",
+            f"(failover {failover_round}/{max_failovers}) error_excerpt={excerpt}",
             file=sys.stderr,
         )
 
@@ -2930,6 +3008,7 @@ class FormationOrchestrator:
                 attempt.fix_handle = None
                 attempt.task.round_idx, attempt.task.defects, attempt.task.feedback_text = fix
                 attempt.result = {}
+                attempt.usage_log_path = ""
                 attempt.error = ""
                 self.ledger.update_attempt(attempt.task.attempt_id, status="running")
                 handle = self.executor.send_fix(previous_handle, *fix)
@@ -3000,6 +3079,22 @@ class FormationOrchestrator:
         while True:
             if attempt.cancelled() or self._is_executor_aborted():
                 break
+            node = attempt.task.node
+            if (attempt.error and node and not node.is_local and not attempt.teardown_failed
+                    and self._remote_blocked(node) and not self._quota_failure_reason(attempt)):
+                task = attempt.task
+                # Host is immutable in the ledger: use a fresh attempt and claim on the local worktree.
+                replacement = self._prepare(
+                    task.name, task.runner, mode=mode or attempt.mode or self.mode, base_sha=task.base_sha,
+                    work_dir=task.work_dir, branch=task.branch, role=task.role, task_id=task.task_id,
+                    paths=task.paths, objective=attempt.objective, checks=attempt.checks, checkpoint=attempt.checkpoint_obj,
+                    hypothesis=task.hypothesis, dependencies=attempt.dependencies, force_local=True,
+                )
+                replacement.task.feedback_text = task.feedback_text
+                if callable(on_replace):
+                    on_replace(replacement)
+                attempt = self._run_worker(replacement, shared=shared, relay=relay, preserve_worktree_on_quota=True)
+                continue
             quota_reason = self._quota_failure_reason(attempt) if attempt.error else None
             if not quota_reason:
                 break
@@ -3015,6 +3110,8 @@ class FormationOrchestrator:
                     "and old worker teardown failed; aborting replacement to prevent concurrent writes"
                 )
                 break
+            if attempt.cancel_requested is not None:
+                break  # A newly hedged shard must not switch to its sibling's runner.
             if not self.spec.qa_policy.enable_quota_failover or failover_round >= max_failovers:
                 break
             from_runner = attempt.task.runner
@@ -3448,22 +3545,27 @@ class FormationOrchestrator:
         return final
 
     def _cli_usage_for_attempt(self, attempt: _Attempt) -> dict[str, Any]:
-        from .ledger import parse_cli_usage_from_jsonl
-
+        parse_usage = getattr(ledger_module, "parse_cli_usage", None) or ledger_module.parse_cli_usage_from_jsonl
+        handle = attempt.handle if isinstance(attempt.handle, Mapping) else {}
+        result = attempt.result if isinstance(attempt.result, Mapping) else {}
+        logs = (result.get("log_path"), handle.get("log_path"), getattr(attempt, "usage_log_path", ""))
         chunks: list[str] = []
-        handle = attempt.handle if isinstance(attempt.handle, dict) else {}
-        log_path = str(handle.get("log_path") or "")
-        if log_path:
+        for log_path in dict.fromkeys(str(path) for path in logs if path):
             try:
                 chunks.append(Path(log_path).read_text(encoding="utf-8", errors="replace"))
-            except OSError:
-                pass
-        result = attempt.result if isinstance(getattr(attempt, "result", None), dict) else {}
-        for key in ("stdout", "output", "log", "jsonl"):
+            except (OSError, ValueError):
+                continue
+        for key in ("usage_text", "output_tail", "stdout", "output", "log", "jsonl"):
             blob = result.get(key)
             if isinstance(blob, str) and blob.strip():
                 chunks.append(blob)
-        parsed = parse_cli_usage_from_jsonl("\n".join(chunks))
+        # The executor can report a full log, its tail and a usage snippet from that same log.
+        parsed = parse_usage("")
+        for chunk in dict.fromkeys(chunks):
+            usage = parse_usage(chunk)
+            for key, value in usage.items():
+                if value is not None and (parsed.get(key) is None or parsed.get(key) == "absent"):
+                    parsed[key] = value
         return {
             "input_tokens": parsed["input_tokens"],
             "output_tokens": parsed["output_tokens"],
@@ -3508,6 +3610,10 @@ class FormationOrchestrator:
             )
         if isinstance(raw, dict):
             raw = dict(raw)
+            if any(raw.get(key) for key in ("blocking_defects", "blocking_p0", "advisory_defects", "advisory_p1")):
+                blocking, advisory = classify_audit_defects(_strings(raw.get("defects")), raw_payload=raw)
+                # AuditVerdict stores a flat list; retain explicit severity across strict parsing.
+                raw["defects"] = [f"[P0] {item}" for item in blocking] + [f"[P1] {item}" for item in advisory]
             if raw.get("decision") in ("pass", "fail"):
                 raw["decision"] = raw["decision"] == "pass"
             try:
@@ -3581,21 +3687,23 @@ class FormationOrchestrator:
             )
         return path
 
-    def _headless_audit(self, attempt: _Attempt, *, depth: str) -> Any:
+    def _headless_audit(
+        self, attempt: _Attempt, *, depth: str,
+        audit_scope: Mapping[str, Any] | None = None, incremental_base_sha: str = "",
+        prior_defects: list[str] | None = None, qa_round: int = 1,
+    ) -> Any:
         try:
             audit_kwargs: dict[str, Any] = {
                 "depth": depth, "subject_sha": attempt.sha,
-                "criteria": list(self.spec.criteria), "readonly": True,
+                "criteria": list(audit_scope["required_checks"] if audit_scope else self.spec.criteria), "readonly": True,
+            }
+            optional = {
+                "audit_scope": audit_scope, "incremental_base_sha": incremental_base_sha,
+                "prior_defects": prior_defects, "qa_round": qa_round,
             }
             if attempt.cancel_requested is not None:
-                try:
-                    params = inspect.signature(self.executor.run_audit).parameters
-                    if "cancel_event" in params or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                    ):
-                        audit_kwargs["cancel_event"] = attempt.cancel_requested
-                except (TypeError, ValueError):
-                    pass
+                optional["cancel_event"] = attempt.cancel_requested
+            audit_kwargs.update(self._supported_kwargs(self.executor.run_audit, optional))
             raw = self.executor.run_audit(
                 attempt.task.work_dir, attempt.task.runner, **audit_kwargs,
             )
@@ -3626,6 +3734,8 @@ class FormationOrchestrator:
         self, source: _Attempt, runner: str, *, kind: str, mode: str,
         verification: VerifyResult | None = None, depth: str = "strict",
         exclude_families: set[str] | tuple[str, ...] = (),
+        audit_scope: Mapping[str, Any] | None = None, incremental_base_sha: str = "",
+        prior_defects: list[str] | None = None, qa_round: int = 1,
     ) -> tuple[AuditVerdict, Path]:
         if source.cancelled():
             raise CancelledError()
@@ -3636,12 +3746,23 @@ class FormationOrchestrator:
             )
             if source.cancelled():
                 raise CancelledError()
-            attempt = self._prepare(
-                f"{source.task.name}-{kind}", runner, mode=mode, base_sha=source.sha, work_dir=work_dir,
-                task_id=source.task.task_id, role="auditor", readonly=True, objective="独立核实指定快照是否满足验收标准。",
-            )
-            attempt.sha = source.sha
-            attempt.cancel_requested = source.cancel_requested
+            def prepare_auditor(slot: str) -> _Attempt:
+                prepared = self._prepare(
+                    f"{source.task.name}-{kind}", slot, mode=mode, base_sha=source.sha, work_dir=work_dir,
+                    task_id=source.task.task_id, role="auditor", readonly=True, objective="独立核实指定快照是否满足验收标准。",
+                    audit_scope=audit_scope,
+                )
+                prepared.sha = source.sha
+                prepared.cancel_requested = source.cancel_requested
+                return prepared
+
+            def review(auditor: _Attempt) -> Any:
+                return self._headless_audit(
+                    auditor, depth=depth, audit_scope=audit_scope, incremental_base_sha=incremental_base_sha,
+                    prior_defects=prior_defects, qa_round=qa_round,
+                )
+
+            attempt = prepare_auditor(runner)
             attempt_status = "completed"
             attempt_error = ""
             try:
@@ -3656,7 +3777,7 @@ class FormationOrchestrator:
                         attempt, verification,
                         {"passed": False, "decision": "inconclusive", "summary": attempt_error}, kind,
                     )
-                raw = self._headless_audit(attempt, depth=depth)
+                raw = review(attempt)
                 failover_round = 0
                 max_failovers = max(0, int(self.spec.qa_policy.max_quota_failovers))
                 tried_runners: set[str] = {_runner_id(runner)}
@@ -3710,19 +3831,7 @@ class FormationOrchestrator:
                     failover_round += 1
                     tried_runners.add(_runner_id(replacement_runner))
                     old_attempt = attempt
-                    attempt = self._prepare(
-                        f"{source.task.name}-{kind}",
-                        replacement_runner,
-                        mode=mode,
-                        base_sha=source.sha,
-                        work_dir=work_dir,
-                        task_id=source.task.task_id,
-                        role="auditor",
-                        readonly=True,
-                        objective="独立核实指定快照是否满足验收标准。",
-                    )
-                    attempt.sha = source.sha
-                    attempt.cancel_requested = source.cancel_requested
+                    attempt = prepare_auditor(replacement_runner)
                     self._emit_failover(
                         task_id=source.task.task_id,
                         task_name=old_attempt.task.name,
@@ -3737,7 +3846,7 @@ class FormationOrchestrator:
                     )
                     if source.cancelled():
                         raise CancelledError()
-                    raw = self._headless_audit(attempt, depth=depth)
+                    raw = review(attempt)
                 with source.cleanup_lock if source.cancel_requested is not None else nullcontext():
                     if source.cancelled():
                         raise CancelledError()
@@ -3980,7 +4089,10 @@ class FormationOrchestrator:
             if verification.failure_domain == "remote_env_error":
                 raise _RemoteVerificationStopped(payload["round"])
 
-        def audit(_work_dir: str, _runner: str, *, depth: str) -> AuditVerdict:
+        def audit(
+            _work_dir: str, _runner: str, *, depth: str, incremental_base_sha: str = "",
+            prior_defects: list[str] | None = None, qa_round: int = 1,
+        ) -> AuditVerdict:
             active_fam = self._attempt_family(active)
             runner = self._different_runner(active.task.runner, reviewers, family=active_fam)
             audit_verification = (
@@ -3997,6 +4109,7 @@ class FormationOrchestrator:
             return self._run_audit(
                 active, runner, kind="qa", mode=self.mode, verification=audit_verification, depth=depth,
                 exclude_families=qa_audit_exclude,
+                incremental_base_sha=incremental_base_sha, prior_defects=prior_defects, qa_round=qa_round,
             )[0]
 
         def fix(round_idx: int, defects: list[str], feedback: str, runner: str) -> dict[str, Any]:
@@ -5019,7 +5132,7 @@ class FormationOrchestrator:
                     while not driver_spawned:
                         try:
                             driver.handle = self._before_deadline(
-                                deadline, self.executor.spawn_worker, driver.task, on_start=_mark_driver_active,
+                                deadline, self._dispatch_worker, driver.task, on_start=_mark_driver_active,
                             )
                             self._record_spawn(driver)
                             driver_spawned = True
@@ -5057,7 +5170,7 @@ class FormationOrchestrator:
                             if need_spawn:
                                 try:
                                     driver.handle = self._before_deadline(
-                                        deadline, self.executor.spawn_worker, driver.task, on_start=_mark_driver_active,
+                                        deadline, self._dispatch_worker, driver.task, on_start=_mark_driver_active,
                                     )
                                     self._record_spawn(driver)
                                     need_spawn = False
@@ -5414,6 +5527,10 @@ class FormationOrchestrator:
         active_runner_counts: dict[str, int] = {}
         assigned_runner_counts: dict[str, int] = {}
         decompose_telemetry = self._quality_telemetry()
+        shard_complexity = {
+            str(item.get("id") or item.get("name") or "").strip(): item["complexity"]
+            for item in self.spec.subtasks if item.get("complexity")
+        }
         decompose_stack = model_stack.ModelStack() if decompose_telemetry else None
         decompose_explicit = self._explicit_runner_ids()
         degraded_cache: dict[str, bool] = {}
@@ -5556,19 +5673,26 @@ class FormationOrchestrator:
                         )
                     runner = replacement
             else:
+                candidate_pool = pool
                 if self.spec.qa_policy.enable_quota_failover and exhausted_runners:
                     healthy_pool = [r for r in pool if _runner_id(r) not in exhausted_runners]
                     if not healthy_pool:
                         raise RuntimeError(
                             f"All candidate runners exhausted quota; no healthy runner available for shard {task.id}"
                         )
-                    fresh_pool = [
+                    candidate_pool = [
                         r for r in healthy_pool
                         if resources_module.runner_quota_bucket(r, self._profiles) not in exhausted_buckets
                     ] or healthy_pool
-                    runner = _pick_balanced_runner(fresh_pool)
-                else:
-                    runner = _pick_balanced_runner(pool)
+                ranked = resources_module.rank_runners_by_latency_and_complexity(
+                    candidate_pool, decompose_telemetry, complexity=shard_complexity.get(task.id) or self.spec.complexity,
+                    profiles=self._profiles,
+                )
+                # A configured slot order overrides empirical ranking, not concurrency balancing.
+                if decompose_explicit:
+                    explicit = [r for r in candidate_pool if r in decompose_explicit or _runner_id(r) in decompose_explicit]
+                    ranked = explicit + [r for r in ranked if r not in explicit]
+                runner = _pick_balanced_runner(ranked)
             use_shared_dir = shared and not force_isolated
             work_dir, shard_branch = (
                 (integration_dir, branch)
@@ -5707,15 +5831,24 @@ class FormationOrchestrator:
             speculative_repair_min_score = turbo.get("speculative_repair_min_score", DEFAULT_SPECULATIVE_REPAIR_MIN_SCORE)
             speculative_repair_mode = turbo.get("speculative_repair_mode", DEFAULT_SPECULATIVE_REPAIR_MODE)
 
-            def audit_repair(attempt: _Attempt, verification: VerifyResult | None) -> None:
+            def audit_repair(shard_task: BoardTask, attempt: _Attempt, verification: VerifyResult | None) -> None:
                 family = self._attempt_family(attempt)
                 auditor = self._different_runner(attempt.task.runner, reviewers, family=family)
-                if not auditor or attempt.cancelled():
+                if attempt.cancelled():
+                    return
+                if not auditor:
+                    attempt.error = "Speculative repair requires an independent auditor"
+                    self.ledger.update_attempt(attempt.task.attempt_id, status="failed", error=attempt.error)
                     return
                 try:
                     verdict, _ = self._run_audit(
                         attempt, auditor, kind="candidate", mode="decompose", depth="strict",
                         verification=verification, exclude_families={family},
+                        audit_scope={
+                            "task_id": shard_task.id, "title": shard_task.title, "description": shard_task.description,
+                            "allowed_paths": list(shard_task.allowed_paths),
+                            "required_checks": list(shard_task.required_checks), "diff_base_sha": attempt.task.base_sha,
+                        },
                     )
                 except CancelledError:
                     if not attempt.cancelled():
@@ -5748,6 +5881,20 @@ class FormationOrchestrator:
             # Event-driven streaming DAG pipeline: as soon as any isolated shard finishes,
             # verify/merge/accept it (or launch an isolated retry concurrently) and immediately
             # unlock downstream dependents without waiting for unrelated slow siblings.
+            def check_candidate(shard_task: BoardTask, shard_attempt: _Attempt) -> _Attempt:
+                shard_verify = check_shard(
+                    shard_task, shard_attempt, "", fallback_verify=True, previous=shard_attempt.previous_verification,
+                )
+                if (
+                    not shard_attempt.error and not shard_attempt.cancelled()
+                    and not self._is_executor_aborted() and not self.spec.qa_policy.skip_audit
+                ):
+                    audit_repair(shard_task, shard_attempt, shard_verify)
+                shard_attempt.checked_at = time.monotonic_ns()
+                if shard_attempt.error:
+                    self._cleanup_attempt_worker(shard_attempt, prune_empty_worktree=not shard_attempt.cancelled())
+                return shard_attempt
+
             def run_isolated_shard(shard_task: BoardTask, shard_attempt: _Attempt) -> _Attempt:
                 if shard_attempt.cancel_requested is not None:
                     # Keep the repair runners fixed so quota failover cannot converge on one family.
@@ -5760,18 +5907,7 @@ class FormationOrchestrator:
                             host_id=(node.id or node.host_alias) if node else "local",
                             telemetry_meta=self._attempt_telemetry_meta(shard_attempt),
                         )
-                    shard_verify = check_shard(
-                        shard_task, shard_attempt, "", fallback_verify=True, previous=shard_attempt.previous_verification,
-                    )
-                    if (
-                        not shard_attempt.error and not shard_attempt.cancelled()
-                        and not self._is_executor_aborted() and not self.spec.qa_policy.skip_audit
-                    ):
-                        audit_repair(shard_attempt, shard_verify)
-                    shard_attempt.checked_at = time.monotonic_ns()
-                    if shard_attempt.error:
-                        self._cleanup_attempt_worker(shard_attempt, prune_empty_worktree=not shard_attempt.cancelled())
-                    return shard_attempt
+                    return check_candidate(shard_task, shard_attempt)
                 done_attempt = self._run_worker_with_failover(
                     shard_attempt,
                     pool=pool,
@@ -5781,12 +5917,15 @@ class FormationOrchestrator:
                         tid, "running", active_attempt_id=rep.task.attempt_id,
                     ),
                 )
+                if done_attempt.cancel_requested is not None:
+                    return check_candidate(shard_task, done_attempt)
                 check_shard(
                     shard_task, done_attempt, "", use_shared_clone=False,
                     fallback_verify=bool(done_attempt.task.feedback_text),
                     previous=shard_attempt.previous_verification,
                 )
                 self._cleanup_attempt_worker(done_attempt, prune_empty_worktree=bool(done_attempt.error))
+                done_attempt.checked_at = time.monotonic_ns()
                 return done_attempt
 
             pool_workers = max(1, _wave_budget())
@@ -5803,6 +5942,12 @@ class FormationOrchestrator:
             repair_groups: dict[str, list[_Attempt]] = {}
             qualified_repairs: dict[str, list[_Attempt]] = {}
             discarded: dict[str, Future[Any]] = {}
+            completed_durations: list[float] = []
+            hedged_ids: set[str] = set()
+            try:
+                hedge_min_secs = float(os.getenv("HFLOW_STRAGGLER_MIN_SECS", "60"))
+            except ValueError:
+                hedge_min_secs = 60.0
 
             def _submit_shard(
                 shard_task: BoardTask,
@@ -6039,10 +6184,82 @@ class FormationOrchestrator:
 
                 return min(passing, key=rank)
 
+            def _hedge_delay() -> float | None:
+                # Arm one deadline only when the last outstanding shard could be hedged.
+                if (len(records) < 4 or len(accepted) != len(records) - 1 or len(in_flight) != 1
+                        or not completed_durations or pool_workers < 2 or self.spec.qa_policy.skip_audit
+                        or not math.isfinite(hedge_min_secs) or hedge_min_secs < 0):
+                    return None
+                future, (task, slow, _, _, is_retry) = next(iter(in_flight.items()))
+                node = slow.task.node
+                if (future.done() or is_retry or task.id in hedged_ids or _runner_id(slow.task.runner) == "mock"
+                        or (node and not node.is_local) or not (task.required_checks or self.spec.verify_command)):
+                    return None
+                if not slow.started_at:
+                    return 1.0
+                elapsed = time.monotonic() - slow.started_at
+                threshold = max(hedge_min_secs, 2 * median(completed_durations))
+                if elapsed <= threshold:
+                    return max(0.01, threshold - elapsed)
+                if slow.handle is None or slow.sha or _wave_budget() < 2:
+                    return None
+                # A remote worktree's current HEAD is not observable here. For local worktrees
+                # check the actual commit, not the eventual result or an uncommitted snapshot.
+                head = _git(slow.task.work_dir, "rev-parse", "HEAD")
+                if head.returncode or head.stdout.strip() != slow.task.base_sha:
+                    return None
+                family = self._attempt_family(slow)
+                if not self._different_runner(slow.task.runner, reviewers, family=family):
+                    return None
+                telemetry = self._quality_telemetry()
+                healthy = resources_module.filter_quality_runners(
+                    pool, profiles=self._profiles, telemetry=telemetry, min_reliability=min_quality_reliability,
+                )
+                healthy = [r for r in healthy if not is_degraded(r) and self._different_runner(r, reviewers)]
+                alternate = self._pick_failover_runner(
+                    slow.task.runner, healthy, tried_runners={_runner_id(slow.task.runner)},
+                    exclude_families={family}, require_known_family=True,
+                )
+                if not alternate:
+                    return None
+                worktree = None
+                try:
+                    worktree = self._worktree(task.id, slow.task.base_sha, integration_dir)
+                    # Teardown clears the handle under this lock. Never convert a shard
+                    # after it has entered ordinary (non-speculative) verification.
+                    with slow.cleanup_lock:
+                        head = _git(slow.task.work_dir, "rev-parse", "HEAD")
+                        if slow.handle is None or slow.sha or head.returncode or head.stdout.strip() != slow.task.base_sha:
+                            _remove_repair_worktree(worktree[0])
+                            return None
+                        backup = start(
+                            replace(task, runner_hint=alternate), slow.task.base_sha, planned_jobs=dict(active_hosts),
+                            prepared_worktree=worktree, fixed_runner=True,
+                        )
+                        slow.cancel_requested = Event()
+                        backup.cancel_requested = Event()
+                except (OSError, RuntimeError, ValueError) as exc:
+                    if worktree:
+                        _remove_repair_worktree(worktree[0])
+                    self._event("straggler.skipped", task_id=task.id, reason=str(exc)[:240])
+                    return None
+                hedged_ids.add(task.id)
+                repair_groups[task.id] = [slow, backup]
+                self._event("straggler.hedged", task_id=task.id, runners=[slow.task.runner, alternate],
+                            elapsed_secs=elapsed, threshold_secs=threshold)
+                _submit_shard(task, backup, is_retry=True)
+                return None
+
             try:
                 _fill_ready_slots()
                 while in_flight:
-                    done_futs, _ = wait_futures(list(in_flight.keys()), return_when=FIRST_COMPLETED)
+                    delay = _hedge_delay()
+                    if delay is None:
+                        done_futs, _ = wait_futures(list(in_flight), return_when=FIRST_COMPLETED)
+                    else:
+                        done_futs, _ = wait_futures(list(in_flight), timeout=delay, return_when=FIRST_COMPLETED)
+                    if not done_futs:
+                        continue
                     ordered_done = sorted(done_futs, key=lambda f: (in_flight[f][0].id, in_flight[f][1].checked_at))
                     for fut in ordered_done:
                         if fut not in in_flight:  # A winner may have retired another completed future.
@@ -6062,6 +6279,7 @@ class FormationOrchestrator:
                                 self._cleanup_attempt_worker(attempt)
                             if (
                                 not is_retry
+                                and not speculative
                                 and attempt.error
                                 and task.id not in retried_ids
                                 and self.spec.qa_policy.enable_auto_escalation
@@ -6133,6 +6351,8 @@ class FormationOrchestrator:
                                 accepted_fields = {"active_attempt_id": attempt.task.attempt_id} if speculative else {}
                                 self._board_status(task.id, "accepted", accepted_sha=attempt.sha, **accepted_fields)
                                 accepted.append(task.id)
+                                if attempt.started_at and attempt.checked_at:
+                                    completed_durations.append(attempt.checked_at / 1e9 - attempt.started_at)
                                 if speculative:
                                     loser_runners = [sibling.task.runner for sibling in repair_siblings]
                                     verdict = attempt.audit_verdict

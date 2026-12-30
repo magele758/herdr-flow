@@ -240,7 +240,7 @@ EXIT_TIMEOUT = 4
 EXIT_COMPAT_ERROR = 5
 EXIT_CONFLICT = 6
 
-DEFAULT_MAX_FIX_ROUNDS = 10
+DEFAULT_MAX_FIX_ROUNDS = 2
 DEFAULT_MAX_QUOTA_FAILOVERS = 2
 MAX_QUOTA_FAILOVERS = 8
 DEFAULT_QUOTA_EXHAUSTED_BACKOFF_SECS = 1800
@@ -1320,6 +1320,8 @@ class QaPolicy:
     plateau_delta: float = 0.05
     plateau_switch_rounds: int = 2
     plateau_abort_rounds: int = 3
+    severity_gate: bool = True
+    non_convergence_abort_rounds: int | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None, risk_tier: str = "medium") -> "QaPolicy":
@@ -1328,12 +1330,8 @@ class QaPolicy:
         if tier not in RISK_TIERS:
             tier = "medium"
         skip_audit = bool(data.get("skipAudit", data.get("skip_audit", tier == "trivial")))
-        max_rounds = int(
-            data.get(
-                "maxFixRounds",
-                data.get("max_fix_rounds", 3 if tier == "trivial" else DEFAULT_MAX_FIX_ROUNDS),
-            )
-        )
+        raw_rounds = data.get("maxFixRounds", data.get("max_fix_rounds"))
+        max_rounds = DEFAULT_MAX_FIX_ROUNDS if raw_rounds is None else int(raw_rounds)
         max_rounds = max(1, min(20, max_rounds))
         raw_max_failovers = data.get(
             "maxQuotaFailovers",
@@ -1351,10 +1349,13 @@ class QaPolicy:
             min_passes = 1
         min_passes = max(1, min(20, min_passes))
         safety_command = str(data.get("safetyCommand", data.get("safety_command", "")) or "")
+        abort_rounds = data.get("nonConvergenceAbortRounds", data.get("non_convergence_abort_rounds"))
         return cls(
             risk_tier=tier,
             skip_audit=skip_audit,
             max_fix_rounds=max_rounds,
+            severity_gate=bool(data.get("severityGate", data.get("severity_gate", True))),
+            non_convergence_abort_rounds=None if abort_rounds is None else int(abort_rounds),
             enable_auto_escalation=bool(data.get("enableAutoEscalation", data.get("enable_auto_escalation", True))),
             enable_quota_failover=bool(data.get("enableQuotaFailover", data.get("enable_quota_failover", True))),
             max_quota_failovers=max_failovers,
@@ -1735,6 +1736,7 @@ class FleetConfig:
     default_max_concurrent: int = field(default_factory=default_max_concurrent_jobs)
     machine_concurrency: dict[str, int] = field(default_factory=default_machine_concurrency)
     local_max_concurrent_override: int | None = None
+    allow_remote_spillover: bool = False
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> "FleetConfig":
@@ -1751,6 +1753,7 @@ class FleetConfig:
             merged_limits.update(normalize_machine_concurrency(raw_machine_limits))
         return cls(
             target_host=str(data.get("targetHost", data.get("target_host", "auto")) or "auto"),
+            allow_remote_spillover=data.get("allowRemoteSpillover", data.get("allow_remote_spillover")) is True,
             preferred_nodes=[str(n) for n in nodes] if isinstance(nodes, list) else [],
             git_hub_host=str(data.get("gitHubHost", data.get("git_hub_host", host_default)) or host_default),
             git_hub_base=str(data.get("gitHubBase", data.get("git_hub_base", base_default)) or base_default),

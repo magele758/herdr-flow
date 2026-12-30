@@ -50,7 +50,7 @@ from .formations import FormationOrchestrator
 from .ledger import Ledger, LedgerConflictError, LedgerError
 from .memory import SharedMemory, validate_board_dag
 from .qa_closeout import run_closeout, runner_family
-from .resources import ResourceManager
+from .resources import ResourceManager, canonical_verify_repo_key
 
 
 def _ledger() -> Ledger:
@@ -3317,7 +3317,7 @@ def cmd_compute(args: argparse.Namespace) -> int:
                     cwd_key=cwd_key,
                     result=verified,
                     ttl_secs=int(cfg.get("verify_cache_ttl_secs", 86400)),
-                    repo_path=repo,
+                    repo_path=canonical_verify_repo_key(repo),
                 )
         payload = result.to_dict()
         payload["cache_bypassed"] = bool(args.no_cache)
@@ -3343,7 +3343,8 @@ def cmd_compute(args: argparse.Namespace) -> int:
     if action == "clear-cache":
         repo = str(Path(args.repo).expanduser().resolve()) if args.repo else ""
         ledger = Ledger()
-        deleted = int(ledger.clear_verify_cache(repo_path=repo) or 0)
+        repo_key = canonical_verify_repo_key(repo) if repo else ""
+        deleted = int(ledger.clear_verify_cache(repo_path=repo_key) or 0)
         payload = {"deleted": deleted, "repo": repo, **ledger.verify_cache_stats()}
         _output(args, payload, f"cleared {deleted} verify_cache entries")
         return EXIT_OK
