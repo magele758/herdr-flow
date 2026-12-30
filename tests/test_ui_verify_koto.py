@@ -676,6 +676,64 @@ class AuditRegressionTests(unittest.TestCase):
             for path_str in mem.published_files:
                 self.assertFalse(Path(path_str).resolve().is_relative_to(victim.resolve()))
 
+    def test_telemetry_write_oserror_preserves_koto_confirm_blocked_under_warn(self):
+        run, _ = _fake_run(
+            status="blocked",
+            confirm_blocked=True,
+            reason="Fail-closed policy blocked Koto confirmation",
+            report={"overall": "BLOCKED", "status": "BLOCKED", "summary": "Denied pendingConfirm"},
+        )
+        policy = UiVerifyPolicy(mode="always", driver="koto", on_fail="warn", block_on="never")
+        real_write = ui_verify._write_private
+
+        def fail_telemetry_write(path: Path, content: str) -> None:
+            if path.name == "telemetry.json":
+                raise OSError("disk full")
+            real_write(path, content)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(ui_verify.koto_driver, "run_koto_capture", run), \
+                patch.object(ui_verify, "_write_private", side_effect=fail_telemetry_write):
+            result = ui_verify.run_ui_verification(policy, work_dir=tmp, run_dir=tmp, skip_review=True)
+        self.assertEqual(result.decision, "fail")
+        self.assertTrue(result.blocked)
+        self.assertTrue(any(f.get("category") == "koto_confirm_blocked" for f in result.blocking_p0))
+
+    def test_symlink_run_dir_rejected_for_custom_and_skydive_and_destination_nofollow(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as victim_raw:
+            victim = Path(victim_raw)
+            symlink_run_dir = Path(tmp) / "linked_run"
+            symlink_run_dir.symlink_to(victim)
+            for policy in (
+                UiVerifyPolicy(mode="always", record_command="echo should-not-run"),
+                UiVerifyPolicy(mode="always", driver="skydive", skydive_prompt="check"),
+            ):
+                with self.subTest(driver=policy.driver, cmd=policy.record_command):
+                    result = ui_verify.run_ui_verification(policy, work_dir=tmp, run_dir=symlink_run_dir, skip_review=True)
+                    self.assertEqual(result.status, "capture_error")
+                    self.assertIn("unsafe_output", result.capture.get("reason", ""))
+                    self.assertEqual(list(victim.iterdir()), [])
+
+            # Destination symlink telemetry.json inside a real scratch dir must be refused.
+            scratch = Path(tmp) / "scratch"
+            scratch.mkdir()
+            target_file = victim / "precious.txt"
+            target_file.write_text("untouched", encoding="utf-8")
+            (scratch / "telemetry.json").symlink_to(target_file)
+            with self.assertRaises(OSError):
+                ui_verify._write_private(scratch / "telemetry.json", "{}")
+            self.assertEqual(target_file.read_text(encoding="utf-8"), "untouched")
+
+    def test_skydive_prompt_allows_regular_relative_parent_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "prompt.txt").write_text("parent prompt content", encoding="utf-8")
+            sub = root / "src"
+            sub.mkdir()
+            policy = UiVerifyPolicy(mode="always", driver="skydive", skydive_prompt_file="../prompt.txt")
+            prompt, err = ui_verify._skydive_prompt(policy, str(sub))
+            self.assertEqual((prompt, err), ("parent prompt content", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

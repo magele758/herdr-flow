@@ -676,8 +676,11 @@ def _prepare_output_dir(output_dir: str | Path) -> Path:
 
 
 def _write_private(path: Path, content: str) -> None:
+    if path.is_symlink() or desktop_e2e.has_symlink_component(path):
+        raise OSError(f"Refusing to write through symlink path: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
     try:
         os.write(fd, content.encode("utf-8"))
     finally:
@@ -1943,12 +1946,10 @@ def _skydive_prompt(policy: UiVerifyPolicy, work_dir: str) -> tuple[str, str]:
     if not raw:
         return (policy.skydive_prompt or "").strip(), ""
     path = Path(raw).expanduser()
-    base = None
     if not path.is_absolute():
-        base = Path(work_dir).expanduser()
-        path = base / path
+        path = Path(work_dir).expanduser() / path
     try:
-        if desktop_e2e.has_symlink_component(path, base=base) or not path.is_file() or path.stat().st_size > 256 * 1024:
+        if desktop_e2e.has_symlink_component(path) or not path.is_file() or path.stat().st_size > 256 * 1024:
             return "", "missing_skydive_prompt_file"
         return path.read_text(encoding="utf-8", errors="replace").strip(), ""
     except OSError:
@@ -2145,8 +2146,16 @@ def _capture_koto(
             result.status = "capture_error"
             result.reason = "unsafe_output: symlink path rejected"
             return result
-        _write_private(telemetry_path, json.dumps(_redact_obj(result.telemetry), ensure_ascii=False))
-        result.telemetry_path = str(telemetry_path)
+        try:
+            _write_private(telemetry_path, json.dumps(_redact_obj(result.telemetry), ensure_ascii=False))
+            result.telemetry_path = str(telemetry_path)
+        except OSError as exc:
+            # Preserve in-memory telemetry (especially koto_confirm_blocked) even if writing fails.
+            result.output_tail = redact_text(f"{raw_reason} telemetry_write_failed: {exc}".strip())
+            result.status = "capture_error"
+            result.reason = "telemetry_write_failed"
+            result.partial = bool(result.keyframe_paths)
+            return result
         result.output_tail = redact_text(raw_reason)
         if raw_status == "skipped_unavailable":
             result.status, result.reason = "skipped_unavailable", redact_text(raw_reason or "koto_unavailable", limit=200)
@@ -2162,7 +2171,10 @@ def _capture_koto(
             result.status = "captured"
         return result
     except Exception as exc:
-        return _capture_internal_error(exc, out, mode_used="koto", runner_used="koto")
+        err_result = _capture_internal_error(exc, out, mode_used="koto", runner_used="koto")
+        if "result" in locals() and isinstance(result.telemetry, dict) and result.telemetry:
+            err_result.telemetry = dict(result.telemetry)
+        return err_result
 
 
 def capture_ui(
@@ -2182,6 +2194,14 @@ def capture_ui(
         if decision is None and (policy.mode == "off" or policy.enabled is False) and _env_mode() != "always":
             reason = "explicit_off" if policy.enabled is False and policy.mode != "off" else "disabled"
             return UiCaptureResult(status="not_run", reason=reason, mode_used="none")
+        if output_dir and desktop_e2e.has_symlink_component(Path(output_dir)):
+            return UiCaptureResult(
+                status="capture_error",
+                reason="unsafe_output: symlink path rejected",
+                mode_used=policy.driver or "none",
+                runner_used=policy.driver or "none",
+                output_dir=str(output_dir),
+            )
         if policy.video_path.strip():
             result = _capture_existing_video(policy, work_dir=work_dir, output_dir=output_dir, env=env)
         elif policy.driver == "skydive":
@@ -2558,7 +2578,7 @@ def _publish_ui_verify_into(
     if sheet is not None and sheet.stat().st_size <= _MAX_PUBLISH_BYTES:
         files.append(("ui_keyframe", sheet))
     telemetry_path = scratch / "telemetry.json"
-    telemetry_path.write_text(json.dumps(_redact_obj(capture.telemetry or {}), ensure_ascii=False), encoding="utf-8")
+    _write_private(telemetry_path, json.dumps(_redact_obj(capture.telemetry or {}), ensure_ascii=False))
     files.append(("ui_telemetry", telemetry_path))
 
     decision = review.decision if review.decision in ("pass", "fail", "inconclusive") else "inconclusive"
@@ -2583,7 +2603,7 @@ def _publish_ui_verify_into(
     review_path = scratch / "review.json"
     review_body = review.to_dict()
     review_body["verdict"]["decision"] = decision
-    review_path.write_text(json.dumps(review_body, ensure_ascii=False), encoding="utf-8")
+    _write_private(review_path, json.dumps(review_body, ensure_ascii=False))
     result_path = scratch / "result.json"
     result_body = {
         "schema_version": 1,
@@ -2602,7 +2622,7 @@ def _publish_ui_verify_into(
         "p0_count": len(p0),
         "p1_count": len(p1),
     }
-    result_path.write_text(json.dumps(result_body, ensure_ascii=False), encoding="utf-8")
+    _write_private(result_path, json.dumps(result_body, ensure_ascii=False))
     files.append(("ui_review", review_path))
     files.append(("ui_result", result_path))
 
@@ -2621,7 +2641,7 @@ def _publish_ui_verify_into(
             decision = "inconclusive"
         result_body["decision"] = decision
         result_body["video_dropped"] = video_dropped
-        result_path.write_text(json.dumps(result_body, ensure_ascii=False), encoding="utf-8")
+        _write_private(result_path, json.dumps(result_body, ensure_ascii=False))
         manifest = memory.publish_artifact(
             run_id, task_id, attempt_id,
             base_sha=base_sha, subject_sha=subject_sha, files=files,
@@ -2897,17 +2917,26 @@ def run_ui_verification(
             except OSError:
                 active_lock = None
     try:
-        try:
-            capture = capture_ui(
-                policy,
-                task,
-                work_dir=work_dir,
-                output_dir=output_dir,
-                subject_sha=subject_sha,
-                compute_pool=compute_pool,
+        if unsafe_output_dir:
+            capture = UiCaptureResult(
+                status="capture_error",
+                reason="unsafe_output: symlink path rejected",
+                mode_used=policy.driver or "none",
+                runner_used=policy.driver or "none",
+                output_dir=str(output_dir),
             )
-        except Exception as exc:
-            capture = UiCaptureResult(status="capture_error", reason="internal_error", output_tail=redact_text(str(exc)))
+        else:
+            try:
+                capture = capture_ui(
+                    policy,
+                    task,
+                    work_dir=work_dir,
+                    output_dir=output_dir,
+                    subject_sha=subject_sha,
+                    compute_pool=compute_pool,
+                )
+            except Exception as exc:
+                capture = UiCaptureResult(status="capture_error", reason="internal_error", output_tail=redact_text(str(exc)))
 
         review = ui_review.VlmReviewResult(decision="inconclusive", summary="")
         if capture.status == "captured" and not skip_review:
@@ -3184,6 +3213,10 @@ def _evaluate_existing(
     acceptance_criteria: list[str] | None = None,
     on_fail: str = "block",
 ) -> tuple[str, bool, str]:
+    # Precedence: an explicit same-SHA human waiver (`hflow ui-verify waive`)
+    # is the sole auditable override for closeout, including koto_confirm_blocked;
+    # automatic policy settings (on_fail=warn, block_on=never) never bypass
+    # koto_confirm_blocked.
     if verdict.auditor_runner == "human" and verdict.decision == "pass":
         if head_sha and verdict.subject_sha != head_sha:
             return "stale", True, "waived verdict does not match HEAD"

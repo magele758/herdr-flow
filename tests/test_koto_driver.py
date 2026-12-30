@@ -1231,6 +1231,122 @@ class KotoCaptureTests(unittest.TestCase):
             (1200.0, 20.0, 800.0, 600.0),
         )
 
+    def test_different_task_busy_poll_and_active_task_id_idle_do_not_skip_pending_confirm(self) -> None:
+        # 1. Busy poll for task-other before POST returns task-new must not poison observed_busy.
+        poll_other_seen = threading.Event()
+        polls = [0]
+
+        def delayed_task(_request: _Request) -> dict[str, Any]:
+            poll_other_seen.wait(1.0)
+            return {"state": "accepted", "taskId": "task-new"}
+
+        def status_other(_request: _Request) -> dict[str, Any]:
+            polls[0] += 1
+            if polls[0] == 1:
+                return {"state": "done", "lastSummary": "old"}
+            if polls[0] == 2:
+                poll_other_seen.set()
+                return {"state": "working", "taskId": "task-other"}
+            if polls[0] == 3:
+                return {"state": "done", "lastSummary": "old"}
+            return {"state": "working", "taskId": "task-new", "pendingConfirm": {"id": "c-other-busy"}}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = delayed_task
+        self.service.routes["GET", COMPUTER_USE + "status"] = status_other
+        result = self._capture(timeout_secs=4)
+        self.assertTrue(result["confirm_blocked"])
+        self._assert_report(result, "BLOCKED", "")
+
+        # 2. Matching activeTaskId with idle state must not settle a terminal POST prematurely.
+        task_started = threading.Event()
+        polls2 = [0]
+
+        def task_terminal(_request: _Request) -> dict[str, Any]:
+            task_started.set()
+            return {"state": "completed", "taskId": "task-act-idle", "summary": "Claimed done"}
+
+        def status_act_idle(_request: _Request) -> dict[str, Any]:
+            if not task_started.is_set():
+                return {"state": "idle"}
+            polls2[0] += 1
+            if polls2[0] == 1:
+                return {"state": "idle", "activeTaskId": "task-act-idle"}
+            return {"state": "working", "activeTaskId": "task-act-idle", "pendingConfirm": {"id": "c-act-idle"}}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = task_terminal
+        self.service.routes["GET", COMPUTER_USE + "status"] = status_act_idle
+        result2 = self._capture(timeout_secs=4)
+        self.assertTrue(result2["confirm_blocked"])
+        self._assert_report(result2, "BLOCKED", "")
+
+    def test_settled_post_pending_confirm_without_id_triggers_emergency_stop(self) -> None:
+        self.service.routes["POST", COMPUTER_USE + "task"] = {
+            "state": "completed",
+            "summary": "Claimed pass",
+            "pendingConfirm": {"reason": "Need user approval"},
+        }
+        result = self._capture(timeout_secs=4)
+        self.assertTrue(result["confirm_blocked"])
+        self._assert_report(result, "BLOCKED", "")
+        self.assertEqual(len(self.service.calls(method="POST", endpoint="emergency-stop")), 1)
+
+    def test_inflight_get_failure_and_timeout_preserve_native_last_error(self) -> None:
+        # 1. Terminal GET with success=false and lastError while POST is in flight survives a later idle PASS.
+        saw_failure = threading.Event()
+        polls = [0]
+
+        def delayed_accept(_request: _Request) -> dict[str, Any]:
+            saw_failure.wait(1.0)
+            return {"state": "accepted", "taskId": "task-mid"}
+
+        def status_mid(_request: _Request) -> dict[str, Any]:
+            polls[0] += 1
+            if polls[0] == 1:
+                return {"state": "idle"}
+            if polls[0] == 2:
+                saw_failure.set()
+                return {"state": "done", "taskId": "task-mid", "success": False, "lastError": "Midflight failure"}
+            return {"state": "idle", "lastSummary": '{"overall":"PASS","summary":"Idle masked pass"}'}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = delayed_accept
+        self.service.routes["GET", COMPUTER_USE + "status"] = status_mid
+        result = self._capture(timeout_secs=4)
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(result["report"]["overall"], "FAIL")
+        self.assertTrue(any("Midflight failure" in obs for obs in result["report"]["observations"]))
+
+        # 2. Timeout after POST returned lastError still preserves that lastError in observations.
+        task_started = threading.Event()
+
+        def task_err(_request: _Request) -> dict[str, Any]:
+            task_started.set()
+            return {"state": "completed", "taskId": "task-to-err", "lastError": "Late POST timeout error"}
+
+        def status_outage(_request: _Request) -> _Response | dict[str, Any]:
+            if not task_started.is_set():
+                return {"state": "idle"}
+            return _Response(503, {"error": "status outage"})
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = task_err
+        self.service.routes["GET", COMPUTER_USE + "status"] = status_outage
+        result2 = self._capture(timeout_secs=0.25)
+        self.assertEqual(result2["status"], "timeout")
+        self.assertEqual(result2["report"]["overall"], "FAIL")
+        self.assertTrue(any("Late POST timeout error" in obs for obs in result2["report"]["observations"]))
+
+    def test_compound_unknown_confirm_policy_messages_and_arrays_never_retry(self) -> None:
+        for body in (
+            {"error": "Unknown field confirmPolicy; maxTurns must be >= 1"},
+            {"errors": [{"message": "Unknown field confirmPolicy"}, {"message": "maxTurns must be >= 1"}]},
+        ):
+            with self.subTest(body=body):
+                with self.service._lock:
+                    self.service._requests.clear()
+                self.service.routes["POST", COMPUTER_USE + "task"] = _Response(422, body)
+                result = self._capture(max_turns=5)
+                self.assertEqual(result["status"], "capture_error")
+                self.assertEqual(len(self.service.calls(method="POST", endpoint="task")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

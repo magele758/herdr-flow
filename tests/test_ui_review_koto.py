@@ -443,6 +443,13 @@ class UiReviewKotoTests(unittest.TestCase):
         self.assertNotIn("suffix-secret-99", cleaned)
         self.assertNotIn("abc", cleaned)
 
+    def test_query_string_redaction_scrubs_full_value_containing_literal_backslash(self) -> None:
+        raw = r"GET https://a.test/app?session=abc\def-secret-99&ok=1"
+        cleaned = ui_review._redact_text(raw)
+        self.assertNotIn("abc", cleaned)
+        self.assertNotIn("def-secret-99", cleaned)
+        self.assertIn("session=<REDACTED_SECRET>", cleaned)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -382,7 +382,7 @@ _ABS_PATH_REDACT_RE = re.compile(
 )
 _WIN_PATH_REDACT_RE = re.compile(r"""(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s"'<>|,;:()]+""")
 _QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&](?:token|access_token|api_key|apikey|key|secret|auth|session|sig|signature|password)=)([^&#\s\"'<>\\]+)"
+    r"""(?i)([?&](?:token|access_token|api_key|apikey|key|secret|auth|session|sig|signature|password)=)((?:\\(?![\"'])|[^&#\s"'<>\\])+)"""
 )
 _SKYDRIVE_INLINE_SECRET_RE = re.compile(
     r"""(?i)\b((?:xsec_token|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|api[_-]?key|apiKey|client[_-]?secret|clientSecret|private[_-]?key|privateKey|token|password|passwd|secret)\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"'&,;]+)"""

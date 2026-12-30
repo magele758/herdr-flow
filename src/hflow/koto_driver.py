@@ -64,6 +64,20 @@ _UNKNOWN_CONFIRM_POLICY_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_ERR_PREFIX_RE = re.compile(
+    r"^(?:(?:bad\s+request|invalid\s+(?:request|payload|body|input|params?|parameters?)|"
+    r"validation\s+(?:error|failed)|unprocessable\s+entity|schema\s+error|request\s+body|body|payload)\s*[:\-]\s*)+",
+    re.IGNORECASE,
+)
+_EXPECTED_HINT_SUFFIX_RE = re.compile(
+    r"(?:,\s*expected\b.*|\s*\(\s*expected\b[^)]*\))\s*$",
+    re.IGNORECASE,
+)
+_ERROR_CODE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./:-]{1,48}$")
+_ERROR_METADATA_KEYS = frozenset({
+    "code", "status", "statuscode", "type", "title", "requestid", "traceid", "path", "timestamp", "ok", "success",
+})
+_ERROR_LIST_KEYS = ("errors", "details", "issues", "violations", "validationErrors", "validation_errors")
 _INACTIVE_STATES = {"inactive", "stopped", "off"}
 _BUSY_STATES = {
     "accepted", "queued", "pending", "running", "active", "in_progress", "processing", "started",
@@ -686,7 +700,7 @@ def _terminal_post_status_confirmed(
     state = _state(status)
     st_id = _task_id_from(status)
     if submitted_task_id:
-        if st_id == submitted_task_id:
+        if st_id == submitted_task_id and state in _TERMINAL_STATES:
             return True
         if observed_busy:
             return state == "idle" or state in _TERMINAL_STATES
@@ -708,28 +722,81 @@ def _remaining(deadline: float, maximum: float | None = None) -> float:
     return seconds if maximum is None else min(seconds, maximum)
 
 
-def _iter_error_strings(value: Any, depth: int = 0) -> Iterator[str]:
+def _is_sole_unknown_confirm_policy_text(message: str) -> bool:
+    cleaned = str(message or "").strip()
+    if not cleaned or "\n" in cleaned or ";" in cleaned:
+        return False
+    cleaned = _ERR_PREFIX_RE.sub("", cleaned).strip()
+    cleaned = _EXPECTED_HINT_SUFFIX_RE.sub("", cleaned).strip()
+    cleaned = cleaned.rstrip(". ").strip()
+    return bool(_UNKNOWN_CONFIRM_POLICY_RE.fullmatch(cleaned))
+
+
+def _is_sole_unknown_confirm_policy_entry(value: Any, depth: int = 0) -> bool:
     if depth > 6:
-        return
+        return False
     if isinstance(value, str):
-        yield value
-    elif isinstance(value, list):
-        for item in value[:40]:
-            yield from _iter_error_strings(item, depth + 1)
-    elif isinstance(value, dict):
-        for item in list(value.values())[:40]:
-            yield from _iter_error_strings(item, depth + 1)
+        return _is_sole_unknown_confirm_policy_text(value)
+    if isinstance(value, list):
+        if not value:
+            return False
+        return all(_is_sole_unknown_confirm_policy_entry(item, depth + 1) for item in value[:40])
+    if isinstance(value, dict):
+        for list_key in _ERROR_LIST_KEYS:
+            if list_key in value and isinstance(value[list_key], list):
+                items = value[list_key]
+                if not items:
+                    return False
+                if not all(_is_sole_unknown_confirm_policy_entry(item, depth + 1) for item in items[:40]):
+                    return False
+                # Ensure no top-level descriptive error contradicts or adds another failure.
+                for k, v in value.items():
+                    if k == list_key or re.sub(r"[^a-z0-9]", "", k.lower()) in _ERROR_METADATA_KEYS:
+                        continue
+                    if isinstance(v, str) and v.strip():
+                        if _ERROR_CODE_TOKEN_RE.fullmatch(v.strip()) or v.strip().lower() in {
+                            "validation error", "validation failed", "bad request", "invalid request",
+                        }:
+                            continue
+                        if not _is_sole_unknown_confirm_policy_text(v):
+                            return False
+                return True
+        matched_any = False
+        for k, v in list(value.items())[:40]:
+            norm_k = re.sub(r"[^a-z0-9]", "", k.lower())
+            if norm_k in _ERROR_METADATA_KEYS:
+                continue
+            if isinstance(v, str):
+                text = v.strip()
+                if not text:
+                    continue
+                if _is_sole_unknown_confirm_policy_text(text):
+                    matched_any = True
+                elif norm_k in {"field", "param", "parameter", "property", "key", "loc"} and text.lower().replace("_", "") == "confirmpolicy":
+                    continue
+                elif _ERROR_CODE_TOKEN_RE.fullmatch(text):
+                    continue
+                else:
+                    return False
+            elif isinstance(v, (dict, list)):
+                if not _is_sole_unknown_confirm_policy_entry(v, depth + 1):
+                    return False
+                matched_any = True
+        return matched_any
+    return False
 
 
 def _is_unknown_confirm_policy_error(exc: _KotoHTTPError) -> bool:
     if exc.code not in {400, 422}:
         return False
-    text = exc.body.decode("utf-8", errors="replace")
+    text = exc.body.decode("utf-8", errors="replace").strip()
+    if not text:
+        return False
     try:
         parsed = json.loads(text)
     except ValueError:
-        return bool(_UNKNOWN_CONFIRM_POLICY_RE.search(text))
-    return any(_UNKNOWN_CONFIRM_POLICY_RE.search(msg) for msg in _iter_error_strings(parsed))
+        return _is_sole_unknown_confirm_policy_text(text)
+    return _is_sole_unknown_confirm_policy_entry(parsed)
 
 
 def _submit_task(
@@ -796,13 +863,8 @@ def _cb_status_confirmed(
     ):
         return True
     state = _state(status)
-    st_id = _task_id_from(status)
     if state == "idle":
-        return (
-            observed_busy
-            or (bool(submitted_task_id) and st_id == submitted_task_id)
-            or _new_result(status, initial)
-        )
+        return observed_busy or _new_result(status, initial)
     return False
 
 
@@ -815,6 +877,7 @@ class _TaskOutcome:
     confirm_blocked: bool = False
     observed_busy: bool = False
     error_cleared: bool = False
+    recorded_failure: dict[str, Any] = field(default_factory=dict)
 
 
 def _start_session(
@@ -882,13 +945,34 @@ def _watch_task(
         daemon=True,
     ).start()
     latest: dict[str, Any] = {}
-    observed_busy = False
+    recorded_failure: dict[str, Any] = {}
+    busy_task_ids: set[str] = set()
+    observed_busy_idless = False
     error_cleared = False
     next_poll = 0.0
     task_result = None
     task_error = ""
     initial_task_id = _task_id_from(initial_status)
     submitted_task_id = ""
+
+    def _observed_busy_for_task() -> bool:
+        if submitted_task_id:
+            return (submitted_task_id in busy_task_ids) or observed_busy_idless
+        return observed_busy_idless or bool(busy_task_ids)
+
+    def _capture_failure(status: dict[str, Any]) -> None:
+        nonlocal recorded_failure
+        if _state(status) in _UNSUCCESSFUL_STATES or _has_explicit_failure_flag(status):
+            recorded_failure = dict(status)
+            return
+        st_id = _task_id_from(status)
+        is_distinct = bool(st_id) and st_id != initial_task_id
+        for key in ("lastError", "error"):
+            val = str(status.get(key) or "").strip()
+            if val and (val != str(initial_status.get(key) or "").strip() or is_distinct or error_cleared):
+                recorded_failure = dict(status)
+                return
+
     try:
         while time.monotonic() < deadline:
             if future.done() and task_result is None and not task_error:
@@ -897,6 +981,10 @@ def _watch_task(
                     submitted_task_id = _task_id_from(task_result)
                 except Exception as exc:
                     task_error = f"Koto task request failed: {_redact(str(exc))}"
+            if isinstance(task_result, dict):
+                has_task_pending, task_confirm_id = _pending_confirmation(task_result)
+                if has_task_pending:
+                    return deny(task_confirm_id)
             post_settled = future.done()
             task_done = _task_finished(task_result)
             cb_ready = report_ready()
@@ -926,6 +1014,11 @@ def _watch_task(
                         task_error = f"Koto task request failed: {_redact(str(exc))}"
                     post_settled = True
                     task_done = _task_finished(task_result)
+                    if isinstance(task_result, dict):
+                        has_task_pending, task_confirm_id = _pending_confirmation(task_result)
+                        if has_task_pending:
+                            return deny(task_confirm_id)
+                observed_busy = _observed_busy_for_task()
                 if task_error and time.monotonic() < deadline:
                     interrupted.set()
                     _try_request(request, "POST", "emergency-stop", payload={})
@@ -936,12 +1029,14 @@ def _watch_task(
                         task_error,
                         observed_busy=observed_busy,
                         error_cleared=error_cleared,
+                        recorded_failure=recorded_failure,
                     )
                 if status_ok and status:
                     matches_task = _status_matches_task(status, submitted_task_id, initial_task_id)
                     if matches_task:
                         if not str(status.get("lastError") or "").strip() and not str(status.get("error") or "").strip():
                             error_cleared = True
+                        _capture_failure(status)
                     if post_settled and _status_finished(
                         status,
                         initial_status,
@@ -954,10 +1049,18 @@ def _watch_task(
                             status,
                             observed_busy=observed_busy,
                             error_cleared=error_cleared,
+                            recorded_failure=recorded_failure,
                         )
                     if matches_task:
-                        observed_busy |= _status_is_busy(status)
-                        if _new_result(status, initial_status) and _state(status) not in _TERMINAL_STATES:
+                        if _status_is_busy(status):
+                            st_id = _task_id_from(status)
+                            if st_id:
+                                if st_id != initial_task_id:
+                                    busy_task_ids.add(st_id)
+                            else:
+                                observed_busy_idless = True
+                            observed_busy = _observed_busy_for_task()
+                        if _new_result(status, initial_status):
                             latest = status
                 if task_done and status_ok and _terminal_post_status_confirmed(
                     status,
@@ -971,6 +1074,7 @@ def _watch_task(
                         status or latest,
                         observed_busy=observed_busy,
                         error_cleared=error_cleared,
+                        recorded_failure=recorded_failure,
                     )
                 if cb_ready and post_settled and status_ok and _cb_status_confirmed(
                     status,
@@ -984,6 +1088,7 @@ def _watch_task(
                         status or latest,
                         observed_busy=observed_busy,
                         error_cleared=error_cleared,
+                        recorded_failure=recorded_failure,
                     )
             # A synchronous task or report callback can finish between status polls.
             time.sleep(max(0.0, min(0.05, next_poll - time.monotonic(), deadline - time.monotonic())))
@@ -994,8 +1099,9 @@ def _watch_task(
             latest,
             "timeout",
             "Koto timed out waiting for task completion",
-            observed_busy=observed_busy,
+            observed_busy=_observed_busy_for_task(),
             error_cleared=error_cleared,
+            recorded_failure=recorded_failure,
         )
     finally:
         interrupted.set()
@@ -1074,8 +1180,9 @@ def _native_error_text(outcome: _TaskOutcome, initial_status: dict[str, Any] | N
             val = str(outcome.task_result.get(key) or "").strip()
             if val:
                 return _redact(val)
-    src = outcome.status_result
-    if isinstance(src, dict):
+    for src in (outcome.status_result, outcome.recorded_failure):
+        if not isinstance(src, dict) or not src:
+            continue
         st_id = _task_id_from(src)
         is_distinct_task = bool(st_id) and st_id != initial_task_id
         for key in ("lastError", "error"):
@@ -1095,7 +1202,7 @@ def _native_error_text(outcome: _TaskOutcome, initial_status: dict[str, Any] | N
 
 
 def _verdict_fallback(outcome: _TaskOutcome, initial_status: dict[str, Any] | None = None) -> str:
-    states = {_state(outcome.task_result), _state(outcome.status_result)}
+    states = {_state(outcome.task_result), _state(outcome.status_result), _state(outcome.recorded_failure)}
     if outcome.confirm_blocked:
         return "BLOCKED"
     if outcome.status in {"timeout", "capture_error"}:
@@ -1104,7 +1211,11 @@ def _verdict_fallback(outcome: _TaskOutcome, initial_status: dict[str, Any] | No
         return "BLOCKED"
     if states & _FAILED_STATES:
         return "FAIL"
-    if _has_explicit_failure_flag(outcome.task_result) or _has_explicit_failure_flag(outcome.status_result):
+    if (
+        _has_explicit_failure_flag(outcome.task_result)
+        or _has_explicit_failure_flag(outcome.status_result)
+        or _has_explicit_failure_flag(outcome.recorded_failure)
+    ):
         return "FAIL"
     if _native_error_text(outcome, initial_status):
         return "FAIL"
@@ -1140,14 +1251,18 @@ def _resolve_report(
 ) -> dict[str, Any]:
     fallback = _verdict_fallback(outcome, initial_status)
     native_error = _native_error_text(outcome, initial_status)
-    states = {_state(outcome.task_result), _state(outcome.status_result)}
+    states = {_state(outcome.task_result), _state(outcome.status_result), _state(outcome.recorded_failure)}
     unsuccessful = (
         bool(states & _UNSUCCESSFUL_STATES)
         or _has_explicit_failure_flag(outcome.task_result)
         or _has_explicit_failure_flag(outcome.status_result)
+        or _has_explicit_failure_flag(outcome.recorded_failure)
     )
     if outcome.confirm_blocked or outcome.status in {"timeout", "capture_error"}:
-        return normalize_agent_report({"summary": outcome.reason}, fallback_status=fallback)
+        report = normalize_agent_report({"summary": outcome.reason}, fallback_status=fallback)
+        if native_error:
+            return _apply_native_failure(report, fallback=fallback, unsuccessful=True, native_error=native_error)
+        return report
     if callback:
         report = normalize_agent_report(_compact_value(callback), fallback_status=fallback)
         return _apply_native_failure(report, fallback=fallback, unsuccessful=unsuccessful, native_error=native_error)
