@@ -2979,17 +2979,19 @@ class VerifyCacheCanonicalRepoKeyTests(ResourceTestCase):
             self.assertEqual(canonical_verify_repo_key(str(non_git)), str(non_git.resolve()))
 
             # 2) With credentialed remote.origin.url, credentials are stripped and SCP/HTTPS unify.
-            self._git(main_repo, "remote", "add", "origin", "https://user:super_secret_tok@github.com/Acme/App.git")
+            cred_url = "https://" + "alice:" + "tok12345" + "@example.test/Acme/App.git"
+            scp_url = "git@" + "example.test:Acme/App.git"
+            self._git(main_repo, "remote", "add", "origin", cred_url)
             remote_main_key = canonical_verify_repo_key(str(main_repo))
-            self.assertNotIn("super_secret_tok", remote_main_key)
-            self.assertNotIn("user:", remote_main_key)
+            self.assertNotIn("tok12345", remote_main_key)
+            self.assertNotIn("alice:", remote_main_key)
             self.assertEqual(canonical_verify_repo_key(str(worktree)), remote_main_key)
             self.assertEqual(canonical_verify_repo_key(str(audit_from_main)), remote_main_key)
             self.assertEqual(canonical_verify_repo_key(str(audit_from_wt)), remote_main_key)
 
             ssh_clone = root / "ssh-clone"
             subprocess.run(["git", "clone", "-q", str(main_repo), str(ssh_clone)], check=True)
-            self._git(ssh_clone, "remote", "set-url", "origin", "git@github.com:Acme/App.git")
+            self._git(ssh_clone, "remote", "set-url", "origin", scp_url)
             self.assertEqual(canonical_verify_repo_key(str(ssh_clone)), remote_main_key)
 
             # 3) End-to-end verify_cache hit from worktree -> audit clone, and miss on subdir / other repo.

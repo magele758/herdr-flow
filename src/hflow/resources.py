@@ -2295,6 +2295,11 @@ class ResourceManager:
         check_now = time.time() if now is None else float(now)
 
         def _is_model_scoped(health_row: RunnerHealth) -> bool:
+            # Explicit `cli:model` keys (e.g. canary or single-model backoff) are model-scoped
+            # and must not poison sibling models or fallback slots in the same quota bucket.
+            row_id = str(getattr(health_row, "runner_id", "") or "").strip()
+            if ":" in row_id:
+                return True
             reason_text = str(getattr(health_row, "reason", "") or "")
             matched = detect_quota_exhausted(reason_text)
             return is_model_capacity_error(matched if matched is not None else reason_text)
