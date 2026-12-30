@@ -385,10 +385,10 @@ _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:token|access_token|api_key|apikey|key|secret|auth|session|sig|signature|password)=)([^&#\s\"'<>]+)"
 )
 _SKYDRIVE_INLINE_SECRET_RE = re.compile(
-    r"(?i)\b((?:xsec_token|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|api[_-]?key|apiKey|client[_-]?secret|clientSecret|private[_-]?key|privateKey|token|password|passwd|secret)\s*[=:]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s\"'&,;]+)"
+    r"""(?i)\b((?:xsec_token|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|api[_-]?key|apiKey|client[_-]?secret|clientSecret|private[_-]?key|privateKey|token|password|passwd|secret)\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"'&,;]+)"""
 )
 _JSON_CREDENTIAL_RE = re.compile(
-    r"""(?i)(["'])(xsec_token|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|api[_-]?key|apiKey|client[_-]?secret|clientSecret|private[_-]?key|privateKey|token|password|passwd|secret|authorization|cookie|set-cookie)\1(\s*:\s*)(["'])([^"']*)\4"""
+    r"""(?i)(["'])(xsec_token|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|api[_-]?key|apiKey|client[_-]?secret|clientSecret|private[_-]?key|privateKey|token|password|passwd|secret|authorization|cookie|set-cookie)\1(\s*:\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
 )
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", re.IGNORECASE)
 _AGY_ERROR_RE = re.compile(r"AGY_ERROR:\s*(\{.*\})")
@@ -414,7 +414,10 @@ def _redact_text(text: str, *, max_chars: int = 500) -> str:
     out = _WEBHOOK_RE.sub("<REDACTED_URL>", out)
     out = _CRED_URL_RE.sub("<REDACTED_URL>", out)
     out = _QUERY_SECRET_RE.sub(r"\1<REDACTED_SECRET>", out)
-    out = _JSON_CREDENTIAL_RE.sub(r"\1\2\1\3\4<REDACTED_SECRET>\4", out)
+    out = _JSON_CREDENTIAL_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}{m.group(4)[0]}<REDACTED_SECRET>{m.group(4)[0]}",
+        out,
+    )
     out = _HEADER_SECRET_RE.sub(r"\1<REDACTED_SECRET>", out)
     out = _BEARER_RE.sub("Bearer <REDACTED_SECRET>", out)
     out = _SECRET_TOKEN_RE.sub("<REDACTED_SECRET>", out)

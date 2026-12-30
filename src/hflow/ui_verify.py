@@ -92,10 +92,10 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _FORBIDDEN_SCHEMES = frozenset({"javascript", "file", "data", "vbscript"})
 _BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._\-+/=]+", re.IGNORECASE)
 _SECRET_KV_RE = re.compile(
-    r"""(?i)\b(xsec_token|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|api[_-]?key|apiKey|client[_-]?secret|clientSecret|private[_-]?key|privateKey|token|key|secret|password|passwd)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s"',;&]+)"""
+    r"""(?i)\b(xsec_token|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|api[_-]?key|apiKey|client[_-]?secret|clientSecret|private[_-]?key|privateKey|token|key|secret|password|passwd)\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;&]+)"""
 )
 _JSON_SECRET_KV_RE = re.compile(
-    r"""(?i)(["'])(xsec_token|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|api[_-]?key|apiKey|client[_-]?secret|clientSecret|private[_-]?key|privateKey|token|secret|password|passwd|authorization|cookie|set-cookie)\1(\s*:\s*)(["'])([^"']*)\4"""
+    r"""(?i)(["'])(xsec_token|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|api[_-]?key|apiKey|client[_-]?secret|clientSecret|private[_-]?key|privateKey|token|secret|password|passwd|authorization|cookie|set-cookie)\1(\s*:\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
 )
 _SENSITIVE_OBJ_KEYS = frozenset({
     "authorization",
@@ -195,7 +195,10 @@ def redact_text(text: str, *, limit: int = _OUTPUT_TAIL_LIMIT) -> str:
     if not text:
         return ""
     out = _BEARER_RE.sub("Bearer <REDACTED>", text)
-    out = _JSON_SECRET_KV_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}{m.group(4)}<REDACTED>{m.group(4)}", out)
+    out = _JSON_SECRET_KV_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}{m.group(4)[0]}<REDACTED>{m.group(4)[0]}",
+        out,
+    )
     out = _SECRET_KV_RE.sub(lambda match: f"{match.group(1)}=<REDACTED>", out)
     home = str(Path.home())
     if home and home not in ("/", "") and home in out:
@@ -2068,6 +2071,14 @@ def _capture_koto(
     output_dir: str | Path,
     env: dict[str, str] | None = None,
 ) -> UiCaptureResult:
+    if output_dir and desktop_e2e.has_symlink_component(Path(output_dir)):
+        return UiCaptureResult(
+            status="capture_error",
+            reason="unsafe_output: symlink path rejected",
+            mode_used="koto",
+            runner_used="koto",
+            output_dir=str(output_dir),
+        )
     out = _prepare_output_dir(output_dir)
     try:
         result = _with_output_dir(UiCaptureResult(mode_used="koto", runner_used="koto"), out)
@@ -2090,9 +2101,18 @@ def _capture_koto(
             work_dir=work_dir,
         )
         raw_status = str(raw.get("status") or "capture_error")
+        raw_reason = str(raw.get("reason") or "")
+        result.duration_ms = int(raw.get("duration_ms") or 0)
+        if (
+            (raw_status == "capture_error" and ("unsafe_output" in raw_reason.lower() or "symlink" in raw_reason.lower()))
+            or desktop_e2e.has_symlink_component(out)
+        ):
+            result.output_tail = redact_text(raw_reason)
+            result.status = "capture_error"
+            result.reason = redact_text(raw_reason or "unsafe_output: symlink path rejected", limit=200)
+            return result
         report = raw.get("report") if isinstance(raw.get("report"), dict) else {}
         logs = raw.get("server_logs") if isinstance(raw.get("server_logs"), list) else []
-        result.duration_ms = int(raw.get("duration_ms") or 0)
         result.telemetry = {
             "driver": "koto",
             "koto_status": raw_status,
@@ -2121,16 +2141,20 @@ def _capture_koto(
                 displays_by_frame.get(path) for path in result.keyframe_paths
             ]
         telemetry_path = out / "telemetry.json"
+        if desktop_e2e.has_symlink_component(telemetry_path, base=out):
+            result.status = "capture_error"
+            result.reason = "unsafe_output: symlink path rejected"
+            return result
         _write_private(telemetry_path, json.dumps(_redact_obj(result.telemetry), ensure_ascii=False))
         result.telemetry_path = str(telemetry_path)
-        result.output_tail = redact_text(str(raw.get("reason") or ""))
+        result.output_tail = redact_text(raw_reason)
         if raw_status == "skipped_unavailable":
-            result.status, result.reason = "skipped_unavailable", redact_text(str(raw.get("reason") or "koto_unavailable"), limit=200)
+            result.status, result.reason = "skipped_unavailable", redact_text(raw_reason or "koto_unavailable", limit=200)
         elif raw_status == "timeout":
             result.status, result.reason = "capture_error", "timeout"
             result.partial = bool(result.keyframe_paths)
         elif raw_status == "capture_error":
-            result.status, result.reason = "capture_error", redact_text(str(raw.get("reason") or "koto_failed"), limit=200)
+            result.status, result.reason = "capture_error", redact_text(raw_reason or "koto_failed", limit=200)
             result.partial = bool(result.keyframe_paths)
         elif not result.keyframe_paths:
             result.status, result.reason = "capture_error", "no_media"
@@ -2238,12 +2262,15 @@ def _skydive_summary(telemetry: dict[str, Any]) -> dict[str, Any]:
             "server_log_errors": _server_log_error_count(telemetry),
         }
     if driver == "koto":
-        return {
+        summary: dict[str, Any] = {
             "driver": "koto",
             "koto_status": str(telemetry.get("koto_status") or ""),
             "agent_status": str(telemetry.get("agent_status") or ""),
             "server_log_errors": _server_log_error_count(telemetry),
         }
+        if telemetry.get("koto_confirm_blocked") is True:
+            summary["koto_confirm_blocked"] = True
+        return summary
     return {}
 
 
@@ -2337,7 +2364,14 @@ def _promote_telemetry(capture: UiCaptureResult, policy: UiVerifyPolicy) -> tupl
                 "source": "server_logs",
             })
     elif telemetry.get("driver") == "koto":
-        if _koto_report_failed(telemetry):
+        if telemetry.get("koto_confirm_blocked") is True:
+            blocking.append({
+                "severity": "P0",
+                "category": "koto_confirm_blocked",
+                "summary": "Koto fail-closed policy blocked a confirmation prompt",
+                "source": "agent_report",
+            })
+        elif _koto_report_failed(telemetry):
             blocking.append({
                 "severity": "P0",
                 "category": "koto_report_failed",
@@ -2613,9 +2647,19 @@ def _publish_ui_verify_into(
     return {"manifest_id": manifest_id, "verdict_id": verdict.verdict_id, "verdict": verdict}
 
 
-def _should_block(policy: UiVerifyPolicy, decision: str, p0: int, p1: int, capture_status: str) -> bool:
+def _should_block(
+    policy: UiVerifyPolicy,
+    decision: str,
+    p0: int,
+    p1: int,
+    capture_status: str,
+    *,
+    force_block: bool = False,
+) -> bool:
     if decision == "not_run" or capture_status == "not_run":
         return False
+    if force_block:
+        return True
     if policy.on_fail == "warn":
         return False
     hit = False
@@ -2886,9 +2930,10 @@ def run_ui_verification(
 
         # Hard fail-closed floor: a Koto run blocked for confirmation must NEVER pass the UI gate.
         tel = capture.telemetry if isinstance(capture.telemetry, dict) else {}
-        if tel.get("driver") == "koto" and tel.get("koto_confirm_blocked") is True:
+        koto_confirm_blocked = tel.get("driver") == "koto" and tel.get("koto_confirm_blocked") is True
+        if koto_confirm_blocked:
             if not any(
-                isinstance(item, dict) and str(item.get("category") or "") in {"koto_confirm_blocked", "koto_report_failed"}
+                isinstance(item, dict) and str(item.get("category") or "") == "koto_confirm_blocked"
                 for item in review.blocking_p0
             ):
                 report_obj = tel.get("agent_report") if isinstance(tel.get("agent_report"), dict) else {}
@@ -2926,7 +2971,7 @@ def run_ui_verification(
             status = capture.status or "capture_error"
         p0 = len(review.blocking_p0)
         p1 = len(review.advisory_p1)
-        blocked = _should_block(policy, decision, p0, p1, capture.status)
+        blocked = _should_block(policy, decision, p0, p1, capture.status, force_block=koto_confirm_blocked)
         manifest_id = ""
         verdict_id = ""
         summary = review.summary or capture.reason or task.reason
@@ -3108,6 +3153,17 @@ def _verdict_criteria(verdict: AuditVerdict) -> list[dict[str, Any]]:
     return rows
 
 
+def _verdict_has_koto_confirm_block(verdict: AuditVerdict) -> bool:
+    for finding in verdict.findings or []:
+        if not isinstance(finding, dict):
+            continue
+        if str(finding.get("category") or "") == "koto_confirm_blocked":
+            return True
+        if finding.get("type") == UI_TELEMETRY_SUMMARY_TYPE and finding.get("koto_confirm_blocked") is True:
+            return True
+    return False
+
+
 def _evaluate_existing(
     verdict: AuditVerdict,
     *,
@@ -3122,6 +3178,8 @@ def _evaluate_existing(
         return "pass", False, "waived"
     if head_sha and verdict.subject_sha != head_sha:
         return "stale", True, "subject_sha does not match HEAD"
+    if _verdict_has_koto_confirm_block(verdict):
+        return "blocked", True, "Koto fail-closed policy blocked a confirmation prompt"
     p0, p1 = _finding_counts(verdict)
     decision = verdict.decision or ("pass" if verdict.passed else "fail")
     criteria_unmet = bool(acceptance_criteria) and not ui_review.configured_criteria_satisfied(

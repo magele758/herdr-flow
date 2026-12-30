@@ -23,6 +23,7 @@ from typing import Any, Callable, Iterator, Mapping
 from urllib.parse import parse_qs
 
 DEFAULT_REPORT_FILENAME = "desktop-report.json"
+DEFAULT_DESKTOP_LOCK_PATH = Path("/tmp/hflow-desktop-e2e.lock")
 
 _K_CG_WINDOW_LIST_ON_SCREEN_ONLY = 1
 _K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS = 16
@@ -53,11 +54,11 @@ _SECRET_KEY_PATTERN = (
     r"token|password|passwd|secret|authorization|cookie|set-cookie"
 )
 _JSON_SECRET_RE = re.compile(
-    rf"""(["'])({_SECRET_KEY_PATTERN})\1(\s*:\s*)(["'])([^"']*)\4""",
+    rf"""(["'])({_SECRET_KEY_PATTERN})\1(\s*:\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')""",
     re.I,
 )
 _SECRET_RE = re.compile(
-    rf"""(?i)\b({_SECRET_KEY_PATTERN})\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|([^\s&"',;]+))"""
+    rf"""(?i)\b({_SECRET_KEY_PATTERN})\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|([^\s&"',;]+))"""
 )
 _ERROR_RE = re.compile(r"(?:\bERROR\b|\bFATAL\b|\bException\b|\bTraceback\b|\b5\d\d\b)", re.I)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", re.IGNORECASE)
@@ -96,7 +97,10 @@ def _is_sensitive_key(key: str) -> bool:
 
 def _redact(text: str) -> str:
     text = _BEARER_RE.sub("Bearer <REDACTED>", str(text or ""))
-    text = _JSON_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}{m.group(4)}<REDACTED>{m.group(4)}", text)
+    text = _JSON_SECRET_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}{m.group(4)[0]}<REDACTED>{m.group(4)[0]}",
+        text,
+    )
     return _SECRET_RE.sub(lambda m: f"{m.group(1)}=<REDACTED>", text)
 
 
@@ -325,6 +329,7 @@ def start_report_server(
     form_id: str = "desktop-report-form",
     success_message: str = "Report submitted successfully. You may end this task now.",
     thread_name: str = "hflow-desktop-report",
+    report_server_cls: type[ReportServer] = ReportServer,
 ) -> ReportServer:
     output = Path(out_dir)
     output.mkdir(parents=True, exist_ok=True)
@@ -429,7 +434,7 @@ def start_report_server(
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, name=thread_name, daemon=True)
     thread.start()
-    return ReportServer(server, thread, output, str(run_id), event, report_filename=report_filename)
+    return report_server_cls(server, thread, output, str(run_id), event, report_filename=report_filename)
 
 
 class _CGPoint(ctypes.Structure):
@@ -871,14 +876,35 @@ def _desktop_lock(path: Path) -> Iterator[bool]:
 _SYSTEM_SYMLINK_DIRS = frozenset({"/tmp", "/var", "/etc"})
 
 
+def _walk_symlink_components(path: Path) -> bool:
+    """Return True if any path component from root to ``path`` is a non-system symlink."""
+    raw = Path(path)
+    if not raw.is_absolute():
+        raw = Path.cwd() / raw
+    parts = raw.parts
+    if not parts:
+        return False
+    cur = Path(parts[0])
+    for part in parts[1:]:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        try:
+            if cur.is_symlink() and str(cur) not in _SYSTEM_SYMLINK_DIRS:
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def has_symlink_component(path: Path, *, base: Path | None = None) -> bool:
-    """Return True if ``path`` or any ancestor directory (bounded by ``base`` if given) is a symlink."""
+    """Return True if ``path`` or any ancestor directory (including above ``base``) is a symlink."""
     candidate = Path(path)
     if base is not None:
         anchor = Path(base)
+        if _walk_symlink_components(anchor) or _walk_symlink_components(candidate):
+            return True
         try:
-            if anchor.is_symlink():
-                return True
             rel = candidate.relative_to(anchor)
         except (OSError, ValueError):
             return True
@@ -886,7 +912,7 @@ def has_symlink_component(path: Path, *, base: Path | None = None) -> bool:
         for part in rel.parts:
             cur = cur / part
             try:
-                if cur.is_symlink():
+                if cur.is_symlink() and str(cur) not in _SYSTEM_SYMLINK_DIRS:
                     return True
             except OSError:
                 return True
@@ -894,17 +920,7 @@ def has_symlink_component(path: Path, *, base: Path | None = None) -> bool:
             return not candidate.resolve().is_relative_to(anchor.resolve())
         except OSError:
             return True
-    cur = candidate
-    while True:
-        try:
-            if cur.is_symlink() and str(cur) not in _SYSTEM_SYMLINK_DIRS:
-                return True
-        except OSError:
-            return True
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-    return False
+    return _walk_symlink_components(candidate)
 
 
 def purge_stale_keyframes(frames_dir: Path, *, base_dir: Path | None = None) -> None:
@@ -1165,6 +1181,7 @@ def extract_structured_report(
 
 
 __all__ = [
+    "DEFAULT_DESKTOP_LOCK_PATH",
     "DEFAULT_REPORT_FILENAME",
     "ReportServer",
     "ServerLogCollector",

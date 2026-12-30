@@ -6,20 +6,24 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from functools import partial
 import http.client
+import io
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import tempfile
 import threading
 import time
 from typing import Any, Callable, Iterator
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 from .contracts import DEFAULT_KOTO_URL, ENV_HFLOW_KOTO_URL, KOTO_CONFIRM_POLICIES, normalize_koto_confirm_policy
 from .desktop_e2e import (
+    DEFAULT_DESKTOP_LOCK_PATH,
     ServerLogCollector,
     _atomic_json,
     _default_capture_screen,
@@ -38,7 +42,7 @@ from .desktop_e2e import (
     start_report_server,
 )
 
-DEFAULT_LOCK_PATH = Path("/tmp/hflow-koto-desktop.lock")
+DEFAULT_LOCK_PATH = DEFAULT_DESKTOP_LOCK_PATH
 REPORT_FILENAME = "koto-report.json"
 _LOOPBACK_AUTHORITY = re.compile(r"(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]+))?", re.I | re.ASCII)
 _API = "/api/computer-use/"
@@ -47,8 +51,15 @@ _READ_CHUNK_BYTES = 65536
 _POLL_REQUEST_TIMEOUT = 1.0
 _CLEANUP_TIMEOUT = 1.0
 _UNKNOWN_CONFIRM_POLICY_RE = re.compile(
-    r"(?:unknown|unrecognized|unexpected|unsupported|extraneous|extra)\s+(?:field|property|parameter|key)[^\n]{0,40}\bconfirm[_]?policy\b"
-    r"|\bconfirm[_]?policy\b[^\n]{0,40}(?:is\s+not\s+(?:supported|allowed|recognized)|unknown\s+field|unexpected\s+field|unrecognized\s+field)",
+    r"(?:"
+    r"(?:unknown|unrecognized|unexpected|unsupported|extraneous|extra)\s+"
+    r"(?:field|property|parameter|key)\s*(?:[:=]\s*)?[`\"']?confirm[_]?policy[`\"']?(?![A-Za-z0-9_])"
+    r"|"
+    r"(?<![A-Za-z0-9_])[`\"']?confirm[_]?policy[`\"']?\s*(?::\s*|\s+is\s+(?:an?\s+)?)?"
+    r"(?:unknown|unrecognized|unexpected|extraneous|extra)\s+(?:field|property|parameter|key)\b"
+    r"|"
+    r"(?<![A-Za-z0-9_])[`\"']?confirm[_]?policy[`\"']?\s+field\s+is\s+not\s+(?:supported|allowed|recognized)\b"
+    r")",
     re.IGNORECASE,
 )
 _INACTIVE_STATES = {"inactive", "stopped", "off"}
@@ -116,6 +127,208 @@ class _KotoHTTPError(OSError):
         self.body = body
 
 
+class _DeadlineRawIO(io.RawIOBase):
+    """RawIO adapter enforcing a total wall-clock deadline on every socket read."""
+
+    def __init__(self, owner: _DeadlineSocket, sock: Any, deadline: float) -> None:
+        self._owner = owner
+        self._sock = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        if self.closed:
+            raise ValueError("I/O operation on closed file")
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Koto HTTP response exceeded wall-clock deadline")
+        self._sock.settimeout(remaining)
+        n = self._sock.recv_into(b)
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("Koto HTTP response exceeded wall-clock deadline")
+        return n
+
+    def close(self) -> None:
+        if not self.closed:
+            super().close()
+            self._owner._decref()
+
+
+class _DeadlineSocket:
+    """Socket wrapper pinning wall-clock deadlines across headers, chunked framing, and body."""
+
+    def __init__(self, sock: Any, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+        self._io_refs = 0
+        self._closed = False
+
+    def _remaining(self) -> float:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Koto HTTP request exceeded wall-clock deadline")
+        return remaining
+
+    def settimeout(self, value: float | None) -> None:
+        remaining = self._remaining()
+        effective = remaining if value is None else min(float(value), remaining)
+        self._sock.settimeout(max(0.001, effective))
+
+    def sendall(self, data: Any, flags: int = 0) -> None:
+        self._sock.settimeout(self._remaining())
+        self._sock.sendall(data, flags)
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("Koto HTTP request exceeded wall-clock deadline")
+
+    def makefile(self, mode: str = "r", buffering: int | None = None, *_args: Any, **_kwargs: Any) -> Any:
+        if "b" not in mode or "w" in mode:
+            return self._sock.makefile(mode, buffering)
+        self._io_refs += 1
+        raw = _DeadlineRawIO(self, self._sock, self._deadline)
+        buf = io.DEFAULT_BUFFER_SIZE if (buffering is None or buffering < 0) else buffering
+        if buf == 0:
+            return raw
+        return io.BufferedReader(raw, buffer_size=buf)
+
+    def _decref(self) -> None:
+        self._io_refs = max(0, self._io_refs - 1)
+        if self._closed and self._io_refs == 0:
+            self._sock.close()
+
+    def close(self) -> None:
+        self._closed = True
+        if self._io_refs == 0:
+            self._sock.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
+
+
+def _resolve_loopback_addrs(host: str, port: int) -> list[tuple[int, int, int, str, Any]]:
+    bare_host = host.strip("[]")
+    infos = socket.getaddrinfo(bare_host, port, type=socket.SOCK_STREAM)
+    if not infos:
+        raise ValueError(f"Koto host did not resolve: {host}")
+    verified: list[tuple[int, int, int, str, Any]] = []
+    for family, socktype, proto, canonname, sockaddr in infos:
+        ip_raw = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_raw)
+        except ValueError as exc:
+            raise ValueError(f"Koto host resolved to invalid IP address: {ip_raw}") from exc
+        if not ip_obj.is_loopback:
+            raise ValueError(f"Koto host {host!r} resolved to non-loopback address: {ip_raw}")
+        verified.append((family, socktype, proto, canonname, sockaddr))
+    return verified
+
+
+def _connect_loopback(
+    host: str,
+    port: int,
+    *,
+    timeout: Any,
+    deadline: float,
+    source_address: tuple[str, int] | None = None,
+) -> Any:
+    verified = _resolve_loopback_addrs(host, port)
+    last_err: OSError | None = None
+    for family, socktype, proto, _canonname, sockaddr in verified:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Koto HTTP connection exceeded wall-clock deadline")
+        sock = socket.socket(family, socktype, proto)
+        try:
+            effective = remaining if timeout in (None, socket._GLOBAL_DEFAULT_TIMEOUT) else min(float(timeout), remaining)
+            sock.settimeout(max(0.001, effective))
+            if source_address is not None:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            if time.monotonic() > deadline:
+                sock.close()
+                raise TimeoutError("Koto HTTP connection exceeded wall-clock deadline")
+            return sock
+        except OSError as exc:
+            last_err = exc
+            sock.close()
+            if isinstance(exc, TimeoutError):
+                raise
+    if last_err is not None:
+        raise last_err
+    raise OSError(f"Failed to connect to Koto host: {host}")
+
+
+class _LoopbackHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args: Any, deadline: float, **kwargs: Any) -> None:
+        self._deadline = deadline
+        super().__init__(*args, **kwargs)
+
+    def connect(self) -> None:
+        raw_sock = _connect_loopback(
+            self.host,
+            self.port,
+            timeout=self.timeout,
+            deadline=self._deadline,
+            source_address=self.source_address,
+        )
+        self.sock = _DeadlineSocket(raw_sock, self._deadline)
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _LoopbackHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args: Any, deadline: float, **kwargs: Any) -> None:
+        self._deadline = deadline
+        super().__init__(*args, **kwargs)
+
+    def connect(self) -> None:
+        raw_sock = _connect_loopback(
+            self.host,
+            self.port,
+            timeout=self.timeout,
+            deadline=self._deadline,
+            source_address=self.source_address,
+        )
+        server_hostname = self.host
+        if self._tunnel_host:
+            self.sock = _DeadlineSocket(raw_sock, self._deadline)
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raw_sock.close()
+            raise TimeoutError("Koto HTTPS handshake exceeded wall-clock deadline")
+        raw_sock.settimeout(remaining)
+        try:
+            tls_sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
+        except Exception:
+            raw_sock.close()
+            raise
+        if time.monotonic() > self._deadline:
+            tls_sock.close()
+            raise TimeoutError("Koto HTTPS handshake exceeded wall-clock deadline")
+        self.sock = _DeadlineSocket(tls_sock, self._deadline)
+
+
+class _LoopbackHTTPHandler(HTTPHandler):
+    def __init__(self, deadline: float) -> None:
+        super().__init__()
+        self._deadline = deadline
+
+    def http_open(self, req: Request) -> Any:
+        return self.do_open(partial(_LoopbackHTTPConnection, deadline=self._deadline), req)
+
+
+class _LoopbackHTTPSHandler(HTTPSHandler):
+    def __init__(self, deadline: float) -> None:
+        super().__init__()
+        self._deadline = deadline
+
+    def https_open(self, req: Request) -> Any:
+        return self.do_open(partial(_LoopbackHTTPSConnection, deadline=self._deadline), req)
+
+
 def _read_bounded_with_deadline(response: Any, deadline: float, max_bytes: int) -> bytes:
     """Read up to ``max_bytes`` from an HTTP response while enforcing a strict wall-clock deadline."""
     chunks: list[bytes] = []
@@ -137,12 +350,12 @@ def _read_bounded_with_deadline(response: Any, deadline: float, max_bytes: int) 
                 pass
         to_read = min(_READ_CHUNK_BYTES, max_bytes - total)
         chunk = read_fn(to_read)
+        if time.monotonic() > deadline:
+            raise TimeoutError("Koto HTTP response exceeded wall-clock deadline")
         if not chunk:
             break
         chunks.append(chunk)
         total += len(chunk)
-        if time.monotonic() > deadline:
-            raise TimeoutError("Koto HTTP response exceeded wall-clock deadline")
     return b"".join(chunks)
 
 
@@ -153,10 +366,17 @@ def _http_json(method: str, url: str, *, payload: dict[str, Any] | None = None, 
         headers["Content-Type"] = "application/json"
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     deadline = time.monotonic() + max(0.01, float(timeout))
-    opener = build_opener(ProxyHandler({}), _RejectRedirects())
+    opener = build_opener(
+        ProxyHandler({}),
+        _LoopbackHTTPHandler(deadline),
+        _LoopbackHTTPSHandler(deadline),
+        _RejectRedirects(),
+    )
     request = Request(url, data=data, headers=headers, method=method)
     try:
         with opener.open(request, timeout=max(0.01, deadline - time.monotonic())) as response:
+            if time.monotonic() > deadline:
+                raise TimeoutError("Koto HTTP response exceeded wall-clock deadline")
             body = _read_bounded_with_deadline(response, deadline, _MAX_RESPONSE_BYTES)
     except HTTPError as exc:
         with exc:
@@ -169,6 +389,10 @@ def _http_json(method: str, url: str, *, payload: dict[str, Any] | None = None, 
             else:
                 body = b""
         raise _KotoHTTPError(exc.code, body) from exc
+    except URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise exc.reason from exc
+        raise
     if len(body) >= _MAX_RESPONSE_BYTES:
         raise ValueError("Koto response exceeds the 2 MiB limit")
     if not body.strip():
@@ -445,6 +669,38 @@ def _try_request(request: Callable[..., Any], method: str, endpoint: str, *, tim
     return done.result() if done.done() else None
 
 
+def _cb_status_confirmed(
+    status: dict[str, Any],
+    initial: dict[str, Any],
+    observed_busy: bool,
+    *,
+    submitted_task_id: str = "",
+    initial_task_id: str = "",
+) -> bool:
+    """Confirm a fresh status poll proves the current task has finished before accepting a callback."""
+    if not status or not _status_matches_task(status, submitted_task_id, initial_task_id):
+        return False
+    if _status_is_busy(status):
+        return False
+    if _status_finished(
+        status,
+        initial,
+        observed_busy,
+        submitted_task_id=submitted_task_id,
+        initial_task_id=initial_task_id,
+    ):
+        return True
+    state = _state(status)
+    st_id = _task_id_from(status)
+    if state == "idle":
+        return (
+            observed_busy
+            or (bool(submitted_task_id) and st_id == submitted_task_id)
+            or _new_result(status, initial)
+        )
+    return False
+
+
 @dataclass
 class _TaskOutcome:
     task_result: Any = None
@@ -452,6 +708,8 @@ class _TaskOutcome:
     status: str = ""
     reason: str = ""
     confirm_blocked: bool = False
+    observed_busy: bool = False
+    error_cleared: bool = False
 
 
 def _start_session(
@@ -512,6 +770,7 @@ def _watch_task(
     ).start()
     latest: dict[str, Any] = {}
     observed_busy = False
+    error_cleared = False
     next_poll = 0.0
     task_result = None
     task_error = ""
@@ -547,6 +806,9 @@ def _watch_task(
                     return deny(confirmation)
                 if status_ok and status:
                     matches_task = _status_matches_task(status, submitted_task_id, initial_task_id)
+                    if matches_task:
+                        if not str(status.get("lastError") or "").strip() and not str(status.get("error") or "").strip():
+                            error_cleared = True
                     if _status_finished(
                         status,
                         initial_status,
@@ -554,24 +816,59 @@ def _watch_task(
                         submitted_task_id=submitted_task_id,
                         initial_task_id=initial_task_id,
                     ):
-                        return _TaskOutcome(task_result, status)
+                        return _TaskOutcome(
+                            task_result,
+                            status,
+                            observed_busy=observed_busy,
+                            error_cleared=error_cleared,
+                        )
                     if matches_task:
                         observed_busy |= _status_is_busy(status)
                         if _new_result(status, initial_status) and _state(status) not in _TERMINAL_STATES:
                             latest = status
-                if task_done and status_ok:
-                    return _TaskOutcome(task_result, status or latest)
-                if cb_ready and status_ok and matches_task and not _status_is_busy(status):
-                    return _TaskOutcome(task_result, status or latest)
+                if task_done and status_ok and bool(status) and matches_task and not _status_is_busy(status):
+                    return _TaskOutcome(
+                        task_result,
+                        status or latest,
+                        observed_busy=observed_busy,
+                        error_cleared=error_cleared,
+                    )
+                if cb_ready and status_ok and _cb_status_confirmed(
+                    status,
+                    initial_status,
+                    observed_busy,
+                    submitted_task_id=submitted_task_id,
+                    initial_task_id=initial_task_id,
+                ):
+                    return _TaskOutcome(
+                        task_result,
+                        status or latest,
+                        observed_busy=observed_busy,
+                        error_cleared=error_cleared,
+                    )
                 if task_error and time.monotonic() < deadline:
                     interrupted.set()
                     _try_request(request, "POST", "emergency-stop", payload={})
-                    return _TaskOutcome(task_result, latest, "capture_error", task_error)
+                    return _TaskOutcome(
+                        task_result,
+                        latest,
+                        "capture_error",
+                        task_error,
+                        observed_busy=observed_busy,
+                        error_cleared=error_cleared,
+                    )
             # A synchronous task or report callback can finish between status polls.
             time.sleep(max(0.0, min(0.05, next_poll - time.monotonic(), deadline - time.monotonic())))
         interrupted.set()
         _try_request(request, "POST", "emergency-stop", payload={})
-        return _TaskOutcome(task_result, latest, "timeout", "Koto timed out waiting for task completion")
+        return _TaskOutcome(
+            task_result,
+            latest,
+            "timeout",
+            "Koto timed out waiting for task completion",
+            observed_busy=observed_busy,
+            error_cleared=error_cleared,
+        )
     finally:
         interrupted.set()
 
@@ -643,12 +940,27 @@ def _report_candidates(value: Any, depth: int = 0) -> Iterator[str | dict[str, A
 
 def _native_error_text(outcome: _TaskOutcome, initial_status: dict[str, Any] | None = None) -> str:
     initial = initial_status or {}
-    for src in (outcome.task_result, outcome.status_result):
-        if not isinstance(src, dict):
-            continue
+    initial_task_id = _task_id_from(initial)
+    if isinstance(outcome.task_result, dict):
+        for key in ("lastError", "error"):
+            val = str(outcome.task_result.get(key) or "").strip()
+            if val:
+                return _redact(val)
+    src = outcome.status_result
+    if isinstance(src, dict):
+        st_id = _task_id_from(src)
+        is_distinct_task = bool(st_id) and st_id != initial_task_id
         for key in ("lastError", "error"):
             val = str(src.get(key) or "").strip()
-            if val and val != str(initial.get(key) or "").strip():
+            if not val:
+                continue
+            initial_val = str(initial.get(key) or "").strip()
+            if (
+                val != initial_val
+                or is_distinct_task
+                or outcome.error_cleared
+                or _state(src) in _UNSUCCESSFUL_STATES
+            ):
                 return _redact(val)
     return ""
 

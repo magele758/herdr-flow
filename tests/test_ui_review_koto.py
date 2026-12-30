@@ -416,6 +416,12 @@ class UiReviewKotoTests(unittest.TestCase):
             self.assertNotIn(leak, json.dumps(clean))
             self.assertNotIn(leak, prompt)
 
+    def test_apostrophe_in_double_quoted_json_secret_is_redacted(self) -> None:
+        secret = "fixture'apostrophe-ui-review"
+        cleaned = ui_review._redact_text(f'{{"clientSecret": "{secret}"}}')
+        self.assertNotIn(secret, cleaned)
+        self.assertIn("<REDACTED_SECRET>", cleaned)
+
 
 if __name__ == "__main__":
     unittest.main()

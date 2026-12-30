@@ -536,6 +536,94 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(names[names.index("skydive_timeout_secs") + 1], "server_log_paths")
         self.assertEqual(names[names.index("skydive_timeout_secs") + 2], "server_log_command")
 
+    def test_koto_confirm_blocked_forces_block_under_warn_never_skip_review_and_closeout(self):
+        from hflow.contracts import AuditVerdict
+
+        for on_fail, block_on, skip_review in (
+            ("warn", "p0", False),
+            ("block", "never", False),
+            ("warn", "never", True),
+        ):
+            with self.subTest(on_fail=on_fail, block_on=block_on, skip_review=skip_review):
+                run, _ = _fake_run(
+                    status="blocked",
+                    confirm_blocked=True,
+                    reason="Fail-closed policy blocked Koto confirmation",
+                    report={"overall": "BLOCKED", "status": "BLOCKED", "summary": "Denied pendingConfirm"},
+                )
+                policy = UiVerifyPolicy(mode="always", driver="koto", on_fail=on_fail, block_on=block_on)
+                vlm_pass = ui_verify.ui_review.VlmReviewResult(decision="pass", summary="looks fine visually")
+                with tempfile.TemporaryDirectory() as tmp, \
+                        patch.object(ui_verify.koto_driver, "run_koto_capture", run), \
+                        patch.object(ui_verify.ui_review, "run_vlm_review", return_value=vlm_pass):
+                    result = ui_verify.run_ui_verification(policy, work_dir=tmp, run_dir=tmp, skip_review=skip_review)
+                self.assertEqual(result.decision, "fail")
+                self.assertTrue(result.blocked)
+                self.assertTrue(any(f.get("category") == "koto_confirm_blocked" for f in result.blocking_p0))
+
+                stored = AuditVerdict(
+                    passed=False,
+                    verify_passed=True,
+                    auditor_runner="ui_verify",
+                    summary="UI visual: P0x1",
+                    kind="ui_visual",
+                    decision="fail",
+                    run_id="run-1",
+                    task_id="t1",
+                    attempt_id="a1",
+                    subject_sha="abc123",
+                    findings=list(result.blocking_p0),
+                )
+                state, blocked, _reason = ui_verify._evaluate_existing(
+                    stored,
+                    block_on=block_on,
+                    head_sha="abc123",
+                    on_fail=on_fail,
+                )
+                self.assertEqual(state, "blocked")
+                self.assertTrue(blocked)
+
+    def test_prompt_file_through_symlink_ancestor_above_work_dir_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            outside_work = Path(outside) / "nested" / "work"
+            outside_work.mkdir(parents=True)
+            (outside_work / "prompt.txt").write_text("escaped prompt", encoding="utf-8")
+            linked_root = Path(tmp) / "linked_root"
+            linked_root.symlink_to(Path(outside))
+            work_dir = linked_root / "nested" / "work"
+            policy = UiVerifyPolicy(mode="always", driver="koto", koto_prompt_file="prompt.txt")
+            prompt, err = ui_verify._koto_prompt(policy, str(work_dir))
+            self.assertEqual((prompt, err), ("", "missing_koto_prompt_file"))
+
+    def test_capture_koto_rejects_symlink_output_dir_without_mkdir_or_telemetry_write(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            outside_dir = Path(outside)
+            link_dir = Path(tmp) / "linked_out"
+            link_dir.symlink_to(outside_dir)
+            target_out = link_dir / "nested_capture"
+            policy = UiVerifyPolicy(mode="always", driver="koto", koto_prompt="hello")
+            with patch.object(ui_verify.koto_driver, "run_koto_capture", side_effect=AssertionError("must not run")):
+                cap = ui_verify._capture_koto(policy, work_dir=tmp, output_dir=target_out)
+            self.assertEqual(cap.status, "capture_error")
+            self.assertIn("unsafe_output", cap.reason)
+            self.assertFalse((outside_dir / "nested_capture").exists())
+            self.assertEqual(cap.telemetry_path, "")
+
+            # Also verify driver-returned unsafe_output does not write telemetry.json.
+            safe_out = Path(tmp) / "safe_out"
+            unsafe_raw = {"status": "capture_error", "reason": "unsafe_output: symlink path rejected", "duration_ms": 5}
+            with patch.object(ui_verify.koto_driver, "run_koto_capture", return_value=unsafe_raw):
+                cap2 = ui_verify._capture_koto(policy, work_dir=tmp, output_dir=safe_out)
+            self.assertEqual(cap2.status, "capture_error")
+            self.assertIn("unsafe_output", cap2.reason)
+            self.assertFalse((safe_out / "telemetry.json").exists())
+
+    def test_redact_text_handles_apostrophe_in_double_quoted_json_secret(self):
+        secret = "fixture'apostrophe-ui-verify"
+        out = ui_verify.redact_text(f'{{"clientSecret": "{secret}"}}')
+        self.assertNotIn(secret, out)
+        self.assertIn("<REDACTED>", out)
+
 
 if __name__ == "__main__":
     unittest.main()

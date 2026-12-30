@@ -398,8 +398,11 @@ class KotoCaptureTests(unittest.TestCase):
 
         def task(_request: _Request) -> dict[str, Any]:
             running.set()
-            if polled_during_post.wait(1.5):
-                waiting.set()
+            try:
+                if polled_during_post.wait(1.5):
+                    waiting.set()
+            finally:
+                running.clear()
             return {"state": state, "assistantReply": "Plain task response for " + state}
 
         self.service.routes["GET", COMPUTER_USE + "status"] = status
@@ -853,6 +856,215 @@ class KotoCaptureTests(unittest.TestCase):
 
         with self.assertRaises(TimeoutError):
             koto_driver._read_bounded_with_deadline(_TrickleResponse(), time.monotonic() + 0.15, 1024 * 1024)
+
+    def test_callback_on_initial_idless_idle_does_not_skip_pending_confirm(self) -> None:
+        task_started = threading.Event()
+        polls = [0]
+
+        def task(request: _Request) -> dict[str, Any]:
+            task_started.set()
+            match = re.search(r"http://127\.0\.0\.1:\d+/api/report", request.body["text"])
+            assert match is not None
+            cb_req = Request(
+                match.group(),
+                data=json.dumps({"overall": "PASS", "summary": "Premature callback"}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with build_opener(ProxyHandler({})).open(cb_req, timeout=1):
+                pass
+            return {"state": "accepted", "taskId": "task-cb-idle"}
+
+        def status(_request: _Request) -> dict[str, Any]:
+            if not task_started.is_set():
+                return {"state": "idle"}
+            polls[0] += 1
+            if polls[0] == 1:
+                return {"state": "idle"}
+            return {"state": "working", "taskId": "task-cb-idle", "pendingConfirm": {"id": "confirm-after-idle"}}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = task
+        self.service.routes["GET", COMPUTER_USE + "status"] = status
+        result = self._capture(timeout_secs=4)
+        self.assertTrue(result["confirm_blocked"])
+        self._assert_report(result, "BLOCKED", "")
+
+    def test_terminal_post_waits_for_busy_and_prior_task_status_to_settle(self) -> None:
+        for scenario in ("busy_then_confirm", "prior_task_then_confirm"):
+            with self.subTest(scenario=scenario):
+                task_started = threading.Event()
+                polls = [0]
+
+                def task(_request: _Request) -> dict[str, Any]:
+                    task_started.set()
+                    return {"state": "completed", "taskId": "task-new", "summary": "Claimed done"}
+
+                def status(_request: _Request, mode: str = scenario) -> dict[str, Any]:
+                    if not task_started.is_set():
+                        return {"state": "idle", "taskId": "task-old"} if mode == "prior_task_then_confirm" else {"state": "idle"}
+                    polls[0] += 1
+                    if polls[0] == 1:
+                        if mode == "busy_then_confirm":
+                            return {"state": "working", "taskId": "task-new"}
+                        return {"state": "done", "taskId": "task-old", "lastSummary": "Prior done"}
+                    return {"state": "working", "taskId": "task-new", "pendingConfirm": {"id": "confirm-settle"}}
+
+                self.service.routes["POST", COMPUTER_USE + "task"] = task
+                self.service.routes["GET", COMPUTER_USE + "status"] = status
+                result = self._capture(timeout_secs=4)
+                self.assertTrue(result["confirm_blocked"])
+                self._assert_report(result, "BLOCKED", "")
+
+    def test_same_error_text_on_new_task_id_overrides_callback_pass(self) -> None:
+        task_started = threading.Event()
+        polls = [0]
+
+        def task(request: _Request) -> dict[str, Any]:
+            task_started.set()
+            match = re.search(r"http://127\.0\.0\.1:\d+/api/report", request.body["text"])
+            assert match is not None
+            cb_req = Request(
+                match.group(),
+                data=json.dumps({"overall": "PASS", "summary": "Callback claimed pass"}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with build_opener(ProxyHandler({})).open(cb_req, timeout=1):
+                pass
+            return {"state": "accepted", "taskId": "task-2"}
+
+        def status(_request: _Request) -> dict[str, Any]:
+            if not task_started.is_set():
+                return {"state": "idle", "taskId": "task-1", "lastError": "Repeated failure"}
+            polls[0] += 1
+            if polls[0] == 1:
+                return {"state": "working", "taskId": "task-2"}
+            return {"state": "done", "taskId": "task-2", "lastError": "Repeated failure"}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = task
+        self.service.routes["GET", COMPUTER_USE + "status"] = status
+        result = self._capture()
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(result["report"]["overall"], "FAIL")
+        self.assertTrue(any("Repeated failure" in obs for obs in result["report"]["observations"]))
+
+    def test_legacy_retry_rejects_compound_and_value_unsupported_messages(self) -> None:
+        for body in (
+            {"error": "Unknown field maxTurns; confirmPolicy is valid"},
+            {"error": "confirmPolicy value is not supported"},
+            {"error": "Unsupported value for confirmPolicy"},
+        ):
+            with self.subTest(body=body):
+                with self.service._lock:
+                    self.service._requests.clear()
+                self.service.routes["POST", COMPUTER_USE + "task"] = _Response(422, body)
+                result = self._capture(max_turns=5)
+                self.assertEqual(result["status"], "capture_error")
+                self.assertEqual(len(self.service.calls(method="POST", endpoint="task")), 1)
+
+        with self.service._lock:
+            self.service._requests.clear()
+
+        def serde_task(request: _Request) -> _Response | dict[str, Any]:
+            if "confirmPolicy" in request.body:
+                return _Response(422, {"error": "unknown field `confirmPolicy`, expected one of `text`, `mode`"})
+            return {"state": "completed", "summary": "Serde retry ok"}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = serde_task
+        result = self._capture()
+        self._assert_report(result, "PASS", "Serde retry ok")
+        self.assertEqual(len(self.service.calls(method="POST", endpoint="task")), 2)
+
+    def test_apostrophe_in_double_quoted_json_secret_is_redacted(self) -> None:
+        secret = "fixture'apostrophe-secret-value"
+        self.service.routes["POST", COMPUTER_USE + "task"] = {
+            "state": "completed",
+            "summary": f'Done with {{"clientSecret": "{secret}"}}',
+        }
+        result = self._capture()
+        self.assertNotIn(secret, json.dumps(result))
+
+    def test_slow_headers_chunked_eof_and_late_eof_enforce_wall_clock_deadline(self) -> None:
+        class _LateEofResponse:
+            fp = None
+
+            def read1(self, _n: int) -> bytes:
+                time.sleep(0.08)
+                return b""
+
+        with self.assertRaises(TimeoutError):
+            koto_driver._read_bounded_with_deadline(_LateEofResponse(), time.monotonic() + 0.03, 1024)
+
+        def _run_raw_server(chunks: list[tuple[float, bytes]]) -> tuple[int, threading.Thread]:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            port = srv.getsockname()[1]
+            srv.listen(1)
+
+            def _serve() -> None:
+                try:
+                    srv.settimeout(2.0)
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.settimeout(1.0)
+                        try:
+                            conn.recv(4096)
+                        except OSError:
+                            pass
+                        for delay, data in chunks:
+                            time.sleep(delay)
+                            try:
+                                conn.sendall(data)
+                            except OSError:
+                                break
+                finally:
+                    srv.close()
+
+            t = threading.Thread(target=_serve, daemon=True)
+            t.start()
+            return port, t
+
+        # 1. Slow trickled headers exceeding 0.10s total budget.
+        port, t = _run_raw_server([
+            (0.03, b"HTTP/1.1 200 OK\r\n"),
+            (0.03, b"X-A: 1\r\n"),
+            (0.03, b"X-B: 2\r\n"),
+            (0.05, b"X-C: 3\r\n"),
+            (0.05, b"Content-Length: 2\r\n\r\n{}"),
+        ])
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            koto_driver._http_json("GET", f"http://127.0.0.1:{port}/api/health", timeout=0.10)
+        self.assertLess(time.monotonic() - started, 0.35)
+        t.join(timeout=2)
+
+        # 2. Slow chunked response with late EOF exceeding 0.10s total budget.
+        port2, t2 = _run_raw_server([
+            (0.01, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"),
+            (0.04, b"1\r\n{\r\n"),
+            (0.04, b"1\r\n}\r\n"),
+            (0.08, b"0\r\n\r\n"),
+        ])
+        started2 = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            koto_driver._http_json("GET", f"http://127.0.0.1:{port2}/api/health", timeout=0.10)
+        self.assertLess(time.monotonic() - started2, 0.35)
+        t2.join(timeout=2)
+
+    def test_localhost_resolving_to_non_loopback_is_rejected_before_connect(self) -> None:
+        fake_addrinfo = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 8790))]
+        with patch.object(koto_driver.socket, "getaddrinfo", return_value=fake_addrinfo), \
+                patch.object(koto_driver.socket, "socket", side_effect=AssertionError("must not open socket")):
+            with self.assertRaisesRegex(ValueError, "non-loopback"):
+                koto_driver._http_json("GET", "http://localhost:8790/api/health", timeout=1.0)
+
+    def test_koto_and_skydive_share_default_desktop_lock_and_report_server_type(self) -> None:
+        from hflow import desktop_e2e, skydive_driver
+
+        self.assertEqual(koto_driver.DEFAULT_LOCK_PATH, skydive_driver.DEFAULT_LOCK_PATH)
+        self.assertEqual(koto_driver.DEFAULT_LOCK_PATH, desktop_e2e.DEFAULT_DESKTOP_LOCK_PATH)
+        with skydive_driver.start_report_server("r1", ["c1"], self.root / "sky-srv") as srv:
+            self.assertIsInstance(srv, skydive_driver.ReportServer)
+            self.assertEqual(srv.report_path.name, skydive_driver.REPORT_FILENAME)
 
 
 if __name__ == "__main__":

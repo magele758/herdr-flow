@@ -46,7 +46,7 @@ from .desktop_e2e import (
 )
 
 DEFAULT_HOTKEY = (49, 0x80000)
-DEFAULT_LOCK_PATH = Path("/tmp/hflow-skydive-desktop.lock")
+DEFAULT_LOCK_PATH = desktop_e2e.DEFAULT_DESKTOP_LOCK_PATH
 REPORT_FILENAME = "skydive-report.json"
 
 
@@ -144,6 +144,7 @@ def start_report_server(run_id: str, criteria: list[str], out_dir: Path) -> Repo
         form_id="skydive-report-form",
         success_message="Report submitted successfully. You may end this Skydive task now.",
         thread_name="hflow-skydive-report",
+        report_server_cls=ReportServer,
     )
 
 
