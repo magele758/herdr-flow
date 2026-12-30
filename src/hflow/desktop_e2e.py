@@ -46,26 +46,42 @@ _IGNORED_DISPLAY_OWNERS = frozenset({
 })
 
 _BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._+\-/=]+", re.I)
-_SECRET_RE = re.compile(r"(?i)\b(xsec_token|token|password|passwd|secret|api[_-]?key)\s*[:=]\s*([^\s&\"',;]+)")
+_SECRET_KEY_PATTERN = (
+    r"xsec_token|access[_-]?token|accessToken|auth[_-]?token|authToken|"
+    r"refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|"
+    r"api[_-]?key|apiKey|client[_-]?secret|clientSecret|private[_-]?key|privateKey|"
+    r"token|password|passwd|secret|authorization|cookie|set-cookie"
+)
+_JSON_SECRET_RE = re.compile(
+    rf"""(["'])({_SECRET_KEY_PATTERN})\1(\s*:\s*)(["'])([^"']*)\4""",
+    re.I,
+)
+_SECRET_RE = re.compile(
+    rf"""(?i)\b({_SECRET_KEY_PATTERN})\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|([^\s&"',;]+))"""
+)
 _ERROR_RE = re.compile(r"(?:\bERROR\b|\bFATAL\b|\bException\b|\bTraceback\b|\b5\d\d\b)", re.I)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", re.IGNORECASE)
 _SENSITIVE_REPORT_KEYS = frozenset({
     "authorization",
     "cookie",
     "cookies",
-    "set-cookie",
-    "set_cookie",
+    "setcookie",
     "headers",
-    "request_headers",
-    "response_headers",
+    "requestheaders",
+    "responseheaders",
     "token",
-    "access_token",
-    "auth_token",
-    "api_key",
+    "accesstoken",
+    "authtoken",
+    "refreshtoken",
+    "idtoken",
+    "sessiontoken",
+    "xsectoken",
     "apikey",
     "secret",
+    "clientsecret",
     "password",
     "passwd",
+    "privatekey",
 })
 _VALID_OVERALL_STATUSES = frozenset({"PASS", "FAIL", "BLOCKED"})
 _MAX_REPORT_SUMMARY_CHARS = 2000
@@ -73,8 +89,14 @@ _MAX_REPORT_LIST_ITEMS = 40
 _MAX_REPORT_DEPTH = 6
 
 
+def _is_sensitive_key(key: str) -> bool:
+    norm = re.sub(r"[^a-z0-9]", "", str(key or "").lower())
+    return norm in _SENSITIVE_REPORT_KEYS
+
+
 def _redact(text: str) -> str:
     text = _BEARER_RE.sub("Bearer <REDACTED>", str(text or ""))
+    text = _JSON_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}{m.group(4)}<REDACTED>{m.group(4)}", text)
     return _SECRET_RE.sub(lambda m: f"{m.group(1)}=<REDACTED>", text)
 
 
@@ -846,12 +868,55 @@ def _desktop_lock(path: Path) -> Iterator[bool]:
         handle.close()
 
 
-def purge_stale_keyframes(frames_dir: Path) -> None:
+_SYSTEM_SYMLINK_DIRS = frozenset({"/tmp", "/var", "/etc"})
+
+
+def has_symlink_component(path: Path, *, base: Path | None = None) -> bool:
+    """Return True if ``path`` or any ancestor directory (bounded by ``base`` if given) is a symlink."""
+    candidate = Path(path)
+    if base is not None:
+        anchor = Path(base)
+        try:
+            if anchor.is_symlink():
+                return True
+            rel = candidate.relative_to(anchor)
+        except (OSError, ValueError):
+            return True
+        cur = anchor
+        for part in rel.parts:
+            cur = cur / part
+            try:
+                if cur.is_symlink():
+                    return True
+            except OSError:
+                return True
+        try:
+            return not candidate.resolve().is_relative_to(anchor.resolve())
+        except OSError:
+            return True
+    cur = candidate
+    while True:
+        try:
+            if cur.is_symlink() and str(cur) not in _SYSTEM_SYMLINK_DIRS:
+                return True
+        except OSError:
+            return True
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
+def purge_stale_keyframes(frames_dir: Path, *, base_dir: Path | None = None) -> None:
     """Remove stale ``frame-*.png`` files in a reused keyframes directory without following symlinks."""
+    if has_symlink_component(frames_dir, base=base_dir):
+        raise ValueError(f"Refusing to purge keyframes through symlink directory: {frames_dir}")
     frames_dir.mkdir(parents=True, exist_ok=True)
+    if has_symlink_component(frames_dir, base=base_dir):
+        raise ValueError(f"Refusing to purge keyframes through symlink directory: {frames_dir}")
     for stale in frames_dir.glob("frame-*.png"):
         try:
-            if not stale.is_symlink():
+            if not has_symlink_component(stale, base=frames_dir):
                 stale.unlink(missing_ok=True)
         except OSError:
             pass
@@ -865,8 +930,11 @@ def capture_focused_keyframe(
     capture_screen: Callable[..., Any] = _default_capture_screen,
     fallback_point: tuple[float, float] | None = None,
     use_display_tracking: bool = True,
+    base_dir: Path | None = None,
 ) -> tuple[bool, int | None]:
     """Capture one keyframe following the frontmost app's display; return ``(written, display_index)``."""
+    if has_symlink_component(frame_path, base=base_dir):
+        return False, None
     try:
         frame_path.unlink(missing_ok=True)
     except OSError:
@@ -884,6 +952,8 @@ def capture_focused_keyframe(
                 applied_display = raw_display
         else:
             capture_screen(frame_path)
+        if has_symlink_component(frame_path, base=base_dir):
+            return False, None
         return frame_path.is_file(), applied_display
     except Exception:
         return False, None
@@ -923,7 +993,7 @@ def _redact_report_value(value: Any, *, depth: int = 0) -> Any:
             if index >= _MAX_REPORT_LIST_ITEMS:
                 break
             key = str(raw_key)
-            if key.strip().lower() in _SENSITIVE_REPORT_KEYS:
+            if _is_sensitive_key(key):
                 continue
             clean[key] = _redact_report_value(raw_val, depth=depth + 1)
         return clean
@@ -1127,6 +1197,7 @@ __all__ = [
     "capture_focused_keyframe",
     "collect_server_logs",
     "extract_structured_report",
+    "has_symlink_component",
     "normalize_agent_report",
     "purge_stale_keyframes",
     "redact_log_text",

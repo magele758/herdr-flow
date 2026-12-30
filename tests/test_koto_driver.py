@@ -679,6 +679,181 @@ class KotoCaptureTests(unittest.TestCase):
         self.assertEqual(result["report"]["overall"], "FAIL")
         self.assertIn("Accessibility click target vanished", result["report"]["summary"])
 
+    def test_callback_while_working_does_not_skip_subsequent_pending_confirm(self) -> None:
+        task_started = threading.Event()
+        callback_sent = threading.Event()
+        polls = [0]
+
+        def task(request: _Request) -> dict[str, Any]:
+            task_started.set()
+            match = re.search(r"http://127\.0\.0\.1:\d+/api/report", request.body["text"])
+            assert match is not None
+            cb_req = Request(
+                match.group(),
+                data=json.dumps({"overall": "PASS", "summary": "Early callback"}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with build_opener(ProxyHandler({})).open(cb_req, timeout=1):
+                callback_sent.set()
+            return {"state": "accepted", "taskId": "task-cb-busy"}
+
+        def status(_request: _Request) -> dict[str, Any]:
+            if not task_started.is_set():
+                return {"state": "idle"}
+            polls[0] += 1
+            if polls[0] <= 2:
+                return {"state": "working", "taskId": "task-cb-busy"}
+            return {"state": "working", "taskId": "task-cb-busy", "pendingConfirm": {"id": "confirm-late"}}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = task
+        self.service.routes["GET", COMPUTER_USE + "status"] = status
+        result = self._capture(timeout_secs=4)
+        self.assertTrue(callback_sent.is_set())
+        self.assertTrue(result["confirm_blocked"])
+        self._assert_report(result, "BLOCKED", "")
+        self.assertEqual(
+            self.service.calls(method="POST", endpoint="confirm")[0].body,
+            {"id": "confirm-late", "approve": False},
+        )
+        self.assertEqual(len(self.service.calls(method="POST", endpoint="emergency-stop")), 1)
+
+    def test_failed_status_poll_does_not_allow_unverified_callback_completion(self) -> None:
+        task_started = threading.Event()
+        polls = [0]
+
+        def task(request: _Request) -> dict[str, Any]:
+            task_started.set()
+            match = re.search(r"http://127\.0\.0\.1:\d+/api/report", request.body["text"])
+            assert match is not None
+            cb_req = Request(
+                match.group(),
+                data=json.dumps({"overall": "PASS", "summary": "Callback during outage"}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with build_opener(ProxyHandler({})).open(cb_req, timeout=1):
+                pass
+            return {"state": "accepted", "taskId": "task-flaky-status"}
+
+        def status(_request: _Request) -> _Response | dict[str, Any]:
+            if not task_started.is_set():
+                return {"state": "idle"}
+            polls[0] += 1
+            if polls[0] == 1:
+                return _Response(503, {"error": "status temporarily unavailable"})
+            return {"state": "working", "taskId": "task-flaky-status", "pendingConfirm": {"id": "confirm-after-503"}}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = task
+        self.service.routes["GET", COMPUTER_USE + "status"] = status
+        result = self._capture(timeout_secs=4)
+        self.assertTrue(result["confirm_blocked"])
+        self._assert_report(result, "BLOCKED", "")
+
+    def test_previous_task_working_to_done_does_not_satisfy_new_accepted_task(self) -> None:
+        task_started = threading.Event()
+        polls = [0]
+
+        def task(_request: _Request) -> dict[str, Any]:
+            task_started.set()
+            return {"state": "accepted", "taskId": "task-new"}
+
+        def status(_request: _Request) -> dict[str, Any]:
+            if not task_started.is_set():
+                return {"state": "working", "taskId": "task-old"}
+            polls[0] += 1
+            if polls[0] == 1:
+                return {"state": "working", "taskId": "task-old"}
+            if polls[0] == 2:
+                return {"state": "done", "taskId": "task-old", "lastSummary": '{"overall":"PASS","summary":"Old task"}'}
+            if polls[0] == 3:
+                return {"state": "working", "taskId": "task-new"}
+            return {"state": "done", "taskId": "task-new", "lastSummary": '{"overall":"FAIL","summary":"New task failed"}'}
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = task
+        self.service.routes["GET", COMPUTER_USE + "status"] = status
+        result = self._capture()
+        self._assert_report(result, "FAIL", "New task failed")
+
+    def test_native_last_error_overrides_structured_pass_in_summary_and_callback(self) -> None:
+        task_started = threading.Event()
+        polls = [0]
+
+        def task(_request: _Request) -> dict[str, Any]:
+            task_started.set()
+            return {"state": "accepted", "taskId": "task-err"}
+
+        def status(_request: _Request) -> dict[str, Any]:
+            if not task_started.is_set():
+                return {"state": "idle"}
+            polls[0] += 1
+            if polls[0] == 1:
+                return {"state": "working", "taskId": "task-err"}
+            return {
+                "state": "idle",
+                "taskId": "task-err",
+                "lastSummary": '{"overall":"PASS","summary":"Claimed pass"}',
+                "lastError": "Driver aborted mid-step",
+            }
+
+        self.service.routes["POST", COMPUTER_USE + "task"] = task
+        self.service.routes["GET", COMPUTER_USE + "status"] = status
+        result = self._capture()
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(result["report"]["overall"], "FAIL")
+        self.assertTrue(any("Driver aborted mid-step" in obs for obs in result["report"]["observations"]))
+
+    def test_unrelated_validation_422_never_strips_confirm_policy(self) -> None:
+        for body in (
+            {"error": "Unknown field maxTurns"},
+            {"error": "confirmPolicy must be fail_closed"},
+        ):
+            with self.subTest(body=body):
+                with self.service._lock:
+                    self.service._requests.clear()
+                self.service.routes["POST", COMPUTER_USE + "task"] = _Response(422, body)
+                result = self._capture(max_turns=5)
+                self.assertEqual(result["status"], "capture_error")
+                task_calls = self.service.calls(method="POST", endpoint="task")
+                self.assertEqual(len(task_calls), 1)
+                self.assertEqual(task_calls[0].body["confirmPolicy"], "fail_closed")
+
+    def test_quoted_json_credentials_and_refresh_token_are_redacted(self) -> None:
+        self.service.routes["POST", COMPUTER_USE + "task"] = {
+            "state": "completed",
+            "summary": 'Done with {"token": "tok-quoted-secret", "refreshToken": "rt-quoted-secret"}',
+        }
+        self.service.routes["GET", COMPUTER_USE + "logs"] = [
+            {"msg": 'payload {"apiKey": "ak-quoted-secret"}', "refreshToken": "rt-field-secret"},
+        ]
+        result = self._capture()
+        rendered = json.dumps(result)
+        for leak in ("tok-quoted-secret", "rt-quoted-secret", "ak-quoted-secret", "rt-field-secret"):
+            self.assertNotIn(leak, rendered)
+
+    def test_symlinked_keyframes_directory_is_rejected_without_unlinking_target(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-koto-victim-") as victim_raw:
+            victim = Path(victim_raw)
+            precious = victim / "frame-0000.png"
+            precious.write_bytes(b"do-not-delete")
+            self.output.mkdir(parents=True, exist_ok=True)
+            (self.output / "keyframes").symlink_to(victim)
+            result = self._capture()
+            self.assertEqual(result["status"], "capture_error")
+            self.assertIn("symlink", result["reason"].lower())
+            self.assertTrue(precious.is_file())
+            self.assertEqual(precious.read_bytes(), b"do-not-delete")
+
+    def test_slow_drip_http_response_enforces_wall_clock_deadline(self) -> None:
+        class _TrickleResponse:
+            def __init__(self) -> None:
+                self.fp = None
+
+            def read1(self, _n: int) -> bytes:
+                time.sleep(0.06)
+                return b"x"
+
+        with self.assertRaises(TimeoutError):
+            koto_driver._read_bounded_with_deadline(_TrickleResponse(), time.monotonic() + 0.15, 1024 * 1024)
+
 
 if __name__ == "__main__":
     unittest.main()

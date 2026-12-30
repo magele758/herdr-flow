@@ -35,7 +35,7 @@ from .contracts import (
     new_id,
     ui_verify_config,
 )
-from . import koto_driver, skydive_driver, ui_review
+from . import desktop_e2e, koto_driver, skydive_driver, ui_review
 
 
 _MAX_MEDIA_BYTES = 50 * 1024 * 1024
@@ -91,7 +91,34 @@ _ALLOWED_OPS = frozenset({"goto", "click", "fill", "wait", "assert_text", "scree
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _FORBIDDEN_SCHEMES = frozenset({"javascript", "file", "data", "vbscript"})
 _BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._\-+/=]+", re.IGNORECASE)
-_SECRET_KV_RE = re.compile(r"(?i)\b(token|key|secret|password)\s*=\s*\S+")
+_SECRET_KV_RE = re.compile(
+    r"""(?i)\b(xsec_token|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|api[_-]?key|apiKey|client[_-]?secret|clientSecret|private[_-]?key|privateKey|token|key|secret|password|passwd)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s"',;&]+)"""
+)
+_JSON_SECRET_KV_RE = re.compile(
+    r"""(?i)(["'])(xsec_token|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|api[_-]?key|apiKey|client[_-]?secret|clientSecret|private[_-]?key|privateKey|token|secret|password|passwd|authorization|cookie|set-cookie)\1(\s*:\s*)(["'])([^"']*)\4"""
+)
+_SENSITIVE_OBJ_KEYS = frozenset({
+    "authorization",
+    "cookie",
+    "cookies",
+    "setcookie",
+    "headers",
+    "requestheaders",
+    "responseheaders",
+    "token",
+    "accesstoken",
+    "authtoken",
+    "refreshtoken",
+    "idtoken",
+    "sessiontoken",
+    "xsectoken",
+    "apikey",
+    "secret",
+    "clientsecret",
+    "privatekey",
+    "password",
+    "passwd",
+})
 _HOME_RE = re.compile(r"(?:/Users|/home)/[^\s\"']+")
 _READY_RE = re.compile(br"HFLOW_UI_READY\s+(\S+)")
 
@@ -164,10 +191,11 @@ class UiVerifyRunResult:
 
 
 def redact_text(text: str, *, limit: int = _OUTPUT_TAIL_LIMIT) -> str:
-    """Redact bearer tokens, secret assignments, and home-directory paths."""
+    """Redact bearer tokens, secret assignments, JSON credentials, and home-directory paths."""
     if not text:
         return ""
     out = _BEARER_RE.sub("Bearer <REDACTED>", text)
+    out = _JSON_SECRET_KV_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}{m.group(4)}<REDACTED>{m.group(4)}", out)
     out = _SECRET_KV_RE.sub(lambda match: f"{match.group(1)}=<REDACTED>", out)
     home = str(Path.home())
     if home and home not in ("/", "") and home in out:
@@ -192,6 +220,9 @@ def _redact_obj(value: Any, depth: int = 0) -> Any:
         for index, (key, item) in enumerate(value.items()):
             if index >= 50:
                 break
+            norm_key = re.sub(r"[^a-z0-9]", "", str(key).lower())
+            if norm_key in _SENSITIVE_OBJ_KEYS:
+                continue
             redacted[str(key)[:80]] = _redact_obj(item, depth + 1)
         return redacted
     return redact_text(str(value), limit=_TEXT_LIMIT)
@@ -1909,10 +1940,12 @@ def _skydive_prompt(policy: UiVerifyPolicy, work_dir: str) -> tuple[str, str]:
     if not raw:
         return (policy.skydive_prompt or "").strip(), ""
     path = Path(raw).expanduser()
+    base = None
     if not path.is_absolute():
-        path = Path(work_dir).expanduser() / path
+        base = Path(work_dir).expanduser()
+        path = base / path
     try:
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > 256 * 1024:
+        if desktop_e2e.has_symlink_component(path, base=base) or not path.is_file() or path.stat().st_size > 256 * 1024:
             return "", "missing_skydive_prompt_file"
         return path.read_text(encoding="utf-8", errors="replace").strip(), ""
     except OSError:
@@ -1996,10 +2029,12 @@ def _koto_prompt(policy: UiVerifyPolicy, work_dir: str) -> tuple[str, str]:
     if not raw:
         return (policy.koto_prompt or "").strip(), ""
     path = Path(raw).expanduser()
+    base = None
     if not path.is_absolute():
-        path = Path(work_dir).expanduser() / path
+        base = Path(work_dir).expanduser()
+        path = base / path
     try:
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > 256 * 1024:
+        if desktop_e2e.has_symlink_component(path, base=base) or not path.is_file() or path.stat().st_size > 256 * 1024:
             return "", "missing_koto_prompt_file"
         return path.read_text(encoding="utf-8", errors="replace").strip(), ""
     except OSError:
@@ -2068,8 +2103,16 @@ def _capture_koto(
         result.telemetry.update(_koto_optional_telemetry(raw if isinstance(raw, dict) else {}))
         raw_frames = raw.get("keyframe_paths", [])
         frames = [
-            str(path) for path in _iter_pngs(out) if not _file_is_unsafe(path)
-        ] or [str(p) for p in raw_frames if Path(p).is_file() and not Path(p).is_symlink()]
+            str(path)
+            for path in _iter_pngs(out)
+            if not _file_is_unsafe(path) and not desktop_e2e.has_symlink_component(path, base=out)
+        ] or [
+            str(p)
+            for p in raw_frames
+            if Path(p).is_file()
+            and not _file_is_unsafe(Path(p))
+            and not desktop_e2e.has_symlink_component(Path(p), base=out)
+        ]
         result.keyframe_paths = _cap_keyframes(frames, _KEYFRAME_TARGET)
         displays = raw.get("keyframe_displays")
         if isinstance(displays, list) and len(displays) == len(raw_frames):
@@ -2078,7 +2121,7 @@ def _capture_koto(
                 displays_by_frame.get(path) for path in result.keyframe_paths
             ]
         telemetry_path = out / "telemetry.json"
-        _write_private(telemetry_path, json.dumps(result.telemetry, ensure_ascii=False))
+        _write_private(telemetry_path, json.dumps(_redact_obj(result.telemetry), ensure_ascii=False))
         result.telemetry_path = str(telemetry_path)
         result.output_tail = redact_text(str(raw.get("reason") or ""))
         if raw_status == "skipped_unavailable":
@@ -2840,6 +2883,32 @@ def run_ui_verification(
             review = ui_review.VlmReviewResult(decision="inconclusive", summary=capture.reason or "capture_error")
         elif capture.status == "skipped_unavailable":
             review = ui_review.VlmReviewResult(decision="inconclusive", summary=capture.reason or "skipped_unavailable")
+
+        # Hard fail-closed floor: a Koto run blocked for confirmation must NEVER pass the UI gate.
+        tel = capture.telemetry if isinstance(capture.telemetry, dict) else {}
+        if tel.get("driver") == "koto" and tel.get("koto_confirm_blocked") is True:
+            if not any(
+                isinstance(item, dict) and str(item.get("category") or "") in {"koto_confirm_blocked", "koto_report_failed"}
+                for item in review.blocking_p0
+            ):
+                report_obj = tel.get("agent_report") if isinstance(tel.get("agent_report"), dict) else {}
+                review.blocking_p0.append({
+                    "severity": "P0",
+                    "timestamp_sec": 0,
+                    "category": "koto_confirm_blocked",
+                    "summary": "Koto fail-closed policy blocked a confirmation prompt",
+                    "evidence": redact_text(
+                        str(report_obj.get("summary") or capture.output_tail or "pendingConfirm denied fail-closed"),
+                        limit=400,
+                    ),
+                    "suggested_fix": "Avoid triggering interactive confirmation prompts during automated verification.",
+                    "confidence": 1.0,
+                    "source": "agent_report",
+                })
+            review.decision = "fail"
+            if not review.summary or review.summary.lower().startswith("pass"):
+                review.summary = "Koto fail-closed policy blocked a confirmation prompt"
+            review.error_fingerprint = ui_review.compute_ui_error_fingerprint(review.blocking_p0)
 
         decision = review.decision if review.decision in ("pass", "fail", "inconclusive") else "inconclusive"
         if capture.status == "not_run":

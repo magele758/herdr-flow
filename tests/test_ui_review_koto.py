@@ -387,6 +387,35 @@ class UiReviewKotoTests(unittest.TestCase):
         self.assertIn("Koto structured report and correlated server logs:", prompt)
         self.assertIn("Koto overall status: PASS", prompt)
 
+    def test_skydive_fail_not_shadowed_by_generic_agent_report_pass(self) -> None:
+        telemetry = {
+            "driver": "skydive",
+            "skydive_report": {"status": "FAIL", "notes": "Skydive failure", "cases": []},
+            "agent_report": {"overall": "PASS", "summary": "Generic pass", "cases": []},
+        }
+        stage0 = ui_review.run_stage0_precheck(keyframe_paths=[self.keyframe], telemetry=telemetry)
+        self.assertTrue(any("Skydive report status=FAIL" in sig for sig in stage0.soft_signals))
+        prompt = self._build_koto_prompt(telemetry)
+        self.assertIn("Skydive overall status: FAIL", prompt)
+
+    def test_quoted_json_credentials_and_refresh_token_redacted_in_vlm_prompt(self) -> None:
+        telemetry = {
+            "driver": "koto",
+            "agent_report": {
+                "overall": "FAIL",
+                "summary": 'Auth error {"token": "tok-leak-99", "refreshToken": "rt-leak-99"}',
+                "refreshToken": "rt-struct-99",
+            },
+            "server_logs": [
+                {"source": "api.log", "error_count": 1, "error_lines": ['{"apiKey": "ak-leak-99"}'], "tail": '{"password": "pw-leak-99"}'},
+            ],
+        }
+        clean = ui_review._redact_telemetry(telemetry)
+        prompt = self._build_koto_prompt(clean)
+        for leak in ("tok-leak-99", "rt-leak-99", "rt-struct-99", "ak-leak-99", "pw-leak-99"):
+            self.assertNotIn(leak, json.dumps(clean))
+            self.assertNotIn(leak, prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

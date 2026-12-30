@@ -1810,6 +1810,8 @@ class UiVerifyPolicy:
     skydive_prompt: str = ""
     skydive_prompt_file: str = ""
     skydive_timeout_secs: int = 360
+    server_log_paths: list[str] = field(default_factory=list)
+    server_log_command: str = ""
     koto_prompt: str = ""
     koto_prompt_file: str = ""
     koto_url: str = ""
@@ -1817,8 +1819,6 @@ class UiVerifyPolicy:
     koto_max_turns: int | None = None
     koto_timeout_secs: int = 360
     koto_confirm_policy: str = "fail_closed"
-    server_log_paths: list[str] = field(default_factory=list)
-    server_log_command: str = ""
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | bool | str | None) -> "UiVerifyPolicy":

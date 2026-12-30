@@ -12,7 +12,6 @@ from typing import Any, Mapping
 
 from . import desktop_e2e
 from .desktop_e2e import (
-    ReportServer,
     ServerLogCollector,
     _CGPoint,
     _CGRect,
@@ -49,6 +48,22 @@ from .desktop_e2e import (
 DEFAULT_HOTKEY = (49, 0x80000)
 DEFAULT_LOCK_PATH = Path("/tmp/hflow-skydive-desktop.lock")
 REPORT_FILENAME = "skydive-report.json"
+
+
+class ReportServer(desktop_e2e.ReportServer):
+    """Backward-compatible Skydive ReportServer defaulting to ``skydive-report.json``."""
+
+    def __init__(
+        self,
+        server: Any,
+        thread: Any,
+        out_dir: Path,
+        run_id: str,
+        event: Any,
+        *,
+        report_filename: str = REPORT_FILENAME,
+    ) -> None:
+        super().__init__(server, thread, out_dir, run_id, event, report_filename=report_filename)
 COLD_LAUNCH_SETTLE_SECS = 1.5
 FOCUS_SETTLE_SECS = 0.35
 PASTE_SETTLE_SECS = 0.75

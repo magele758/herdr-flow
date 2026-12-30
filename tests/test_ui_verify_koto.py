@@ -501,5 +501,41 @@ class CheckRegistryTests(unittest.TestCase):
         )
 
 
+class AuditRegressionTests(unittest.TestCase):
+    def test_vlm_pass_cannot_bypass_koto_confirm_blocked_gate(self):
+        run, _ = _fake_run(
+            status="blocked",
+            confirm_blocked=True,
+            reason="Fail-closed policy blocked Koto confirmation",
+            report={"overall": "BLOCKED", "status": "BLOCKED", "summary": "Denied pendingConfirm"},
+        )
+        policy = UiVerifyPolicy(mode="always", driver="koto", on_fail="block", block_on="p0")
+        vlm_pass = ui_verify.ui_review.VlmReviewResult(decision="pass", summary="looks fine visually")
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(ui_verify.koto_driver, "run_koto_capture", run), \
+                patch.object(ui_verify.ui_review, "run_vlm_review", return_value=vlm_pass):
+            result = ui_verify.run_ui_verification(policy, work_dir=tmp, run_dir=tmp, skip_review=False)
+        self.assertEqual(result.decision, "fail")
+        self.assertTrue(result.blocked)
+        self.assertGreaterEqual(result.p0_count, 1)
+        self.assertTrue(any(f.get("category") == "koto_confirm_blocked" for f in result.blocking_p0))
+
+    def test_prompt_file_inside_symlinked_directory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            secret_prompt = Path(outside) / "prompt.txt"
+            secret_prompt.write_text("secret prompt", encoding="utf-8")
+            (Path(tmp) / "linked_dir").symlink_to(Path(outside))
+            policy = UiVerifyPolicy(mode="always", driver="koto", koto_prompt_file="linked_dir/prompt.txt")
+            prompt, err = ui_verify._koto_prompt(policy, tmp)
+            self.assertEqual((prompt, err), ("", "missing_koto_prompt_file"))
+
+    def test_positional_ui_verify_policy_server_log_fields_stay_backward_compatible(self):
+        from dataclasses import fields
+
+        names = [f.name for f in fields(UiVerifyPolicy)]
+        self.assertEqual(names[names.index("skydive_timeout_secs") + 1], "server_log_paths")
+        self.assertEqual(names[names.index("skydive_timeout_secs") + 2], "server_log_command")
+
+
 if __name__ == "__main__":
     unittest.main()

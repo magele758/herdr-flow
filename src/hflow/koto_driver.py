@@ -30,6 +30,7 @@ from .desktop_e2e import (
     _redact,
     capture_focused_keyframe,
     extract_structured_report,
+    has_symlink_component,
     normalize_agent_report,
     purge_stale_keyframes,
     redact_structured_report,
@@ -42,8 +43,14 @@ REPORT_FILENAME = "koto-report.json"
 _LOOPBACK_AUTHORITY = re.compile(r"(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]+))?", re.I | re.ASCII)
 _API = "/api/computer-use/"
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_READ_CHUNK_BYTES = 65536
 _POLL_REQUEST_TIMEOUT = 1.0
 _CLEANUP_TIMEOUT = 1.0
+_UNKNOWN_CONFIRM_POLICY_RE = re.compile(
+    r"(?:unknown|unrecognized|unexpected|unsupported|extraneous|extra)\s+(?:field|property|parameter|key)[^\n]{0,40}\bconfirm[_]?policy\b"
+    r"|\bconfirm[_]?policy\b[^\n]{0,40}(?:is\s+not\s+(?:supported|allowed|recognized)|unknown\s+field|unexpected\s+field|unrecognized\s+field)",
+    re.IGNORECASE,
+)
 _INACTIVE_STATES = {"inactive", "stopped", "off"}
 _BUSY_STATES = {
     "accepted", "queued", "pending", "running", "active", "in_progress", "processing", "started",
@@ -109,21 +116,58 @@ class _KotoHTTPError(OSError):
         self.body = body
 
 
+def _read_bounded_with_deadline(response: Any, deadline: float, max_bytes: int) -> bytes:
+    """Read up to ``max_bytes`` from an HTTP response while enforcing a strict wall-clock deadline."""
+    chunks: list[bytes] = []
+    total = 0
+    raw_sock = None
+    try:
+        raw_sock = response.fp.raw._sock
+    except AttributeError:
+        raw_sock = None
+    read_fn = getattr(response, "read1", None) or response.read
+    while total < max_bytes:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Koto HTTP response exceeded wall-clock deadline")
+        if raw_sock is not None:
+            try:
+                raw_sock.settimeout(remaining)
+            except OSError:
+                pass
+        to_read = min(_READ_CHUNK_BYTES, max_bytes - total)
+        chunk = read_fn(to_read)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if time.monotonic() > deadline:
+            raise TimeoutError("Koto HTTP response exceeded wall-clock deadline")
+    return b"".join(chunks)
+
+
 def _http_json(method: str, url: str, *, payload: dict[str, Any] | None = None, timeout: float) -> Any:
     headers = {"Accept": "application/json"}
     data = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    deadline = time.monotonic() + max(0.01, float(timeout))
     opener = build_opener(ProxyHandler({}), _RejectRedirects())
     request = Request(url, data=data, headers=headers, method=method)
     try:
-        with opener.open(request, timeout=timeout) as response:
-            body = response.read(_MAX_RESPONSE_BYTES)
+        with opener.open(request, timeout=max(0.01, deadline - time.monotonic())) as response:
+            body = _read_bounded_with_deadline(response, deadline, _MAX_RESPONSE_BYTES)
     except HTTPError as exc:
         with exc:
             # Only compatibility checks inspect the body of an HTTP rejection.
-            body = exc.read(_MAX_RESPONSE_BYTES) if exc.code in {400, 422} else b""
+            if exc.code in {400, 422}:
+                try:
+                    body = _read_bounded_with_deadline(exc, deadline, _MAX_RESPONSE_BYTES)
+                except (OSError, TimeoutError):
+                    body = b""
+            else:
+                body = b""
         raise _KotoHTTPError(exc.code, body) from exc
     if len(body) >= _MAX_RESPONSE_BYTES:
         raise ValueError("Koto response exceeds the 2 MiB limit")
@@ -290,14 +334,58 @@ def _new_result(status: dict[str, Any], initial: dict[str, Any]) -> bool:
     return any(status.get(key) and status[key] != initial.get(key) for key in _RESULT_FIELDS)
 
 
-def _status_finished(status: dict[str, Any], initial: dict[str, Any], observed_busy: bool) -> bool:
+def _task_id_from(value: Any) -> str:
+    data = _as_object(value)
+    for key in ("taskId", "task_id", "activeTaskId", "active_task_id"):
+        raw = data.get(key)
+        if raw is not None and not isinstance(raw, bool):
+            text = str(raw).strip()
+            if text:
+                return text
+    return ""
+
+
+def _status_matches_task(status: dict[str, Any], submitted_task_id: str, initial_task_id: str) -> bool:
+    st_id = _task_id_from(status)
+    if submitted_task_id:
+        return not st_id or st_id == submitted_task_id
+    if initial_task_id and st_id == initial_task_id:
+        return False
+    return True
+
+
+def _status_is_busy(status: dict[str, Any]) -> bool:
+    return (
+        _state(status) in _BUSY_STATES
+        or status.get("taskRunning") is True
+        or (
+            _state(status) not in _TERMINAL_STATES
+            and _state(status) != "idle"
+            and bool(status.get("activeTaskId") or status.get("active_task_id") or status.get("activeTurnId"))
+        )
+    )
+
+
+def _status_finished(
+    status: dict[str, Any],
+    initial: dict[str, Any],
+    observed_busy: bool,
+    *,
+    submitted_task_id: str = "",
+    initial_task_id: str = "",
+) -> bool:
+    if not _status_matches_task(status, submitted_task_id, initial_task_id):
+        return False
     state = _state(status)
     if state == "idle":
         # Starting the session can expose idle before an accepted task runs.
         return observed_busy or _new_result(status, initial)
+    st_id = _task_id_from(status)
     return state in _TERMINAL_STATES and (
-        observed_busy or state != _state(initial) or _new_result(status, initial)
-        or any(status.get(key) and status[key] != initial.get(key) for key in ("taskId", "task_id"))
+        observed_busy
+        or state != _state(initial)
+        or _new_result(status, initial)
+        or (bool(st_id) and st_id != initial_task_id)
     )
 
 
@@ -306,6 +394,13 @@ def _remaining(deadline: float, maximum: float | None = None) -> float:
     if seconds <= 0:
         raise TimeoutError("Koto task deadline elapsed")
     return seconds if maximum is None else min(seconds, maximum)
+
+
+def _is_unknown_confirm_policy_error(exc: _KotoHTTPError) -> bool:
+    if exc.code not in {400, 422}:
+        return False
+    text = exc.body.decode("utf-8", errors="replace")
+    return bool(_UNKNOWN_CONFIRM_POLICY_RE.search(text))
 
 
 def _submit_task(
@@ -321,10 +416,7 @@ def _submit_task(
         try:
             response = request("POST", "task", payload=payload, timeout=_remaining(deadline))
         except _KotoHTTPError as exc:
-            detail = exc.body.lower()
-            if exc.code not in {400, 422} or not any(
-                marker in detail for marker in (b"confirmpolicy", b"confirm_policy", b"unknown field")
-            ):
+            if not _is_unknown_confirm_policy_error(exc):
                 raise
             if interrupted.is_set():
                 return
@@ -335,11 +427,22 @@ def _submit_task(
         future.set_exception(exc)
 
 
-def _try_request(request: Callable[..., Any], method: str, endpoint: str, **kwargs: Any) -> Any:
-    try:
-        return request(method, endpoint, timeout=_CLEANUP_TIMEOUT, **kwargs)
-    except _HTTP_FAILURES:
-        return None
+def _try_request(request: Callable[..., Any], method: str, endpoint: str, *, timeout: float = _CLEANUP_TIMEOUT, **kwargs: Any) -> Any:
+    cap = max(0.05, float(timeout))
+    done: Future[Any] = Future()
+
+    def _run() -> None:
+        try:
+            done.set_result(request(method, endpoint, timeout=cap, **kwargs))
+        except _HTTP_FAILURES:
+            done.set_result(None)
+        except Exception:
+            done.set_result(None)
+
+    thread = threading.Thread(target=_run, name=f"hflow-koto-try-{endpoint}", daemon=True)
+    thread.start()
+    thread.join(timeout=cap)
+    return done.result() if done.done() else None
 
 
 @dataclass
@@ -388,8 +491,8 @@ def _watch_task(
 
     def deny(confirmation: str | int) -> _TaskOutcome:
         interrupted.set()
-        _try_request(request, "POST", "confirm", payload={"id": confirmation, "approve": False})
-        _try_request(request, "POST", "emergency-stop", payload={})
+        _try_request(request, "POST", "confirm", timeout=min(0.5, _CLEANUP_TIMEOUT), payload={"id": confirmation, "approve": False})
+        _try_request(request, "POST", "emergency-stop", timeout=_CLEANUP_TIMEOUT, payload={})
         return _TaskOutcome(
             status="blocked",
             reason="Fail-closed policy blocked Koto confirmation and requested an emergency stop",
@@ -407,41 +510,59 @@ def _watch_task(
         name="hflow-koto-task",
         daemon=True,
     ).start()
-    latest = {}
+    latest: dict[str, Any] = {}
     observed_busy = False
     next_poll = 0.0
     task_result = None
     task_error = ""
+    initial_task_id = _task_id_from(initial_status)
+    submitted_task_id = ""
     try:
         while time.monotonic() < deadline:
-            if future.done():
+            if future.done() and task_result is None and not task_error:
                 try:
                     task_result = future.result()
+                    submitted_task_id = _task_id_from(task_result)
                 except Exception as exc:
                     task_error = f"Koto task request failed: {_redact(str(exc))}"
-            completion = report_ready() or _task_finished(task_result)
+            task_done = _task_finished(task_result)
+            cb_ready = report_ready()
+            completion = cb_ready or task_done
             now = time.monotonic()
             if completion or task_error or now >= next_poll:
+                status_ok = False
+                matches_task = False
                 try:
-                    status = _as_object(request("GET", "status", timeout=_remaining(deadline, _POLL_REQUEST_TIMEOUT)))
+                    raw_status = request("GET", "status", timeout=_remaining(deadline, _POLL_REQUEST_TIMEOUT))
+                    if isinstance(raw_status, dict):
+                        status = raw_status
+                        status_ok = True
+                    else:
+                        status = {}
                 except _HTTP_FAILURES:
                     status = {}
                 next_poll = time.monotonic() + poll_interval
                 confirmation = _pending_confirmation(status)
                 if confirmation is not None:
                     return deny(confirmation)
-                if status:
-                    if _status_finished(status, initial_status, observed_busy):
+                if status_ok and status:
+                    matches_task = _status_matches_task(status, submitted_task_id, initial_task_id)
+                    if _status_finished(
+                        status,
+                        initial_status,
+                        observed_busy,
+                        submitted_task_id=submitted_task_id,
+                        initial_task_id=initial_task_id,
+                    ):
                         return _TaskOutcome(task_result, status)
-                    observed_busy |= (
-                        _state(status) in _BUSY_STATES
-                        or status.get("taskRunning") is True
-                        or bool(status.get("activeTaskId") or status.get("active_task_id") or status.get("activeTurnId"))
-                    )
-                    if _new_result(status, initial_status) and _state(status) not in _TERMINAL_STATES:
-                        latest = status
-                if completion:
-                    return _TaskOutcome(task_result, latest)
+                    if matches_task:
+                        observed_busy |= _status_is_busy(status)
+                        if _new_result(status, initial_status) and _state(status) not in _TERMINAL_STATES:
+                            latest = status
+                if task_done and status_ok:
+                    return _TaskOutcome(task_result, status or latest)
+                if cb_ready and status_ok and matches_task and not _status_is_busy(status):
+                    return _TaskOutcome(task_result, status or latest)
                 if task_error and time.monotonic() < deadline:
                     interrupted.set()
                     _try_request(request, "POST", "emergency-stop", payload={})
@@ -520,7 +641,19 @@ def _report_candidates(value: Any, depth: int = 0) -> Iterator[str | dict[str, A
             yield from _report_candidates(value.get(key), depth + 1)
 
 
-def _verdict_fallback(outcome: _TaskOutcome) -> str:
+def _native_error_text(outcome: _TaskOutcome, initial_status: dict[str, Any] | None = None) -> str:
+    initial = initial_status or {}
+    for src in (outcome.task_result, outcome.status_result):
+        if not isinstance(src, dict):
+            continue
+        for key in ("lastError", "error"):
+            val = str(src.get(key) or "").strip()
+            if val and val != str(initial.get(key) or "").strip():
+                return _redact(val)
+    return ""
+
+
+def _verdict_fallback(outcome: _TaskOutcome, initial_status: dict[str, Any] | None = None) -> str:
     states = {_state(outcome.task_result), _state(outcome.status_result)}
     if outcome.confirm_blocked:
         return "BLOCKED"
@@ -530,23 +663,49 @@ def _verdict_fallback(outcome: _TaskOutcome) -> str:
         return "BLOCKED"
     if states & _FAILED_STATES:
         return "FAIL"
-    if any(
-        isinstance(src, dict) and bool(str(src.get("lastError") or src.get("error") or "").strip())
-        for src in (outcome.task_result, outcome.status_result)
-    ):
+    if _native_error_text(outcome, initial_status):
         return "FAIL"
     return "PASS" if states & _TERMINAL_STATES else "BLOCKED"
 
 
-def _resolve_report(outcome: _TaskOutcome, callback: dict[str, Any]) -> dict[str, Any]:
-    fallback = _verdict_fallback(outcome)
+def _apply_native_failure(
+    report: dict[str, Any],
+    *,
+    fallback: str,
+    unsuccessful: bool,
+    native_error: str,
+) -> dict[str, Any]:
+    if unsuccessful or native_error:
+        report["overall"] = fallback
+        report["status"] = fallback
+        if native_error:
+            observations = list(report.get("observations") or [])
+            if native_error not in observations:
+                observations.append(f"Koto native error: {native_error}")
+            report["observations"] = observations
+            if not str(report.get("summary") or "").strip():
+                report["summary"] = native_error
+                report["notes"] = native_error
+    return report
+
+
+def _resolve_report(
+    outcome: _TaskOutcome,
+    callback: dict[str, Any],
+    *,
+    initial_status: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    fallback = _verdict_fallback(outcome, initial_status)
+    native_error = _native_error_text(outcome, initial_status)
+    states = {_state(outcome.task_result), _state(outcome.status_result)}
+    unsuccessful = bool(states & _UNSUCCESSFUL_STATES)
     if outcome.confirm_blocked or outcome.status in {"timeout", "capture_error"}:
         return normalize_agent_report({"summary": outcome.reason}, fallback_status=fallback)
     if callback:
-        return normalize_agent_report(_compact_value(callback), fallback_status=fallback)
+        report = normalize_agent_report(_compact_value(callback), fallback_status=fallback)
+        return _apply_native_failure(report, fallback=fallback, unsuccessful=unsuccessful, native_error=native_error)
 
     natural_report = None
-    states = {_state(outcome.task_result), _state(outcome.status_result)}
     terminal_task = outcome.task_result if _task_finished(outcome.task_result) else None
     for source in (terminal_task, outcome.status_result):
         for candidate in _report_candidates(source):
@@ -562,11 +721,11 @@ def _resolve_report(outcome: _TaskOutcome, callback: dict[str, Any]) -> dict[str
                         natural_report = report
                     continue
                 report = normalize_agent_report(_compact_value(report), fallback_status=fallback)
-            if states & _UNSUCCESSFUL_STATES:
-                report.update(overall=fallback, status=fallback)
-            return report
-    return natural_report or normalize_agent_report(
-        {"summary": "Koto ended the task without a verification report."},
+            return _apply_native_failure(report, fallback=fallback, unsuccessful=unsuccessful, native_error=native_error)
+    if natural_report is not None:
+        return _apply_native_failure(natural_report, fallback=fallback, unsuccessful=unsuccessful, native_error=native_error)
+    return normalize_agent_report(
+        {"summary": native_error or "Koto ended the task without a verification report."},
         fallback_status="BLOCKED" if fallback == "PASS" else fallback,
     )
 
@@ -650,7 +809,15 @@ def run_koto_capture(
             if not acquired:
                 result.update(status="skipped_unavailable", reason="Koto desktop lock is busy")
                 return result
-            purge_stale_keyframes(frames_dir)
+            if (
+                has_symlink_component(out)
+                or has_symlink_component(frames_dir, base=out)
+                or has_symlink_component(report_path, base=out)
+                or has_symlink_component(prompt_path, base=out)
+            ):
+                result.update(status="capture_error", reason="unsafe_output: symlink path rejected")
+                return result
+            purge_stale_keyframes(frames_dir, base_dir=out)
             report_path.unlink(missing_ok=True)
             if not probe["available"]:
                 result.update(status="skipped_unavailable", reason=probe["reason"])
@@ -691,6 +858,7 @@ def run_koto_capture(
                         get_active_window_rect=ops.get("get_active_window_rect", _default_get_active_window_rect),
                         get_display_bounds=ops.get("get_display_bounds", _get_display_bounds),
                         capture_screen=ops.get("capture_screen", _default_capture_screen),
+                        base_dir=out,
                     )
                     stop_frames = threading.Event()
                     frame_thread = threading.Thread(
@@ -707,7 +875,7 @@ def run_koto_capture(
                             lambda: report_server.event.is_set() or bool(_read_local_report(report_path)),
                         )
                         callback = _read_local_report(report_server.report_path) or _read_local_report(report_path)
-                        report = _resolve_report(outcome, callback)
+                        report = _resolve_report(outcome, callback, initial_status=initial_status)
                         result.update(
                             status=outcome.status or report["overall"].lower(),
                             reason=outcome.reason,

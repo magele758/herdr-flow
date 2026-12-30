@@ -275,12 +275,35 @@ _SENSITIVE_TELEMETRY_KEYS: frozenset[str] = frozenset({
     "authorization",
     "token",
     "access_token",
+    "accesstoken",
     "auth_token",
+    "authtoken",
+    "refresh_token",
+    "refreshtoken",
+    "id_token",
+    "idtoken",
+    "session_token",
+    "sessiontoken",
+    "xsec_token",
+    "xsectoken",
     "api_key",
     "apikey",
     "secret",
+    "client_secret",
+    "clientsecret",
+    "private_key",
+    "privatekey",
     "password",
+    "passwd",
 })
+
+
+def _is_sensitive_telemetry_key(key: str) -> bool:
+    low = str(key or "").strip().lower()
+    if low in _SENSITIVE_TELEMETRY_KEYS:
+        return True
+    norm = re.sub(r"[^a-z0-9]", "", low)
+    return norm in _SENSITIVE_TELEMETRY_KEYS
 
 _ANSI_FULL_RE = re.compile(
     r"(?:\x1b\]|\x9d)[\s\S]*?(?:\x07|\x1b\\|\x9c|\Z)"
@@ -362,7 +385,10 @@ _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:token|access_token|api_key|apikey|key|secret|auth|session|sig|signature|password)=)([^&#\s\"'<>]+)"
 )
 _SKYDRIVE_INLINE_SECRET_RE = re.compile(
-    r"(?i)\b((?:xsec_token|access_token|auth_token|api[_-]?key|token|password|passwd|secret)\s*[=:]\s*)([^\s\"'&,;]+)"
+    r"(?i)\b((?:xsec_token|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|api[_-]?key|apiKey|client[_-]?secret|clientSecret|private[_-]?key|privateKey|token|password|passwd|secret)\s*[=:]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s\"'&,;]+)"
+)
+_JSON_CREDENTIAL_RE = re.compile(
+    r"""(?i)(["'])(xsec_token|access[_-]?token|accessToken|auth[_-]?token|authToken|refresh[_-]?token|refreshToken|id[_-]?token|idToken|session[_-]?token|sessionToken|api[_-]?key|apiKey|client[_-]?secret|clientSecret|private[_-]?key|privateKey|token|password|passwd|secret|authorization|cookie|set-cookie)\1(\s*:\s*)(["'])([^"']*)\4"""
 )
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", re.IGNORECASE)
 _AGY_ERROR_RE = re.compile(r"AGY_ERROR:\s*(\{.*\})")
@@ -388,6 +414,7 @@ def _redact_text(text: str, *, max_chars: int = 500) -> str:
     out = _WEBHOOK_RE.sub("<REDACTED_URL>", out)
     out = _CRED_URL_RE.sub("<REDACTED_URL>", out)
     out = _QUERY_SECRET_RE.sub(r"\1<REDACTED_SECRET>", out)
+    out = _JSON_CREDENTIAL_RE.sub(r"\1\2\1\3\4<REDACTED_SECRET>\4", out)
     out = _HEADER_SECRET_RE.sub(r"\1<REDACTED_SECRET>", out)
     out = _BEARER_RE.sub("Bearer <REDACTED_SECRET>", out)
     out = _SECRET_TOKEN_RE.sub("<REDACTED_SECRET>", out)
@@ -444,7 +471,7 @@ def _redact_value(value: Any, *, depth: int = 0) -> Any:
         clean: dict[str, Any] = {}
         for k, v in value.items():
             key = str(k)
-            if key.strip().lower() in _SENSITIVE_TELEMETRY_KEYS:
+            if _is_sensitive_telemetry_key(key):
                 continue
             clean[key] = _redact_value(v, depth=depth + 1)
         return clean
@@ -477,6 +504,7 @@ def _coerce_structured_debug_payload(value: Any) -> Any:
 
 def _redact_debug_text(text: str, *, max_chars: int = MAX_SKYDRIVE_DEBUG_CHARS) -> str:
     cleaned = _redact_text(text, max_chars=0)
+    cleaned = _JSON_CREDENTIAL_RE.sub(r"\1\2\1\3\4<REDACTED_SECRET>\4", cleaned)
     cleaned = _SKYDRIVE_INLINE_SECRET_RE.sub(r"\1<REDACTED_SECRET>", cleaned)
     if max_chars > 0 and len(cleaned) > max_chars:
         return cleaned[:max_chars]
@@ -498,7 +526,7 @@ def _redact_structured_debug_payload(value: Any, *, depth: int = 0) -> Any:
         clean: dict[str, Any] = {}
         for raw_key, raw_val in value.items():
             key = str(raw_key)
-            if key.strip().lower() in _SENSITIVE_TELEMETRY_KEYS:
+            if _is_sensitive_telemetry_key(key):
                 continue
             clean[key] = _redact_structured_debug_payload(raw_val, depth=depth + 1)
         return clean
@@ -558,11 +586,10 @@ def _agent_report_label(telemetry: Mapping[str, Any] | None) -> str:
 
 
 def _lookup_agent_report(telemetry: Mapping[str, Any] | None) -> Any:
-    """Prefer agent_report/koto_report when relevant, falling back to skydive_report."""
+    """Prefer agent_report for Koto; preserve skydive_report precedence otherwise."""
     if not isinstance(telemetry, Mapping):
         return None
-    has_agent_report = _lookup_alias_value(telemetry, _AGENT_REPORT_ALIAS_KEYS) is not None
-    if _telemetry_driver(telemetry) == "koto" or has_agent_report:
+    if _telemetry_driver(telemetry) == "koto":
         order = (*_AGENT_REPORT_ALIAS_KEYS, *_SKYDRIVE_REPORT_ALIAS_KEYS)
     else:
         order = (*_SKYDRIVE_REPORT_ALIAS_KEYS, *_AGENT_REPORT_ALIAS_KEYS)
@@ -4596,15 +4623,47 @@ def run_vlm_review(
         "cost_usd": cost_meta,
     }
 
+    final_decision = evaluated["decision"]
+    final_p0 = list(evaluated["blocking_p0"])
+    final_fp = evaluated["error_fingerprint"]
+    if _telemetry_driver(redacted_tel) == "koto" and redacted_tel.get("koto_confirm_blocked") is True:
+        if not any(
+            isinstance(item, Mapping) and str(item.get("category") or "") in {"koto_confirm_blocked", "koto_report_failed"}
+            for item in final_p0
+        ):
+            report_obj = _coerce_structured_debug_payload(_lookup_agent_report(redacted_tel))
+            evidence_src = (
+                str(report_obj.get("summary") or report_obj.get("notes") or "")
+                if isinstance(report_obj, Mapping)
+                else ""
+            )
+            final_p0.append({
+                "severity": "P0",
+                "timestamp_sec": 0,
+                "category": "koto_confirm_blocked",
+                "summary": "Koto fail-closed policy blocked a confirmation prompt",
+                "evidence": _redact_debug_text(
+                    evidence_src or "Koto encountered pendingConfirm and stopped fail-closed.",
+                    max_chars=400,
+                ),
+                "suggested_fix": "Avoid triggering interactive confirmation dialogs during automated verification.",
+                "confidence": 1.0,
+                "source": "agent_report",
+            })
+        final_decision = "fail"
+        final_fp = compute_ui_error_fingerprint(final_p0)
+        if not summary or summary.lower().startswith("pass"):
+            summary = "Koto fail-closed policy blocked a confirmation prompt"
+
     return VlmReviewResult(
-        decision=evaluated["decision"],
+        decision=final_decision,
         summary=summary,
         inspected_artifacts=evaluated["inspected_artifacts"],
-        blocking_p0=evaluated["blocking_p0"],
+        blocking_p0=final_p0,
         advisory_p1=evaluated["advisory_p1"],
         gate_policy=evaluated["gate_policy"],
         review_meta=review_meta,
-        error_fingerprint=evaluated["error_fingerprint"],
+        error_fingerprint=final_fp,
         raw_output_tail=last_raw_tail,
         criteria_results=list(evaluated.get("criteria_results") or []),
         visual_evidence=list(evaluated.get("visual_evidence") or []),
