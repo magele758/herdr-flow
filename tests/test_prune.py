@@ -2775,6 +2775,38 @@ class PruneImageMediaAwaitingTtlAndUntrackedWorktreeTests(unittest.TestCase):
         self.assertIn("kf-01.png", note["pruned"])
         self.assertIn("frame-fresh.webp", note["pruned"])
 
+    def test_image_frames_and_evolve_queue_compact_in_one_pass(self) -> None:
+        art_root = self.runs / "run-planned" / "artifacts" / "art-1"
+        old_png = _write(art_root / "frame-0000.png", b"p" * 80)
+        _backdate(old_png, days=10)
+        queue = self.root / "evolve" / "queue.json"
+        queue.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        queue.write_text(json.dumps({
+            "schema_version": 1,
+            "proposals": {
+                "prp-pending": {"id": "prp-pending", "status": "pending", "created_at": now - 400 * 86400},
+                "prp-old": {"id": "prp-old", "status": "rejected", "updated_at": now - 400 * 86400},
+            },
+        }), encoding="utf-8")
+        policy = PrunePolicy(
+            runs_dir=self.runs,
+            tmp_dirs=[self.tmp_scan],
+            include_tmp=False,
+            include_terminals=False,
+            include_finished_terminals=False,
+            include_rule_evidence=False,
+            max_age_days=7.0,
+        )
+        applied = run_prune(policy, apply=True)
+        self.assertTrue(applied.ok, applied.errors)
+        kinds = {item.kind for item in applied.items}
+        self.assertIn("media", kinds)
+        self.assertIn("evolve_queue", kinds)
+        self.assertFalse(old_png.exists())
+        stored = json.loads(queue.read_text(encoding="utf-8"))
+        self.assertEqual(set(stored["proposals"]), {"prp-pending"})
+
     def test_stale_awaiting_closeout_expires_while_fresh_and_unmerged_stay_protected(self) -> None:
         db_path = self.root / "ledger.db"
         ledger = Ledger(db_path, self.runs)

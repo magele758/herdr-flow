@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -287,3 +288,79 @@ class PruneEvolveTests(unittest.TestCase):
         self.assertFalse(stored["backups"]["op-keep"]["pruned"])
         self.assertTrue(stored["backups"]["op-drop"]["pruned"])
         self.assertTrue(stored["proposals"]["prp-reverted"]["undo_unavailable"])
+
+    def _queue_file(self, payload: dict) -> Path:
+        path = self.backups.parent / "queue.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    def test_evolve_queue_compaction_drops_expired_terminal_and_keeps_pending(self) -> None:
+        now = time.time()
+        queue = self._queue_file({
+            "schema_version": 1,
+            "proposals": {
+                "prp-pending": {"id": "prp-pending", "status": "pending", "created_at": now - 400 * 86400},
+                "prp-snoozed": {"id": "prp-snoozed", "status": "snoozed", "created_at": now - 400 * 86400},
+                "prp-applying": {"id": "prp-applying", "status": "applying", "created_at": now - 400 * 86400},
+                "prp-expired": {"id": "prp-expired", "status": "dismissed", "dismissed_at": now - 90 * 86400},
+                "prp-fresh": {"id": "prp-fresh", "status": "applied", "applied_at": now - 86400},
+            },
+        })
+        original = queue.read_bytes()
+
+        dry = plan_prune(self.policy)
+        self.assertEqual(
+            [(item.kind, item.reason) for item in dry.items],
+            [("evolve_queue", "evolve_queue_compacted")],
+        )
+        self.assertEqual(queue.read_bytes(), original)
+
+        applied = run_prune(self.policy, apply=True)
+        self.assertTrue(applied.ok, applied.errors)
+        self.assertEqual(applied.deleted_count, 1)
+        stored = json.loads(queue.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(stored["proposals"]),
+            {"prp-pending", "prp-snoozed", "prp-applying", "prp-fresh"},
+        )
+        self.assertEqual(applied.reclaimed_bytes, applied.items[0].size_bytes)
+
+    def test_evolve_queue_cap_keeps_newest_and_proposals_owning_live_backups(self) -> None:
+        now = time.time()
+        proposals = {
+            f"prp-{index}": {
+                "id": f"prp-{index}", "status": "dismissed",
+                "dismissed_at": now - 60 * (index + 1),
+            }
+            for index in range(12)
+        }
+        proposals["prp-backed"] = {
+            "id": "prp-backed", "status": "applied", "applied_at": now - 60 * 4_000,
+            "backup_op_id": "op-live",
+        }
+        proposals["prp-pending"] = {"id": "prp-pending", "status": "pending"}
+        self._queue_file({"schema_version": 1, "proposals": proposals})
+        _tree(self.backups / "op-live", 1)
+        self.policy.evolve_queue_keep_last = 3
+        self.policy.evolve_queue_max_age_days = 1_000.0
+
+        result = run_prune(self.policy, apply=True)
+        self.assertTrue(result.ok, result.errors)
+        stored = json.loads((self.backups.parent / "queue.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(stored["proposals"]),
+            {"prp-0", "prp-1", "prp-2", "prp-backed", "prp-pending"},
+        )
+
+    def test_disable_switch_skips_evolve_queue_compaction(self) -> None:
+        queue = self._queue_file({
+            "schema_version": 1,
+            "proposals": {"prp-old": {"id": "prp-old", "status": "applied", "applied_at": 1.0}},
+        })
+        original = queue.read_bytes()
+        self.policy.include_evolve = False
+        result = run_prune(self.policy, apply=True)
+        self.assertTrue(result.ok, result.errors)
+        self.assertEqual(result.items, [])
+        self.assertEqual(queue.read_bytes(), original)
