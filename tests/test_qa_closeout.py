@@ -12,8 +12,8 @@ from hflow.contracts import AuditVerdict, CloseoutPolicy, EventEmitter, Executio
 from hflow import qa_closeout
 from hflow.model_stack import CatalogSnapshot, CliCatalogEntry, ModelStack, parse_model_attributes
 from hflow.qa_closeout import (
-    HETEROGENEOUS_AUDIT_PAIRS, _safe_temp_dir, next_escalation_action, run_closeout, run_qa_loop,
-    runner_family, select_audit_runner,
+    HETEROGENEOUS_AUDIT_PAIRS, _audit_verdict, _safe_temp_dir, classify_audit_defects,
+    next_escalation_action, run_closeout, run_qa_loop, runner_family, select_audit_runner,
 )
 
 
@@ -379,6 +379,330 @@ class QaLoopTests(unittest.TestCase):
                 self.assertFalse(result["passed"])
                 self.assertEqual(result["last_verdict"]["decision"], "inconclusive")
                 self.fix.assert_called_once()
+
+    def test_classify_audit_defects_structured_and_text_rules(self):
+        blocking, advisory = classify_audit_defects(
+            ["unlabeled text ignored"],
+            raw_payload={"blocking_defects": ["crash on None"], "advisory_defects": ["rename var"]},
+        )
+        self.assertEqual(blocking, ["crash on None"])
+        self.assertEqual(advisory, ["rename var"])
+
+        blocking, advisory = classify_audit_defects(
+            [],
+            raw_payload={"blocking_p0": ["auth bypass"], "advisory_p1": ["doc tweak", "auth bypass"]},
+        )
+        self.assertEqual(blocking, ["auth bypass"])
+        self.assertEqual(advisory, ["doc tweak"])
+
+        # Partial structured payload must remain fail-closed for unlabeled defects.
+        blocking, advisory = classify_audit_defects(
+            ["unlabeled bug", "minor nit"],
+            raw_payload={"advisory_defects": ["minor nit"]},
+        )
+        self.assertEqual(blocking, ["unlabeled bug"])
+        self.assertEqual(advisory, ["minor nit"])
+
+        # Empty structured stubs must not swallow real defects.
+        blocking, advisory = classify_audit_defects(
+            ["real crash", "[P2] style nit"],
+            raw_payload={"blocking_defects": [], "advisory_defects": []},
+        )
+        self.assertEqual(blocking, ["real crash"])
+        self.assertEqual(advisory, ["[P2] style nit"])
+
+        samples = [
+            "[P0] auth bypass",
+            "P0: null pointer",
+            "[blocking] broken migration",
+            "[critical] SQL injection",
+            "[blocker] tests fail",
+            "阻断: 越权访问",
+            "存在阻断缺陷",
+            "[P0] [suggestion] actually critical",
+            "空指针崩溃，建议增加判空",
+            "Missing rollback",
+            "[P1] rename helper",
+            "[P2] add docstring",
+            "[P3] typo in comment",
+            "【P2】补齐注释",
+            "P2: extract helper",
+            "P1 (non-blocking) move constant",
+            "[advisory] consider caching",
+            "[non-blocking] cleanup import",
+            "[suggestion] simplify loop",
+            "非阻断: 注释过时",
+            "命名可以优化（非阻断）",
+            "建议: 抽取公共函数",
+            "[建议] 简化循环",
+            "P2: 提取阻断逻辑到 helper",
+        ]
+        blocking, advisory = classify_audit_defects(samples)
+        self.assertEqual(blocking, samples[:10])
+        self.assertEqual(advisory, samples[10:])
+
+    def test_severity_gate_passes_advisory_only_and_preserves_suggestions(self):
+        self.spec.qa_policy.max_fix_rounds = 3
+        for payload, expected_items in (
+            (
+                {"passed": False, "summary": "Minor polish", "defects": ["[P1] rename var", "[P2] add comment"]},
+                ["[P1] rename var", "[P2] add comment"],
+            ),
+            (
+                {"passed": False, "blocking_p0": [], "advisory_p1": ["extract helper"]},
+                ["extract helper"],
+            ),
+            (
+                {"passed": False, "blocking_defects": [], "advisory_defects": ["P2: simplify branch"]},
+                ["P2: simplify branch"],
+            ),
+        ):
+            with self.subTest(payload=payload):
+                self.stream.truncate(0)
+                self.stream.seek(0)
+                self.emitter.history.clear()
+                self.audit.return_value = payload
+                self.fix.reset_mock()
+
+                result = self.qa()
+
+                self.assertTrue(result["passed"])
+                self.assertEqual(result["round"], 1)
+                self.fix.assert_not_called()
+                verdict = result["last_verdict"]
+                self.assertTrue(verdict["passed"])
+                self.assertEqual(verdict["decision"], "pass")
+                self.assertEqual(verdict["defects"], [])
+                self.assertEqual(result["advisory_defects"], expected_items)
+                for item in expected_items:
+                    self.assertIn(item, verdict["summary"])
+                audit_event = next(event for event in self.emitter.history if event["event"] == "audit_result")
+                self.assertEqual(audit_event["decision"], "pass")
+                self.assertEqual(audit_event["blocking_defects"], [])
+                self.assertEqual(audit_event["advisory_defects"], expected_items)
+
+        # Optional verify omitted (verification_ok=True, verify_passed=False) still honors advisory-only pass.
+        self.spec.verify_command = ""
+        self.emitter.history.clear()
+        self.audit.return_value = {"passed": False, "defects": ["[P2] rename helper"]}
+        result = self.qa()
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["advisory_defects"], ["[P2] rename helper"])
+
+        # Disabling severity_gate via policy keeps non-blocking fail strictly failing.
+        self.spec.verify_command = "python3 -m unittest"
+        self.spec.qa_policy.max_fix_rounds = 1
+        self.spec.qa_policy.severity_gate = False
+        self.audit.return_value = {"passed": False, "defects": ["[P2] rename helper"]}
+        result = self.qa()
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["last_verdict"]["decision"], "fail")
+
+    def test_severity_gate_still_blocks_p0_verify_fail_inconclusive_and_infra_errors(self):
+        self.spec.qa_policy.max_fix_rounds = 1
+        self.audit.return_value = {
+            "passed": False,
+            "defects": ["[P0] crash on empty input", "[P2] rename helper"],
+        }
+        result = self.qa()
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["last_verdict"]["decision"], "fail")
+        self.assertEqual(result["last_verdict"]["defects"], ["[P0] crash on empty input"])
+        self.assertEqual(result["advisory_defects"], ["[P2] rename helper"])
+        audit_event = next(event for event in reversed(self.emitter.history) if event["event"] == "audit_result")
+        self.assertEqual(audit_event["blocking_defects"], ["[P0] crash on empty input"])
+        self.assertEqual(audit_event["advisory_defects"], ["[P2] rename helper"])
+
+        # Mixed P0 + P1 in structured fields and explicit P0 with passed=True must still block.
+        for bad_payload in (
+            {"passed": False, "blocking_p0": ["data loss"], "advisory_p1": ["style nit"]},
+            {"passed": True, "defects": ["[P0] auth bypass"]},
+            {"passed": True, "blocking_defects": ["auth bypass"]},
+            {"passed": False, "defects": []},
+            {"decision": "inconclusive", "passed": False, "defects": ["[P2] nit"], "summary": "incomplete"},
+            {"passed": False, "defects": ["[P2] nit"], "summary": "Audit timed out"},
+            {"passed": False, "defects": ["[P2] nit"], "failure_domain": "sandbox_error"},
+        ):
+            with self.subTest(bad_payload=bad_payload):
+                self.audit.return_value = bad_payload
+                result = self.qa()
+                self.assertFalse(result["passed"])
+
+        # Direct _audit_verdict with verify_passed=False must never promote advisory-only failure.
+        verdict = _audit_verdict(
+            {"passed": False, "defects": ["[P2] nit"]},
+            "codex",
+            verify_passed=False,
+        )
+        self.assertFalse(verdict.passed)
+        self.assertEqual(verdict.decision, "fail")
+
+    def test_max_fix_rounds_hard_bounds_and_none_fallback(self):
+        self.audit.return_value = {"passed": False, "defects": ["[P0] persistent defect"]}
+        for raw, tier, expected in (
+            (None, "medium", 2),
+            ("invalid", "medium", 2),
+            (True, "medium", 2),
+            (float("nan"), "medium", 2),
+            (float("inf"), "medium", 2),
+            (0, "medium", 1),
+            (-5, "medium", 1),
+            (50, "medium", 10),
+            (50, "trivial", 3),
+            (None, "trivial", 2),
+        ):
+            with self.subTest(raw=raw, tier=tier):
+                self.spec.risk_tier = tier
+                self.spec.qa_policy.risk_tier = tier
+                self.spec.qa_policy.skip_audit = tier == "trivial"
+                self.spec.qa_policy.max_fix_rounds = raw
+                self.verify.return_value = tier != "trivial"
+                self.fix.reset_mock()
+                result = self.qa()
+                self.assertEqual(result["max_rounds"], expected)
+                if raw == 50 and tier == "medium":
+                    # Non-convergence aborts early before burning all 10 rounds.
+                    self.assertEqual(result["round"], 3)
+                    self.assertTrue(result["circuit_breaker"].startswith("qa_non_convergence:"))
+                else:
+                    self.assertEqual(result["round"], expected)
+
+    def test_non_convergence_early_abort_consolidates_defects(self):
+        self.spec.qa_policy.max_fix_rounds = 10
+        self.audit.side_effect = [
+            {"passed": False, "defects": ["[P0] bug A", "[P2] nit 1"]},
+            {"passed": False, "defects": ["[P0] bug A", "[P0] bug B", "[P2] nit 1"]},
+            {"passed": False, "defects": ["[P0] bug B", "[P0] bug C", "[P2] nit 2"]},
+            {"passed": False, "defects": ["[P0] should never run"]},
+        ]
+
+        result = self.qa()
+
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["round"], 3)
+        self.assertEqual(self.audit.call_count, 3)
+        self.assertEqual(self.fix.call_count, 2)
+        self.assertTrue(result["circuit_breaker"].startswith("qa_non_convergence:"))
+        expected_consolidated = ["[P0] bug B", "[P0] bug C", "[P2] nit 1", "[P2] nit 2"]
+        self.assertEqual(result["consolidated_defects"], expected_consolidated)
+        for item in expected_consolidated:
+            self.assertIn(item, result["last_verdict"]["summary"])
+        esc_events = [event for event in self.emitter.history if event["event"] == "qa_escalation"]
+        abort_event = esc_events[-1]
+        self.assertEqual(abort_event["action"], "abort_non_convergence")
+        self.assertEqual(abort_event["round"], 3)
+        self.assertEqual(abort_event["consolidated_defects"], expected_consolidated)
+
+    def test_non_convergence_respects_explicit_policy_rounds_and_resets_on_progress(self):
+        self.spec.qa_policy.max_fix_rounds = 10
+        self.spec.qa_policy.non_convergence_abort_rounds = 2
+        self.audit.side_effect = [
+            {"passed": False, "score": 0.50, "defects": ["[P0] bug A", "[P0] bug B"]},
+            {"passed": False, "score": 0.51, "defects": ["[P0] bug A", "[P0] bug B"]},
+            {"passed": False, "score": 0.51, "defects": ["[P0] bug A", "[P0] bug B"]},
+        ]
+        result = self.qa()
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["round"], 3)
+        self.assertTrue(result["circuit_breaker"].startswith("qa_non_convergence:"))
+
+        # Reducing blocking defects resets non-convergence streak and allows passing.
+        self.emitter.history.clear()
+        self.audit.side_effect = [
+            {"passed": False, "defects": ["[P0] a", "[P0] b", "[P0] c"]},
+            {"passed": False, "defects": ["[P0] b", "[P0] c"]},
+            {"passed": False, "defects": ["[P0] c"]},
+            {"passed": True},
+        ]
+        result = self.qa()
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["round"], 4)
+        self.assertIsNone(result["circuit_breaker"])
+
+    def test_incremental_audit_args_passed_from_round_two_and_backward_compatible(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        repo = Path(temp.name).resolve()
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "QA Test"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "qa@example.invalid"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=repo, check=True)
+        (repo / "app.py").write_text("v1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "v1"], cwd=repo, check=True)
+        sha1 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+        def fix_and_commit(_round, _defects, _feedback, _runner):
+            (repo / "app.py").write_text("v2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "v2"], cwd=repo, check=True)
+
+        calls = []
+
+        def incremental_audit(work_dir, runner, *, depth, incremental_base_sha="", prior_defects=None, qa_round=1):
+            calls.append((work_dir, runner, depth, incremental_base_sha, list(prior_defects or []), qa_round))
+            if qa_round == 1:
+                return {"passed": False, "defects": ["[P0] broken edge case", "[P2] rename var"]}
+            return {"passed": True, "summary": "verified delta"}
+
+        self.spec.qa_policy.max_fix_rounds = 3
+        result = run_qa_loop(
+            self.spec,
+            work_dir=str(repo),
+            primary_runner="omp",
+            run_verify_fn=self.verify,
+            run_audit_fn=incremental_audit,
+            run_fix_fn=fix_and_commit,
+            emitter=self.emitter,
+        )
+        self.assertTrue(result["passed"])
+        self.assertEqual(calls, [
+            (str(repo), "codex", "lightweight", "", [], 1),
+            (str(repo), "codex", "lightweight", sha1, ["[P0] broken edge case"], 2),
+        ])
+
+        # subject_sha fallback and **kwargs support.
+        kw_calls = []
+
+        def kwargs_audit(work_dir, runner, **kwargs):
+            kw_calls.append(kwargs)
+            if kwargs["qa_round"] == 1:
+                return {"passed": False, "subject_sha": "sha-from-verdict-1", "defects": ["[P0] bug"]}
+            return {"passed": True}
+
+        result = run_qa_loop(
+            self.spec,
+            work_dir="/nonexistent-dir",
+            primary_runner="omp",
+            run_verify_fn=self.verify,
+            run_audit_fn=kwargs_audit,
+            run_fix_fn=self.fix,
+            emitter=self.emitter,
+        )
+        self.assertTrue(result["passed"])
+        self.assertEqual(kw_calls, [
+            {"depth": "lightweight", "incremental_base_sha": "", "prior_defects": [], "qa_round": 1},
+            {"depth": "lightweight", "incremental_base_sha": "sha-from-verdict-1", "prior_defects": ["[P0] bug"], "qa_round": 2},
+        ])
+
+        # Legacy callback without incremental parameters still works unchanged.
+        legacy_calls = []
+
+        def legacy_audit(work_dir, runner, *, depth):
+            legacy_calls.append((work_dir, runner, depth))
+            return {"passed": True}
+
+        result = run_qa_loop(
+            self.spec,
+            work_dir="/feature",
+            primary_runner="omp",
+            run_verify_fn=self.verify,
+            run_audit_fn=legacy_audit,
+            run_fix_fn=self.fix,
+            emitter=self.emitter,
+        )
+        self.assertTrue(result["passed"])
+        self.assertEqual(legacy_calls, [("/feature", "codex", "lightweight")])
 
 
 class QaPolicyTests(unittest.TestCase):
