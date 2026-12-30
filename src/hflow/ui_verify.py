@@ -683,9 +683,10 @@ def _write_private(path: Path, content: str) -> None:
     fd = os.open(path, flags, 0o600)
     try:
         os.write(fd, content.encode("utf-8"))
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
     finally:
         os.close(fd)
-    os.chmod(path, 0o600)
 
 
 def _loopback_url(url: str) -> bool:
@@ -3041,6 +3042,29 @@ def run_ui_verification(
                         status = decision
             except Exception as exc:
                 summary = redact_text(f"{summary} publish_failed: {exc}".strip(), limit=300)
+                if koto_confirm_blocked and hasattr(memory, "submit_verdict"):
+                    # Ensure closeout never falls back to a prior same-SHA PASS if artifact I/O fails.
+                    try:
+                        fallback_verdict = AuditVerdict(
+                            passed=False,
+                            verify_passed=True,
+                            auditor_runner=policy.reviewer or "ui_verify",
+                            summary=f"UI visual: P0×{len(review.blocking_p0)} {summary}".strip(),
+                            kind="ui_visual",
+                            decision="fail",
+                            run_id=run_id,
+                            task_id=task_id,
+                            attempt_id=attempt_id,
+                            subject_sha=subject_sha,
+                            findings=[_telemetry_summary(capture), *[dict(item) for item in review.blocking_p0]],
+                            error_fingerprint=review.error_fingerprint or "",
+                        )
+                        submitted = memory.submit_verdict(fallback_verdict)
+                        if isinstance(submitted, tuple) and len(submitted) >= 2 and isinstance(submitted[1], AuditVerdict):
+                            fallback_verdict = submitted[1]
+                        verdict_id = str(fallback_verdict.verdict_id or "")
+                    except Exception:
+                        pass
     finally:
         if active_lock is not None:
             try:
@@ -3281,7 +3305,9 @@ def closeout_gate(
     verdicts = _list_ui_verdicts(ledger, run_id)
     latest = verdicts[-1] if verdicts else None
     ui_changed = _paths_hit_ui(changed_paths)
-    if mode == "off" or (mode == "auto" and not ui_changed and latest is None):
+    if (mode == "off" and not (latest is not None and _verdict_has_koto_confirm_block(latest))) or (
+        mode == "auto" and not ui_changed and latest is None
+    ):
         return UiVerifyGateResult(state="off", blocked=False, run_id=run_id, head_sha=head_sha)
     if latest is None:
         required = bool(pol.required) if policy is not None else False

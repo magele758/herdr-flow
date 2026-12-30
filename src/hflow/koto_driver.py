@@ -738,29 +738,32 @@ def _is_sole_unknown_confirm_policy_entry(value: Any, depth: int = 0) -> bool:
     if isinstance(value, str):
         return _is_sole_unknown_confirm_policy_text(value)
     if isinstance(value, list):
-        if not value:
+        if not value or len(value) > 40:
             return False
-        return all(_is_sole_unknown_confirm_policy_entry(item, depth + 1) for item in value[:40])
+        return all(_is_sole_unknown_confirm_policy_entry(item, depth + 1) for item in value)
     if isinstance(value, dict):
-        for list_key in _ERROR_LIST_KEYS:
-            if list_key in value and isinstance(value[list_key], list):
+        present_list_keys = [k for k in _ERROR_LIST_KEYS if k in value and isinstance(value[k], list)]
+        if present_list_keys:
+            for list_key in present_list_keys:
                 items = value[list_key]
-                if not items:
+                if not items or len(items) > 40:
                     return False
-                if not all(_is_sole_unknown_confirm_policy_entry(item, depth + 1) for item in items[:40]):
+                if not all(_is_sole_unknown_confirm_policy_entry(item, depth + 1) for item in items):
                     return False
-                # Ensure no top-level descriptive error contradicts or adds another failure.
-                for k, v in value.items():
-                    if k == list_key or re.sub(r"[^a-z0-9]", "", k.lower()) in _ERROR_METADATA_KEYS:
+            for k, v in value.items():
+                if k in present_list_keys or re.sub(r"[^a-z0-9]", "", k.lower()) in _ERROR_METADATA_KEYS:
+                    continue
+                if isinstance(v, str) and v.strip():
+                    if _ERROR_CODE_TOKEN_RE.fullmatch(v.strip()) or v.strip().lower() in {
+                        "validation error", "validation failed", "bad request", "invalid request",
+                    }:
                         continue
-                    if isinstance(v, str) and v.strip():
-                        if _ERROR_CODE_TOKEN_RE.fullmatch(v.strip()) or v.strip().lower() in {
-                            "validation error", "validation failed", "bad request", "invalid request",
-                        }:
-                            continue
-                        if not _is_sole_unknown_confirm_policy_text(v):
-                            return False
-                return True
+                    if not _is_sole_unknown_confirm_policy_text(v):
+                        return False
+                elif isinstance(v, (list, dict)):
+                    if not _is_sole_unknown_confirm_policy_entry(v, depth + 1):
+                        return False
+            return True
         matched_any = False
         for k, v in list(value.items())[:40]:
             norm_k = re.sub(r"[^a-z0-9]", "", k.lower())
@@ -945,7 +948,7 @@ def _watch_task(
         daemon=True,
     ).start()
     latest: dict[str, Any] = {}
-    recorded_failure: dict[str, Any] = {}
+    recorded_failures_by_task: dict[str, dict[str, Any]] = {}
     busy_task_ids: set[str] = set()
     observed_busy_idless = False
     error_cleared = False
@@ -958,19 +961,23 @@ def _watch_task(
     def _observed_busy_for_task() -> bool:
         if submitted_task_id:
             return (submitted_task_id in busy_task_ids) or observed_busy_idless
-        return observed_busy_idless or bool(busy_task_ids)
+        return observed_busy_idless
+
+    def _recorded_failure_for_task() -> dict[str, Any]:
+        if submitted_task_id:
+            return recorded_failures_by_task.get(submitted_task_id) or recorded_failures_by_task.get("") or {}
+        return recorded_failures_by_task.get("") or {}
 
     def _capture_failure(status: dict[str, Any]) -> None:
-        nonlocal recorded_failure
-        if _state(status) in _UNSUCCESSFUL_STATES or _has_explicit_failure_flag(status):
-            recorded_failure = dict(status)
-            return
         st_id = _task_id_from(status)
+        if _state(status) in _UNSUCCESSFUL_STATES or _has_explicit_failure_flag(status):
+            recorded_failures_by_task[st_id] = dict(status)
+            return
         is_distinct = bool(st_id) and st_id != initial_task_id
         for key in ("lastError", "error"):
             val = str(status.get(key) or "").strip()
             if val and (val != str(initial_status.get(key) or "").strip() or is_distinct or error_cleared):
-                recorded_failure = dict(status)
+                recorded_failures_by_task[st_id] = dict(status)
                 return
 
     try:
@@ -1019,6 +1026,12 @@ def _watch_task(
                         if has_task_pending:
                             return deny(task_confirm_id)
                 observed_busy = _observed_busy_for_task()
+                if status_ok and status:
+                    matches_task = _status_matches_task(status, submitted_task_id, initial_task_id)
+                    if matches_task:
+                        if not str(status.get("lastError") or "").strip() and not str(status.get("error") or "").strip():
+                            error_cleared = True
+                        _capture_failure(status)
                 if task_error and time.monotonic() < deadline:
                     interrupted.set()
                     _try_request(request, "POST", "emergency-stop", payload={})
@@ -1029,14 +1042,9 @@ def _watch_task(
                         task_error,
                         observed_busy=observed_busy,
                         error_cleared=error_cleared,
-                        recorded_failure=recorded_failure,
+                        recorded_failure=_recorded_failure_for_task(),
                     )
                 if status_ok and status:
-                    matches_task = _status_matches_task(status, submitted_task_id, initial_task_id)
-                    if matches_task:
-                        if not str(status.get("lastError") or "").strip() and not str(status.get("error") or "").strip():
-                            error_cleared = True
-                        _capture_failure(status)
                     if post_settled and _status_finished(
                         status,
                         initial_status,
@@ -1049,7 +1057,7 @@ def _watch_task(
                             status,
                             observed_busy=observed_busy,
                             error_cleared=error_cleared,
-                            recorded_failure=recorded_failure,
+                            recorded_failure=_recorded_failure_for_task(),
                         )
                     if matches_task:
                         if _status_is_busy(status):
@@ -1074,7 +1082,7 @@ def _watch_task(
                         status or latest,
                         observed_busy=observed_busy,
                         error_cleared=error_cleared,
-                        recorded_failure=recorded_failure,
+                        recorded_failure=_recorded_failure_for_task(),
                     )
                 if cb_ready and post_settled and status_ok and _cb_status_confirmed(
                     status,
@@ -1088,7 +1096,7 @@ def _watch_task(
                         status or latest,
                         observed_busy=observed_busy,
                         error_cleared=error_cleared,
-                        recorded_failure=recorded_failure,
+                        recorded_failure=_recorded_failure_for_task(),
                     )
             # A synchronous task or report callback can finish between status polls.
             time.sleep(max(0.0, min(0.05, next_poll - time.monotonic(), deadline - time.monotonic())))
@@ -1101,7 +1109,7 @@ def _watch_task(
             "Koto timed out waiting for task completion",
             observed_busy=_observed_busy_for_task(),
             error_cleared=error_cleared,
-            recorded_failure=recorded_failure,
+            recorded_failure=_recorded_failure_for_task(),
         )
     finally:
         interrupted.set()
