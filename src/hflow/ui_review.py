@@ -510,6 +510,72 @@ def _redact_structured_debug_payload(value: Any, *, depth: int = 0) -> Any:
     return _redact_debug_text(str(value), max_chars=400)
 
 
+_AGENT_REPORT_ALIAS_KEYS: tuple[str, ...] = (
+    "agent_report",
+    "agentReport",
+    "koto_report",
+    "kotoReport",
+)
+_SKYDRIVE_REPORT_ALIAS_KEYS: tuple[str, ...] = ("skydive_report", "skydiveReport")
+_SERVER_LOG_ALIAS_KEYS: tuple[str, ...] = ("server_logs", "serverLogs")
+_KOTO_DEBUG_ALIAS_KEYS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("koto_logs", ("koto_logs", "kotoLogs")),
+    ("koto_telemetry", ("koto_telemetry", "kotoTelemetry")),
+    ("koto_snapshot", ("koto_snapshot", "kotoSnapshot")),
+)
+_AGENT_DEBUG_KEYS: tuple[tuple[str, ...], ...] = (
+    _AGENT_REPORT_ALIAS_KEYS,
+    _SKYDRIVE_REPORT_ALIAS_KEYS,
+    _SERVER_LOG_ALIAS_KEYS,
+    *(aliases for _canonical, aliases in _KOTO_DEBUG_ALIAS_KEYS),
+)
+
+
+def _lookup_alias_value(mapping: Mapping[str, Any] | None, keys: tuple[str, ...]) -> Any:
+    """Return the first non-None value among alias ``keys`` (camelCase/snake_case tolerant)."""
+    if not isinstance(mapping, Mapping):
+        return None
+    for key in keys:
+        if key in mapping and mapping.get(key) is not None:
+            return mapping.get(key)
+    return None
+
+
+def _telemetry_driver(telemetry: Mapping[str, Any] | None) -> str:
+    if not isinstance(telemetry, Mapping):
+        return ""
+    return str(telemetry.get("driver") or "").strip().lower()
+
+
+def _agent_report_label(telemetry: Mapping[str, Any] | None) -> str:
+    """Human-readable label for the structured desktop-agent report source."""
+    driver = _telemetry_driver(telemetry)
+    if driver == "koto":
+        return "Koto"
+    if driver == "skydive" or _lookup_alias_value(telemetry, _SKYDRIVE_REPORT_ALIAS_KEYS) is not None:
+        return "Skydive"
+    return "Desktop agent"
+
+
+def _lookup_agent_report(telemetry: Mapping[str, Any] | None) -> Any:
+    """Prefer agent_report/koto_report when relevant, falling back to skydive_report."""
+    if not isinstance(telemetry, Mapping):
+        return None
+    has_agent_report = _lookup_alias_value(telemetry, _AGENT_REPORT_ALIAS_KEYS) is not None
+    if _telemetry_driver(telemetry) == "koto" or has_agent_report:
+        order = (*_AGENT_REPORT_ALIAS_KEYS, *_SKYDRIVE_REPORT_ALIAS_KEYS)
+    else:
+        order = (*_SKYDRIVE_REPORT_ALIAS_KEYS, *_AGENT_REPORT_ALIAS_KEYS)
+    return _lookup_alias_value(telemetry, order)
+
+
+def _has_agent_debug_payload(telemetry_obj: Mapping[str, Any] | None) -> bool:
+    """True when any structured desktop-agent report/log payload is present."""
+    if not isinstance(telemetry_obj, Mapping):
+        return False
+    return any(_lookup_alias_value(telemetry_obj, keys) is not None for keys in _AGENT_DEBUG_KEYS)
+
+
 def _redact_telemetry(telemetry: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(telemetry, Mapping):
         return {}
@@ -524,10 +590,22 @@ def _redact_telemetry(telemetry: dict[str, Any] | None) -> dict[str, Any]:
     if logs is not None:
         sanitized["server_logs"] = _redact_structured_debug_payload(logs)
         sanitized.pop("serverLogs", None)
+    agent_report = _lookup_alias_value(telemetry, _AGENT_REPORT_ALIAS_KEYS)
+    if agent_report is not None:
+        sanitized["agent_report"] = _redact_structured_debug_payload(agent_report)
+    for alias in _AGENT_REPORT_ALIAS_KEYS[1:]:
+        sanitized.pop(alias, None)
+    for canonical, aliases in _KOTO_DEBUG_ALIAS_KEYS:
+        debug_value = _lookup_alias_value(telemetry, aliases)
+        if debug_value is not None:
+            sanitized[canonical] = _redact_structured_debug_payload(debug_value)
+        for alias in aliases:
+            if alias != canonical:
+                sanitized.pop(alias, None)
     return sanitized
 
 
-def _skydive_report_cases(report: Any) -> list[Any]:
+def _agent_report_cases(report: Any) -> list[Any]:
     report = _coerce_structured_debug_payload(report)
     if not isinstance(report, Mapping):
         return []
@@ -538,34 +616,61 @@ def _skydive_report_cases(report: Any) -> list[Any]:
     return []
 
 
-def _format_skydive_vlm_section(telemetry_obj: Mapping[str, Any] | None) -> list[str]:
+def _skydive_report_cases(report: Any) -> list[Any]:
+    """Backward-compatible alias for :func:`_agent_report_cases`."""
+    return _agent_report_cases(report)
+
+
+def _format_agent_vlm_section(telemetry_obj: Mapping[str, Any] | None) -> list[str]:
+    """Render structured desktop-agent report/log context for the VLM prompt (Koto/Skydive/agent)."""
     if not isinstance(telemetry_obj, Mapping):
         return []
-    report = _telemetry_lookup(telemetry_obj, "skydive_report", "skydiveReport")
-    logs = _telemetry_lookup(telemetry_obj, "server_logs", "serverLogs")
+    label = _agent_report_label(telemetry_obj)
+    report = _lookup_agent_report(telemetry_obj)
+    logs = _lookup_alias_value(telemetry_obj, _SERVER_LOG_ALIAS_KEYS)
+    koto_extras: list[tuple[str, str, Any]] = []
+    for canonical, aliases in _KOTO_DEBUG_ALIAS_KEYS:
+        value = _lookup_alias_value(telemetry_obj, aliases)
+        if value is not None and value != {} and value != []:
+            koto_extras.append((canonical, canonical.replace("_", " ").capitalize(), value))
     if report is None and logs is None:
-        return []
+        if not koto_extras:
+            return []
 
     lines: list[str] = [
         "",
-        "Skydive structured report and correlated server logs:",
-        "You MAY use the provided Skydive report and server/application logs as debugging evidence in addition to visible keyframes.",
-        "Cross-check Skydive case statuses (PASS/FAIL/BLOCKED) and evidence against the captured keyframes.",
+        f"{label} structured report and correlated server logs:",
+        f"You MAY use the provided {label} report and server/application logs as debugging evidence in addition to visible keyframes.",
+        f"Cross-check {label} case statuses (PASS/FAIL/BLOCKED) and evidence against the captured keyframes.",
         "Correlate any UI failures or BLOCKED cases with server_logs error lines and stack traces to pinpoint actionable root causes.",
         "Put those root causes and concrete fix suggestions in blocking_p0 defects (suggested_fix + evidence).",
     ]
 
     report_obj = _coerce_structured_debug_payload(report)
     if isinstance(report_obj, Mapping):
-        status = str(report_obj.get("status") or report_obj.get("overall") or "").strip()
+        status = str(
+            report_obj.get("status") or report_obj.get("overall") or report_obj.get("overall_status") or ""
+        ).strip()
         if status:
-            lines.append(f"Skydive overall status: {_redact_debug_text(status, max_chars=80)}")
+            lines.append(f"{label} overall status: {_redact_debug_text(status, max_chars=80)}")
         notes = report_obj.get("notes") or report_obj.get("summary")
         if isinstance(notes, str) and notes.strip():
-            lines.append(f"Skydive notes: {_redact_debug_text(notes, max_chars=400)}")
-        cases = _skydive_report_cases(report_obj)
+            lines.append(f"{label} notes: {_redact_debug_text(notes, max_chars=400)}")
+        observations = report_obj.get("observations")
+        if isinstance(observations, str):
+            observations = [observations]
+        if isinstance(observations, list) and observations:
+            rendered_obs: list[str] = []
+            for obs in observations[:12]:
+                text = _redact_debug_text(_extract_entry_text(obs), max_chars=300).strip()
+                if text:
+                    rendered_obs.append(f"- {text}")
+            if rendered_obs:
+                lines.append(f"{label} observations:")
+                lines.extend(rendered_obs)
+        cases = _agent_report_cases(report_obj)
         if cases:
-            lines.append("Skydive cases:")
+            lines.append(f"{label} cases:")
             for index, case in enumerate(cases[:20], 1):
                 if isinstance(case, Mapping):
                     name = str(
@@ -578,15 +683,21 @@ def _format_skydive_vlm_section(telemetry_obj: Mapping[str, Any] | None) -> list
                     case_status = str(case.get("status") or case.get("result") or "").strip() or "UNKNOWN"
                     evidence = case.get("evidence") or case.get("notes") or case.get("detail") or ""
                     evidence_text = _redact_debug_text(str(evidence), max_chars=240) if evidence else ""
-                    label = _redact_debug_text(name, max_chars=160)
+                    case_label = _redact_debug_text(name, max_chars=160)
                     if evidence_text:
-                        lines.append(f"- [{case_status}] {label}: {evidence_text}")
+                        lines.append(f"- [{case_status}] {case_label}: {evidence_text}")
                     else:
-                        lines.append(f"- [{case_status}] {label}")
+                        lines.append(f"- [{case_status}] {case_label}")
                 else:
                     lines.append(f"- {_redact_debug_text(str(case), max_chars=240)}")
     elif report is not None:
-        lines.append(f"Skydive report: {_redact_debug_text(str(report), max_chars=800)}")
+        lines.append(f"{label} report: {_redact_debug_text(str(report), max_chars=800)}")
+
+    for _canonical, title, extra_value in koto_extras:
+        dumped_extra = json.dumps(extra_value, ensure_ascii=False, separators=(",", ":"))
+        if len(dumped_extra) > MAX_SKYDRIVE_DEBUG_CHARS:
+            dumped_extra = dumped_extra[:MAX_SKYDRIVE_DEBUG_CHARS] + "...(truncated)"
+        lines.extend([f"{title}:", dumped_extra])
 
     log_items = _coerce_structured_debug_payload(logs)
     if isinstance(log_items, Mapping):
@@ -613,15 +724,31 @@ def _format_skydive_vlm_section(telemetry_obj: Mapping[str, Any] | None) -> list
 
     compact = {
         key: telemetry_obj.get(key)
-        for key in ("driver", "skydive_report", "server_logs")
+        for key in (
+            "driver",
+            *_AGENT_REPORT_ALIAS_KEYS,
+            *_SKYDRIVE_REPORT_ALIAS_KEYS,
+            *_SERVER_LOG_ALIAS_KEYS,
+            *(alias for _canonical, aliases in _KOTO_DEBUG_ALIAS_KEYS for alias in aliases),
+        )
         if key in telemetry_obj
     }
     if compact:
         dumped = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
         if len(dumped) > MAX_SKYDRIVE_PROMPT_CHARS:
             dumped = dumped[:MAX_SKYDRIVE_PROMPT_CHARS] + "...(truncated)"
-        lines.extend(["Redacted Skydive/server-log payload:", dumped])
+        header = (
+            "Redacted Skydive/server-log payload:"
+            if label == "Skydive"
+            else f"Redacted {label}/logs payload:"
+        )
+        lines.extend([header, dumped])
     return lines
+
+
+def _format_skydive_vlm_section(telemetry_obj: Mapping[str, Any] | None) -> list[str]:
+    """Backward-compatible alias for :func:`_format_agent_vlm_section`."""
+    return _format_agent_vlm_section(telemetry_obj)
 
 
 # ---------------------------------------------------------------------------
@@ -1525,14 +1652,18 @@ def run_stage0_precheck(
     elif isinstance(req_failed, int) and not isinstance(req_failed, bool) and req_failed > 0:
         soft_signals.append(f"Failed network requests={req_failed}")
 
-    # Skydive FAIL/BLOCKED cases and correlated server-log errors are soft signals for VLM;
-    # they must not Stage-0 short-circuit, so reviewers can still inspect keyframes + logs.
-    report = _coerce_structured_debug_payload(_telemetry_lookup(tel, "skydive_report", "skydiveReport"))
+    # Desktop-agent (Skydive/Koto) FAIL/BLOCKED cases and correlated server-log errors are
+    # soft signals for VLM; they must not Stage-0 short-circuit, so reviewers can still
+    # inspect keyframes + report + logs.
+    report_label = _agent_report_label(tel)
+    report = _coerce_structured_debug_payload(_lookup_agent_report(tel))
     if isinstance(report, Mapping):
-        overall = str(report.get("status") or report.get("overall") or "").strip().upper()
+        overall = str(
+            report.get("status") or report.get("overall") or report.get("overall_status") or ""
+        ).strip().upper()
         if overall in {"FAIL", "BLOCKED"}:
-            soft_signals.append(f"Skydive report status={overall}")
-        for case in _skydive_report_cases(report)[:12]:
+            soft_signals.append(f"{report_label} report status={overall}")
+        for case in _agent_report_cases(report)[:12]:
             if not isinstance(case, Mapping):
                 continue
             case_status = str(case.get("status") or case.get("result") or "").strip().upper()
@@ -1540,7 +1671,7 @@ def run_stage0_precheck(
                 continue
             case_name = str(case.get("name") or case.get("criterion") or case.get("id") or "case")
             soft_signals.append(
-                _redact_text(f"Skydive case {case_status}: {case_name}", max_chars=240)
+                _redact_text(f"{report_label} case {case_status}: {case_name}", max_chars=240)
             )
     server_logs = _coerce_structured_debug_payload(_telemetry_lookup(tel, "server_logs", "serverLogs"))
     if isinstance(server_logs, Mapping):
@@ -1585,8 +1716,9 @@ def run_stage0_precheck(
             duration_ms=duration_ms,
         )
 
-    # Keyframe-only captures, including Skydive desktop E2E (telemetry.driver=='skydive'
-    # with PNG keyframes and no .mp4), are valid media when at least one keyframe exists.
+    # Keyframe-only captures, including Skydive/Koto desktop E2E (telemetry.driver in
+    # ('skydive', 'koto') with PNG keyframes and no .mp4), are valid media when at least
+    # one non-blank keyframe exists.
     if not video_valid and not valid_keyframes:
         reason = (
             "corrupt_video"
@@ -2460,17 +2592,15 @@ def _build_vlm_prompt(
     visual_files.extend(keyframe_names)
     norm_cli = _normalize_cli_name(selection.cli)
 
-    has_skydive_debug = bool(
-        _telemetry_lookup(telemetry_obj, "skydive_report", "skydiveReport") is not None
-        or _telemetry_lookup(telemetry_obj, "server_logs", "serverLogs") is not None
-    )
+    has_agent_debug = _has_agent_debug_payload(telemetry_obj)
+    agent_report_label = _agent_report_label(telemetry_obj)
     lines: list[str] = [
         "You are an automated visual QA reviewer inspecting captured UI artifacts.",
         "Do NOT modify any files or run shell commands.",
     ]
-    if has_skydive_debug:
+    if has_agent_debug:
         lines.append(
-            "Cite visible keyframes first. You MAY also use the provided Skydive structured report "
+            f"Cite visible keyframes first. You MAY also use the provided {agent_report_label} structured report "
             "and correlated server/application logs as debugging evidence."
         )
     else:
