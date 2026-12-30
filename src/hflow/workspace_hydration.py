@@ -19,6 +19,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import Any
 
@@ -81,6 +82,8 @@ class HydrationResult:
     items: list[HydratedItem] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     elapsed_ms: float = 0.0
+    warnings: list[str] = field(default_factory=list)
+    repaired_links: int = 0
 
     @property
     def cow_count(self) -> int:
@@ -113,6 +116,8 @@ class HydrationResult:
             "items": [item.to_dict() for item in self.items],
             "errors": list(self.errors),
             "elapsed_ms": round(self.elapsed_ms, 2),
+            "warnings": list(self.warnings),
+            "repaired_links": self.repaired_links,
         }
 
 
@@ -265,6 +270,18 @@ def _matches_include(parts: tuple[str, ...], pattern: tuple[str, ...]) -> bool:
     return len(parts) in positions
 
 
+def _dependency_directory(link: Path) -> Path | None:
+    try:
+        target = link.resolve(strict=True)
+        if not target.is_dir() or os.path.lexists(target / ".git"):
+            return None
+        if link.is_relative_to(target) or is_forbidden_hydration_path(target.relative_to(target.anchor).as_posix()):
+            return None
+        return target
+    except (OSError, RuntimeError):  # Broken links and cycles (including Python 3.10).
+        return None
+
+
 def _scan_candidates(root: Path, policy: HydrationPolicy) -> dict[str, tuple[Path, str, bool]]:
     includes = tuple(Path(pattern).parts for pattern in policy.extra_includes if pattern)
     candidates: dict[str, tuple[Path, str, bool]] = {}
@@ -296,11 +313,14 @@ def _scan_candidates(root: Path, policy: HydrationPolicy) -> dict[str, tuple[Pat
                 continue
             if is_dir and depth < policy.max_depth and name not in _PRUNED_DIRS:
                 pending.append((path, depth + 1))
+            dependency = policy.include_deps and name == "node_modules" and (depth == 0 or has_package)
+            if dependency and entry.is_symlink():
+                is_dir = _dependency_directory(path) is not None
             if not (is_dir or is_file) or any(
                 fnmatchcase(rel, pattern) or fnmatchcase(name, pattern) for pattern in policy.excludes
             ):
                 continue
-            if policy.include_deps and is_dir and name == "node_modules" and (depth == 0 or has_package):
+            if dependency and is_dir:
                 category = "dep"
             elif policy.include_build_artifacts and (depth == 0 or has_manifest or (depth == 1 and root_has_manifest)) and (
                 (is_dir and name in _ARTIFACT_DIRS) or (is_file and name.endswith(".tsbuildinfo"))
@@ -314,10 +334,10 @@ def _scan_candidates(root: Path, policy: HydrationPolicy) -> dict[str, tuple[Pat
     return candidates
 
 
-def _git_ignore_path(repo_root: Path, rel: str, is_dir: bool) -> bytes | None:
+def _git_ignore_path(repo_root: Path, rel: str, is_dir: bool, *, linked_dep: bool = False) -> bytes | None:
     # Git aborts the entire batch for a path through a symlink or a submodule.
     path = repo_root / rel
-    directory = path if is_dir else path.parent
+    directory = path if is_dir and not linked_dep else path.parent
     while directory != repo_root:
         if directory.is_symlink() or os.path.lexists(directory / ".git"):
             return None
@@ -328,18 +348,21 @@ def _git_ignore_path(repo_root: Path, rel: str, is_dir: bool) -> bytes | None:
         return None
     # Use the actual type where Git can stat the path. For a missing directory,
     # a slash lets Git consider directory-only rules (e.g. `dist/`).
-    suffix = "/" if is_dir and not path.is_dir() else ""
+    suffix = "/" if is_dir and not linked_dep and not path.is_dir() else ""
     return os.fsencode(f"./{rel}{suffix}")
 
 
-def _git_hydratable_paths(repo_root: Path, ignore_paths: dict[str, bytes]) -> set[str]:
+def _git_hydratable_paths(
+    repo_root: Path, ignore_paths: dict[str, bytes], *, work_tree: Path | None = None,
+) -> set[str]:
     if not ignore_paths:
         return set()
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env["GIT_OPTIONAL_LOCKS"] = "0"
     try:
         ignored = subprocess.run(
-            ["git", "check-ignore", "--stdin", "-z", "--verbose"], cwd=repo_root, env=env,
+            ["git", "check-ignore", "--stdin", "-z", "--verbose"], cwd=repo_root,
+            env=env if work_tree is None else {**env, "GIT_WORK_TREE": str(work_tree)},
             input=b"\0".join(ignore_paths.values()) + b"\0", capture_output=True, check=False,
         )
         indexed = subprocess.run(
@@ -373,6 +396,24 @@ def _git_hydratable_paths(repo_root: Path, ignore_paths: dict[str, bytes]) -> se
     }
 
 
+def _ignored_linked_dependencies(root: Path, paths: dict[str, bytes]) -> set[str]:
+    # Git refuses `link/` and won't match a directory-only rule against `link`.
+    # Give check-ignore a view of just the ancestor rules and real, empty dirs;
+    # ls-files still checks the original index, including tracked symlinks.
+    try:
+        with TemporaryDirectory() as temporary:
+            view = Path(temporary)
+            for rel in paths:
+                (view / rel).mkdir(parents=True, exist_ok=True)
+                for parent in Path(rel).parents:
+                    rules = root / parent / ".gitignore"
+                    if not rules.is_symlink() and rules.is_file():
+                        shutil.copyfile(rules, view / parent / ".gitignore")
+            return _git_hydratable_paths(root, paths, work_tree=view)
+    except OSError:
+        return set()
+
+
 def discover_hydratable_paths(
     source_dir: str | Path,
     repo_root: str | Path,
@@ -386,7 +427,13 @@ def discover_hydratable_paths(
         for rel, candidate in _scan_candidates(root, policy).items():
             candidates.setdefault(rel, candidate)
     ignore_paths = {}
-    for rel, (path, _, is_dir) in candidates.items():
+    linked_paths = {}
+    for rel, (path, category, is_dir) in candidates.items():
+        if category == "dep" and (root / rel).is_symlink():
+            ignore_path = _git_ignore_path(root, rel, is_dir, linked_dep=True)
+            if ignore_path is not None:
+                linked_paths[rel] = ignore_path
+            continue
         if path == root / rel:
             # The scan has already verified this path's type and ancestry.
             if not is_dir or not os.path.lexists(path / ".git"):
@@ -396,6 +443,8 @@ def discover_hydratable_paths(
         if ignore_path is not None:
             ignore_paths[rel] = ignore_path
     allowed = _git_hydratable_paths(root, ignore_paths)
+    if linked_paths:
+        allowed.update(_ignored_linked_dependencies(root, linked_paths))
     return [(candidates[rel][0], rel, candidates[rel][1]) for rel in sorted(allowed)]
 
 
@@ -470,7 +519,33 @@ def _is_git_ignored_in_dest(dest_root: Path, rel: str) -> bool:
     return proc.returncode == 0
 
 
-def _mirror_directory_with_symlinks(src: Path, dst: Path, *, max_scope_depth: int = 1) -> None:
+def _workspace_target(target: Path, roots: tuple[Path, ...], destination: Path) -> Path | None:
+    for root in roots:
+        if target.is_relative_to(root):
+            local = destination / target.relative_to(root)
+            if os.path.exists(local):
+                return local
+    return None
+
+
+def _resolve_mirrored_symlink_target(
+    entry_path: Path, src_root: Path, dest_root: Path, source_repo_root: Path,
+) -> Path:
+    original = Path(os.readlink(entry_path))
+    try:
+        target = (entry_path.parent / original).resolve()
+    except (OSError, RuntimeError):
+        return original
+    local = _workspace_target(target, (src_root, source_repo_root), dest_root)
+    if local is not None:
+        return local
+    return target if os.path.exists(target) else original
+
+
+def _mirror_directory_with_symlinks(
+    src: Path, dst: Path, *, src_root: Path, dest_root: Path, source_repo_root: Path,
+    max_scope_depth: int = 1,
+) -> None:
     """Create dst as a real directory whose children link into src (keeps trailing-slash .gitignore clean)."""
     dst.mkdir()
     try:
@@ -479,9 +554,13 @@ def _mirror_directory_with_symlinks(src: Path, dst: Path, *, max_scope_depth: in
                 child_dst = dst / entry.name
                 entry_path = Path(entry.path)
                 if entry.is_symlink():
-                    child_dst.symlink_to(os.readlink(entry_path))
-                elif max_scope_depth > 0 and entry.name.startswith("@") and entry.is_dir(follow_symlinks=False):
-                    _mirror_directory_with_symlinks(entry_path, child_dst, max_scope_depth=max_scope_depth - 1)
+                    target = _resolve_mirrored_symlink_target(entry_path, src_root, dest_root, source_repo_root)
+                    child_dst.symlink_to(target, target_is_directory=os.path.isdir(entry_path))
+                elif max_scope_depth and (entry.name.startswith("@") or entry.name == ".bin") and entry.is_dir():
+                    _mirror_directory_with_symlinks(
+                        entry_path, child_dst, src_root=src_root, dest_root=dest_root,
+                        source_repo_root=source_repo_root, max_scope_depth=max_scope_depth - 1,
+                    )
                 else:
                     child_dst.symlink_to(entry_path, target_is_directory=entry.is_dir(follow_symlinks=False))
     except OSError:
@@ -495,13 +574,18 @@ def _hydrate_entry(
     category: str,
     policy: HydrationPolicy,
     *,
-    dest_root: Path | None = None,
-    rel: str = "",
+    dest_root: Path,
+    source_repo_root: Path,
+    rel: str,
 ) -> tuple[str, str]:
     mode = policy.mode
     metadata = src.lstat()
     if stat.S_ISLNK(metadata.st_mode):
-        return "skipped", "symlink_source"
+        resolved = _dependency_directory(src) if category == "dep" else None
+        if resolved is None or dst.is_relative_to(resolved):
+            return "skipped", "symlink_source"
+        src = resolved
+        metadata = src.lstat()
     is_dir = stat.S_ISDIR(metadata.st_mode)
     if not is_dir and not stat.S_ISREG(metadata.st_mode):
         raise OSError(f"Unsupported file type: {src}")
@@ -519,10 +603,142 @@ def _hydrate_entry(
         if mode == "copy" or not (is_dir and policy.allow_symlink_fallback):
             return "skipped", "over_copy_budget"
     dst.symlink_to(src, target_is_directory=is_dir)
-    if mode == "auto" and is_dir and dest_root is not None and rel and not _is_git_ignored_in_dest(dest_root, rel):
+    if mode == "auto" and is_dir and not _is_git_ignored_in_dest(dest_root, rel):
         dst.unlink()
-        _mirror_directory_with_symlinks(src, dst)
+        parts = Path(rel).parts
+        src_root = src.parents[len(parts) - 1] if src.parts[-len(parts):] == parts else source_repo_root
+        _mirror_directory_with_symlinks(
+            src, dst, src_root=src_root, dest_root=dest_root, source_repo_root=source_repo_root,
+        )
     return "symlink", ""
+
+
+def _repair_dependency_link(link: Path, destination: Path, roots: tuple[Path, ...]) -> bool:
+    rel = link.relative_to(destination)
+    original = os.readlink(link)
+    # A copied link may be stale even though its source counterpart is valid.
+    candidates = [link.parent / original]
+    for root in roots:
+        candidates.append(root / rel)
+        if not os.path.isabs(original):
+            candidates.append(root / rel.parent / original)
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except (OSError, RuntimeError):
+            continue
+        target = _workspace_target(resolved, roots, destination) or resolved
+        if not os.path.exists(target):
+            continue
+        # Never unlink a broken link before we have its replacement.
+        with TemporaryDirectory(dir=link.parent) as temp:
+            replacement = Path(temp) / "link"
+            replacement.symlink_to(target, target_is_directory=target.is_dir())
+            if not link.is_symlink() or os.readlink(link) != original:
+                return False
+            replacement.replace(link)
+        return True
+    return False
+
+
+def _check_dependency_links(
+    modules: Path, destination: Path, roots: tuple[Path, ...], repair: bool,
+    broken: list[str], warnings: list[str],
+) -> int:
+    # Whole-directory fallbacks and linked scopes belong to the source.
+    writable = repair and not destination.is_symlink() and not modules.is_symlink()
+    repaired = 0
+    with os.scandir(modules) as scopes:
+        for scope in scopes:
+            if scope.name != ".bin" and not scope.name.startswith("@"):
+                continue
+            if not os.path.isdir(scope.path):
+                continue
+            with os.scandir(scope.path) as entries:
+                for entry in entries:
+                    if not entry.is_symlink() or os.path.exists(entry.path):
+                        continue
+                    link = Path(entry.path)
+                    if writable and not scope.is_symlink():
+                        try:
+                            if _repair_dependency_link(link, destination, roots):
+                                repaired += 1
+                                continue
+                        except OSError as exc:
+                            warnings.append(str(exc))
+                    broken.append(link.relative_to(destination).as_posix())
+    return repaired
+
+
+def _dependency_dirs(destination: Path, hydrated: list[str]) -> set[Path]:
+    directories = {destination / "node_modules"}
+    directories.update(destination / rel for rel in hydrated)
+    for group in (destination / "packages", destination / "apps"):
+        if group.is_symlink() or not group.is_dir():
+            continue
+        with os.scandir(group) as entries:
+            for package in entries:
+                if not package.is_dir(follow_symlinks=False) or is_forbidden_hydration_path(package.name):
+                    continue
+                if not os.path.lexists(Path(package.path) / ".git"):
+                    directories.add(Path(package.path) / "node_modules")
+    return directories
+
+
+def preflight_hydrated_workspace(
+    dest_dir: str | Path,
+    *,
+    source_dir: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    repair: bool = True,
+) -> dict[str, Any]:
+    """Check shallow Node installs; report relative link paths and missing command names."""
+    return _preflight(Path(dest_dir).absolute(), source_dir, repo_root, repair, [])
+
+
+def _preflight(
+    destination: Path, source_dir: str | Path | None, repo_root: str | Path | None,
+    repair: bool, hydrated: list[str],
+) -> dict[str, Any]:
+    roots = tuple(dict.fromkeys(Path(p).resolve() for p in (source_dir, repo_root) if p is not None))
+    broken: list[str] = []
+    missing: set[str] = set()
+    warnings: list[str] = []
+    repaired = 0
+    root_modules = destination / "node_modules"
+    try:
+        directories = _dependency_dirs(destination, hydrated)
+    except OSError as exc:
+        warnings.append(str(exc))
+        directories = {root_modules}
+    for modules in sorted(directories):
+        rel = modules.relative_to(destination)
+        expected_bins: set[str] = set()
+        try:
+            if os.path.isdir(modules):
+                repaired += _check_dependency_links(modules, destination, roots, repair, broken, warnings)
+            elif not os.path.isdir(root_modules) and (modules.parent / "package.json").is_file():
+                warnings.append(f"Missing dependencies: {rel.as_posix()}")
+            for root in roots:
+                source_bins = root / rel / ".bin"
+                if source_bins.is_dir():
+                    with os.scandir(source_bins) as entries:
+                        expected_bins.update(entry.name for entry in entries)
+            if (modules / "typescript").is_dir() or (
+                (modules.parent / "tsconfig.json").is_file() and (modules.parent / "package.json").is_file()
+            ):
+                expected_bins.add("tsc")
+            for name in sorted(expected_bins):
+                binary = modules / ".bin" / name
+                if not binary.is_file() and not (root_modules / ".bin" / name).is_file():
+                    missing.add(name)
+                    warnings.append(f"Missing executable: {binary.relative_to(destination).as_posix()}")
+        except OSError as exc:
+            warnings.append(f"{rel}: {exc}")
+    broken.sort()
+    missing.update(Path(path).name for path in broken if Path(path).parent.name == ".bin")
+    warnings.extend(f"Broken symlink: {path}" for path in broken)
+    return {"repaired": repaired, "broken_links": broken, "missing_bins": sorted(missing), "warnings": warnings}
 
 
 def hydrate_workspace(
@@ -542,6 +758,7 @@ def hydrate_workspace(
     result = HydrationResult(mode=effective.mode)
     if effective.mode != "off":
         destination = Path(dest_dir).absolute()
+        root = root.resolve()
         for src, rel, category in discover_hydratable_paths(source_dir, root, effective):
             dst = destination / rel
             try:
@@ -550,7 +767,7 @@ def hydrate_workspace(
                 else:
                     _ensure_destination_parent(destination, dst)
                     strategy, reason = _hydrate_entry(
-                        src, dst, category, effective, dest_root=destination, rel=rel,
+                        src, dst, category, effective, dest_root=destination, source_repo_root=root, rel=rel,
                     )
             except FileExistsError:
                 strategy, reason = "skipped", "dest_exists"
@@ -558,5 +775,10 @@ def hydrate_workspace(
                 strategy, reason = "skipped", str(exc)
                 result.errors.append(f"{rel}: {exc}")
             result.items.append(HydratedItem(rel, category, strategy, str(src), reason))
+        if effective.include_deps:
+            hydrated = [item.rel_path for item in result.items if item.category == "dep" and item.strategy != "skipped"]
+            report = _preflight(destination, source_dir, root, True, hydrated)
+            result.warnings = report["warnings"]
+            result.repaired_links = report["repaired"]
     result.elapsed_ms = (perf_counter() - started) * 1000
     return result
