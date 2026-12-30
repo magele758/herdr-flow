@@ -3103,5 +3103,173 @@ model:
         self.assertFalse(caps_path.exists())
 
 
+class TestCliProbeDedupAndCache(ModelStackBaseTestCase):
+    def test_run_cached_cli_probe_single_flight_disk_ttl_mtime_and_force(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+
+        fake_bin = self.tmp_path / "bin" / "cursor-agent"
+        fake_bin.parent.mkdir(parents=True, exist_ok=True)
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+
+        lock = threading.Lock()
+        call_count = 0
+
+        def fake_run(args, **kwargs):
+            nonlocal call_count
+            time.sleep(0.02)
+            with lock:
+                call_count += 1
+            return FakeProc(0, "ok-help\n", "")
+
+        # 5 concurrent threads probing the same binary + args execute only once.
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            results = list(pool.map(
+                lambda _: ms.run_cached_cli_probe(
+                    str(fake_bin), ("--help",), run_cmd=fake_run, now=10_000.0,
+                ),
+                range(5),
+            ))
+        self.assertEqual(call_count, 1)
+        self.assertTrue(all(r == (0, "ok-help\n", "") for r in results))
+        self.assertTrue(ms.cli_probe_cache_path().is_file())
+
+        # Clearing in-memory cache still hits disk TTL cache within 300s.
+        ms.clear_cli_probe_cache(memory_only=True)
+        hit = ms.run_cached_cli_probe(str(fake_bin), ("--help",), run_cmd=fake_run, now=10_250.0)
+        self.assertEqual(hit, (0, "ok-help\n", ""))
+        self.assertEqual(call_count, 1)
+
+        # Expired TTL (> 300s) re-probes.
+        expired = ms.run_cached_cli_probe(str(fake_bin), ("--help",), run_cmd=fake_run, now=10_301.0)
+        self.assertEqual(expired, (0, "ok-help\n", ""))
+        self.assertEqual(call_count, 2)
+
+        # Binary mtime change invalidates cache.
+        st = fake_bin.stat()
+        os.utime(fake_bin, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+        changed = ms.run_cached_cli_probe(str(fake_bin), ("--help",), run_cmd=fake_run, now=10_305.0)
+        self.assertEqual(changed, (0, "ok-help\n", ""))
+        self.assertEqual(call_count, 3)
+
+        # force=True re-probes even within TTL.
+        forced = ms.run_cached_cli_probe(
+            str(fake_bin), ("--help",), run_cmd=fake_run, force=True, now=10_306.0,
+        )
+        self.assertEqual(forced, (0, "ok-help\n", ""))
+        self.assertEqual(call_count, 4)
+
+        # Non-zero exit is never cached for subsequent calls.
+        fail_calls = 0
+
+        def fail_run(args, **kwargs):
+            nonlocal fail_calls
+            fail_calls += 1
+            return FakeProc(2, "", "transient error")
+
+        self.assertEqual(
+            ms.run_cached_cli_probe(str(fake_bin), ("--list-models",), run_cmd=fail_run, now=10_310.0)[0],
+            2,
+        )
+        self.assertEqual(
+            ms.run_cached_cli_probe(str(fake_bin), ("--list-models",), run_cmd=fail_run, now=10_311.0)[0],
+            2,
+        )
+        self.assertEqual(fail_calls, 2)
+
+    def test_discover_cli_reuses_probe_cache_for_default_subprocess_runner(self) -> None:
+        fake_bin = self.tmp_path / "bin" / "cursor-agent"
+        fake_bin.parent.mkdir(parents=True, exist_ok=True)
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+
+        calls: list[list[str]] = []
+
+        def fake_subprocess_run(args, **kwargs):
+            calls.append(list(args))
+            flag = args[1]
+            if flag == "--version":
+                return FakeProc(0, "cursor-agent 1.0.0")
+            if flag == "--help":
+                return FakeProc(0, "--always-approve --permission-mode --model\n")
+            if flag == "--list-models":
+                return FakeProc(0, SYNTHETIC_CURSOR_UNIFIED)
+            return FakeProc(1, "", "unexpected")
+
+        env = {"HOME": str(self.tmp_path), "HFLOW_HOME": str(self.tmp_path / "hflow-home")}
+        with patch.object(subprocess, "run", side_effect=fake_subprocess_run):
+            first = ms.discover_cli("cursor-agent", which=lambda _: str(fake_bin), env=env)
+            self.assertTrue(first.ok)
+            self.assertEqual(len(calls), 3)
+
+            # Second discovery reuses cached --version / --help / --list-models probes (0 new calls).
+            second = ms.discover_cli("cursor-agent", which=lambda _: str(fake_bin), env=env)
+            self.assertTrue(second.ok)
+            self.assertEqual(len(calls), 3)
+
+            # refresh_catalog forces fresh live probe (3 more calls) and updates the cache.
+            refreshed = ms.refresh_catalog(
+                clis=["cursor-agent"],
+                path=self.tmp_path / "hflow-home" / "model-catalog.json",
+                which=lambda _: str(fake_bin),
+                env=env,
+            )
+            self.assertTrue(refreshed.cli_entry("cursor-agent").ok)
+            self.assertEqual(len(calls), 6)
+
+    def test_multi_call_shim_symlinks_do_not_collide_and_timeout_unblocks_waiters(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        shim_dir = self.tmp_path / "shims"
+        shim_dir.mkdir(parents=True, exist_ok=True)
+        target = shim_dir / "volta-shim"
+        target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        target.chmod(0o755)
+        codex_shim = shim_dir / "codex"
+        claude_shim = shim_dir / "claude"
+        codex_shim.symlink_to(target)
+        claude_shim.symlink_to(target)
+
+        def shim_run(args, **kwargs):
+            return FakeProc(0, f"help-for-{Path(args[0]).name}\n", "")
+
+        r1 = ms.run_cached_cli_probe(str(codex_shim), ("--help",), run_cmd=shim_run, now=20_000.0)
+        r2 = ms.run_cached_cli_probe(str(claude_shim), ("--help",), run_cmd=shim_run, now=20_001.0)
+        self.assertEqual(r1[1], "help-for-codex\n")
+        self.assertEqual(r2[1], "help-for-claude\n")
+
+        # Concurrent timeout propagates to waiters and clears inflight lock cleanly for subsequent calls.
+        attempts = 0
+
+        def flaky_timeout(args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            time.sleep(0.02)
+            if attempts == 1:
+                raise subprocess.TimeoutExpired(cmd=args, timeout=1)
+            return FakeProc(0, "recovered\n", "")
+
+        def call_one(_: int) -> str:
+            try:
+                return ms.run_cached_cli_probe(
+                    str(codex_shim), ("--version",), run_cmd=flaky_timeout, now=20_010.0,
+                )[1]
+            except subprocess.TimeoutExpired:
+                return "TIMEOUT"
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            outcomes = list(pool.map(call_one, range(4)))
+        self.assertEqual(outcomes, ["TIMEOUT"] * 4)
+        self.assertEqual(attempts, 1)
+
+        # Subsequent call after timeout is NOT deadlocked and succeeds.
+        recovered = ms.run_cached_cli_probe(
+            str(codex_shim), ("--version",), run_cmd=flaky_timeout, now=20_011.0,
+        )
+        self.assertEqual(recovered, (0, "recovered\n", ""))
+        self.assertEqual(attempts, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
