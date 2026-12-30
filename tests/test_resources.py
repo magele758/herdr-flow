@@ -3166,14 +3166,19 @@ class CliProbeDedupAndCacheTests(ResourceTestCase):
                 return subprocess.CompletedProcess(argv, 0, models_text, "")
             return subprocess.CompletedProcess(argv, 1, "", "unexpected")
 
-        with patch.dict(os.environ, {"HFLOW_HOME": str(link_home), "HOME": str(real_home)}), \
+        probe_env = {
+            "HOME": str(real_home),
+            "HFLOW_HOME": str(link_home),
+            "XDG_CONFIG_HOME": "",
+        }
+        with patch.dict(os.environ, probe_env), \
                 patch("hflow.model_stack.subprocess.run", side_effect=fake_run), \
                 patch("hflow.resources.shutil.which", return_value=str(fake_bin)), \
                 patch("hflow.resources.subprocess.run", side_effect=fake_run):
             entry = model_stack.discover_cli(
                 "cursor-agent",
                 which=lambda _: str(fake_bin),
-                env={"HOME": str(real_home), "HFLOW_HOME": str(link_home)},
+                env=dict(os.environ),
             )
             self.assertTrue(entry.ok)
             self.assertEqual(len(calls), 3)
@@ -3181,7 +3186,8 @@ class CliProbeDedupAndCacheTests(ResourceTestCase):
             rm = ResourceManager(
                 FakeLedger(),
                 model_stack_instance=model_stack.ModelStack(
-                    env={"HOME": str(real_home), "HFLOW_HOME": str(real_home)}, auto_refresh_stale=False,
+                    env={**os.environ, "HOME": str(real_home), "HFLOW_HOME": str(real_home)},
+                    auto_refresh_stale=False,
                 ),
             )
             health = rm.probe_runner_health("cursor-mid")
@@ -3195,7 +3201,7 @@ class CliProbeDedupAndCacheTests(ResourceTestCase):
             entry_alt = model_stack.discover_cli(
                 "cursor-agent",
                 which=lambda _: str(fake_bin),
-                env={"HOME": str(alt_home), "HFLOW_HOME": str(link_home)},
+                env={**os.environ, "HOME": str(alt_home), "HFLOW_HOME": str(link_home)},
             )
             self.assertTrue(entry_alt.ok)
             # --help and --version stay cached (pure binary probes), only --list-models re-runs for alt HOME.
