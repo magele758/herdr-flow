@@ -59,7 +59,17 @@ _JSON_SECRET_RE = re.compile(
 _SECRET_RE = re.compile(
     rf"""(?i)\b({_SECRET_KEY_PATTERN})\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|([^\s&"',;]+))"""
 )
-_ERROR_RE = re.compile(r"(?:\bERROR\b|\bFATAL\b|\bException\b|\bTraceback\b|\b5\d\d\b)", re.I)
+_HTTP_5XX_PATTERN = (
+    r"(?:"
+    r"\bHTTP(?:/\d(?:\.\d)?)?[\"']?\s+5\d\d\b"
+    r"|\b(?:status(?:_?code)?|http_?status)\s*[:=]\s*[\"']?5\d\d\b"
+    r"|\b50[0-4]\s+(?:Internal\s+Server\s+Error|Not\s+Implemented|Bad\s+Gateway|Service\s+Unavailable|Gateway\s+Time-?out)\b"
+    r")"
+)
+_ERROR_RE = re.compile(
+    rf"(?:\bERROR\b|\bFATAL\b|\bException\b|\bTraceback\b|{_HTTP_5XX_PATTERN})",
+    re.I,
+)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", re.IGNORECASE)
 _SENSITIVE_REPORT_KEYS = frozenset({
     "authorization",

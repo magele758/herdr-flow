@@ -111,6 +111,29 @@ class ServerLogTests(unittest.TestCase):
         self.assertIn("ERROR", rendered)
         self.assertNotIn("abc", rendered)
 
+    def test_error_regex_ignores_benign_5xx_numbers_and_matches_real_http_5xx(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-log-5xx-") as raw_dir:
+            path = Path(raw_dir) / "server.log"
+            path.write_text("", encoding="utf-8")
+            offsets = skydive_driver.snapshot_log_offsets([str(path)])
+            path.write_text(
+                '[2026-12-31 14:13:10.564] [INFO] -251- tick summary {"durationMs":538}\n'
+                '[2026-12-31 14:15:51.542] [INFO] -324- loaded 512 items\n'
+                'GET /api/items HTTP/1.1" 502\n'
+                'upstream failed status=503\n'
+                '504 Gateway Timeout\n',
+                encoding="utf-8",
+            )
+            rows = skydive_driver.collect_server_logs([str(path)], offsets, max_bytes_per_source=4096)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["error_count"], 3)
+        joined = "\n".join(rows[0]["error_lines"])
+        self.assertNotIn("durationMs", joined)
+        self.assertNotIn("loaded 512 items", joined)
+        self.assertIn("502", joined)
+        self.assertIn("503", joined)
+        self.assertIn("504 Gateway Timeout", joined)
+
 
 class ReportServerTests(unittest.TestCase):
     @staticmethod
@@ -718,6 +741,62 @@ class MultiDisplayAndSubmitHardeningTests(unittest.TestCase):
             self.assertEqual(result["status"], "pass")
             self.assertEqual([Path(p).name for p in result["keyframe_paths"]], ["frame-0000.png"])
             self.assertEqual(result["keyframe_displays"], [1])
+
+    def test_capture_wakes_immediately_on_http_report_without_waiting_full_frame_interval(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory(prefix="hflow-skydive-wake-") as raw_dir:
+            out = Path(raw_dir)
+            started = time.monotonic()
+
+            def submit_report_soon() -> None:
+                # Wait briefly for prompt file to expose the live loopback callback URL.
+                deadline = time.monotonic() + 2.0
+                prompt_file = out / "skydive-prompt.txt"
+                while time.monotonic() < deadline and not prompt_file.is_file():
+                    time.sleep(0.01)
+                text = prompt_file.read_text(encoding="utf-8")
+                url = ""
+                for line in text.splitlines():
+                    if line.startswith("Callback URL:"):
+                        url = line.split(":", 1)[1].strip()
+                        break
+                self.assertTrue(url)
+                api_url = url.rsplit("/report", 1)[0] + "/api/report"
+                time.sleep(0.15)
+                req = urllib.request.Request(
+                    api_url,
+                    data=json.dumps({"status": "PASS", "notes": "fast"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=2) as resp:
+                    self.assertEqual(resp.status, 200)
+
+            poster = threading.Thread(target=submit_report_soon, daemon=True)
+            poster.start()
+            ops = {
+                "check_available": lambda: (True, ""),
+                "get_launcher_rect": lambda: (10.0, 20.0, 500.0, 100.0),
+                "send_key": lambda *_k: None,
+                "click_point": lambda *_pt: None,
+                "get_clipboard": lambda: "clip",
+                "set_clipboard": lambda _v: None,
+                "capture_screen": lambda path, *_a, **_k: Path(path).write_bytes(b"png"),
+                "launch_sleep": lambda _s: None,
+            }
+            result = skydive_driver.run_skydive_capture(
+                output_dir=out,
+                prompt="Run fast",
+                timeout_secs=15,
+                frame_interval_secs=15.0,
+                lock_path=out / "lock",
+                _ops=ops,
+            )
+            poster.join(timeout=2)
+            elapsed = time.monotonic() - started
+        self.assertEqual(result["status"], "pass")
+        self.assertLess(elapsed, 2.0, f"Expected immediate wakeup on HTTP report, took {elapsed:.2f}s")
 
 
 if __name__ == "__main__":
