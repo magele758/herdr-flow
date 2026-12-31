@@ -168,6 +168,7 @@ MIN_VIDEO_DURATION_SECS = 0.2
 BLANK_UNIFORMITY_THRESHOLD = 0.995
 MAX_KEYFRAMES = 12
 MAX_HYBRID_KEYFRAMES = 6
+MAX_STAGED_KEYFRAME_DIM = 1600
 MAX_TELEMETRY_PROMPT_CHARS = 8000
 MAX_TELEMETRY_LIST_ITEMS = 50
 MAX_SKYDRIVE_DEBUG_CHARS = 4000
@@ -182,6 +183,8 @@ _MAX_PNG_DECOMPRESSED_BYTES = 128 * 1024 * 1024
 _AUTO_REVIEWER_CHAIN: tuple[str, ...] = ("agy", "codex", "grok", "claude", "omp")
 _IMAGE_ONLY_CLIS: frozenset[str] = frozenset({"claude", "codex", "omp", "grok"})
 _AGY_HIGH_EFFORT_RE = re.compile(r"-(?:high|xhigh|max)$", re.IGNORECASE)
+_HEAVY_VLM_EFFORTS_STANDARD: frozenset[str] = frozenset({"high", "xhigh", "max", "ultra"})
+_HEAVY_VLM_EFFORTS_HIGH_RISK: frozenset[str] = frozenset({"xhigh", "max", "ultra"})
 _CRITERION_STATUSES: frozenset[str] = frozenset({"pass", "fail", "unverified"})
 
 _CLI_DEFAULT_FAMILIES: dict[str, str] = {
@@ -1961,6 +1964,56 @@ def _is_model_disabled(stack: Any, cli: str, model_id: str) -> bool:
     return False
 
 
+def _lighter_agy_gemini_variant(
+    models: list[Any],
+    stack: Any,
+    pinned_attrs: Any,
+    *,
+    risk_tier: str = "medium",
+) -> tuple[str, str] | None:
+    """Find a lighter same-subfamily/same-version Gemini variant for a heavy coding pin."""
+    risk = (risk_tier or "medium").strip().lower()
+    target_efforts = ("medium", "low", "high") if risk in ("high", "critical") else ("low", "medium")
+    pin_sub = str(getattr(pinned_attrs, "subfamily", "") or "").strip().lower()
+    pin_ver_raw = tuple(getattr(pinned_attrs, "version", ()) or ())
+    pin_ver = (
+        pin_ver_raw[0] if len(pin_ver_raw) > 0 else 0,
+        pin_ver_raw[1] if len(pin_ver_raw) > 1 else 0,
+        pin_ver_raw[2] if len(pin_ver_raw) > 2 else 0,
+    )
+    by_effort: dict[str, tuple[str, str]] = {}
+    for m in models:
+        mid = str(getattr(m, "model_id", "") or "").strip()
+        if not mid:
+            continue
+        low_mid = mid.lower()
+        if any(fnmatch.fnmatchcase(low_mid, pat.lower()) for pat in model_stack.DEFAULT_EXCLUDE_PATTERNS):
+            continue
+        if _is_model_disabled(stack, "agy", mid):
+            continue
+        fam = str(getattr(m, "family", "") or "").strip().lower() or model_stack.detect_model_family(mid)
+        if fam != "gemini":
+            continue
+        sub = str(getattr(m, "subfamily", "") or "").strip().lower()
+        if pin_sub and sub != pin_sub:
+            continue
+        ver_raw = tuple(getattr(m, "version", ()) or model_stack.extract_version(mid))
+        ver_norm = (
+            ver_raw[0] if len(ver_raw) > 0 else 0,
+            ver_raw[1] if len(ver_raw) > 1 else 0,
+            ver_raw[2] if len(ver_raw) > 2 else 0,
+        )
+        if pin_ver != (0, 0, 0) and ver_norm != pin_ver:
+            continue
+        eff = str(getattr(m, "effort", "") or "").strip().lower()
+        if eff in target_efforts and eff not in by_effort:
+            by_effort[eff] = (mid, eff)
+    for eff in target_efforts:
+        if eff in by_effort:
+            return by_effort[eff]
+    return None
+
+
 def _select_agy_gemini_model(
     stack: Any,
     *,
@@ -1990,6 +2043,7 @@ def _select_agy_gemini_model(
             pass
     pins = ms_cfg.get("pins")
     models = _agy_catalog_models(stack)
+    risk = (risk_tier or "medium").strip().lower()
     if isinstance(pins, Mapping):
         pinned = str(pins.get("agy") or "").strip()
         if pinned and model_stack.detect_model_family(pinned) == "gemini" and not _is_model_disabled(stack, "agy", pinned):
@@ -1997,10 +2051,18 @@ def _select_agy_gemini_model(
             # locks review onto a model the CLI can no longer start.
             if _catalog_lists_model(models, pinned):
                 attrs = model_stack.parse_model_attributes("agy", pinned)
+                heavy_efforts = (
+                    _HEAVY_VLM_EFFORTS_HIGH_RISK
+                    if risk in ("high", "critical")
+                    else _HEAVY_VLM_EFFORTS_STANDARD
+                )
+                if not preferred_effort and (attrs.effort or "").strip().lower() in heavy_efforts:
+                    lighter = _lighter_agy_gemini_variant(models, stack, attrs, risk_tier=risk)
+                    if lighter is not None:
+                        return lighter
                 return pinned, preferred_effort or attrs.effort
 
     # 3. Rank Gemini models from ModelStack catalog
-    risk = (risk_tier or "medium").strip().lower()
     subfamily_order = (
         ("neon", "carbon", "hydrogen", "pro", "flash")
         if risk in ("high", "critical")
@@ -2532,23 +2594,77 @@ def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
             pass
 
 
+def _dedupe_consecutive_keyframes(valid_keyframes: list[str]) -> list[str]:
+    """Drop consecutive byte-identical keyframes so static frames do not bloat VLM input."""
+    if len(valid_keyframes) <= 1:
+        return list(valid_keyframes)
+    deduped: list[str] = []
+    prev_digest: bytes | None = None
+    for item in valid_keyframes:
+        digest: bytes | None = None
+        try:
+            raw = _read_regular_nofollow(Path(item))
+            if raw is not None:
+                digest = hashlib.sha256(raw).digest()
+        except OSError:
+            digest = None
+        if digest is not None and digest == prev_digest:
+            continue
+        deduped.append(item)
+        prev_digest = digest
+    return deduped or [valid_keyframes[0]]
+
+
 def _select_keyframes_for_tier(valid_keyframes: list[str], effective_tier: str) -> list[str]:
     if not valid_keyframes:
         return []
+    unique_frames = _dedupe_consecutive_keyframes(valid_keyframes)
     limit = MAX_HYBRID_KEYFRAMES if effective_tier == "hybrid" else MAX_KEYFRAMES
-    if len(valid_keyframes) <= limit:
-        return list(valid_keyframes)
+    if len(unique_frames) <= limit:
+        return list(unique_frames)
     if limit == 1:
-        return [valid_keyframes[0]]
+        return [unique_frames[0]]
     # Evenly sample including first and last anchor frames
     chosen: list[str] = []
-    last_idx = len(valid_keyframes) - 1
+    last_idx = len(unique_frames) - 1
     for i in range(limit):
         idx = int(round(i * last_idx / float(limit - 1)))
-        item = valid_keyframes[idx]
+        item = unique_frames[idx]
         if item not in chosen:
             chosen.append(item)
     return chosen
+
+
+def _downscale_staged_png(
+    path: Path,
+    *,
+    width: int,
+    height: int,
+    size_bytes: int,
+    max_dim: int = MAX_STAGED_KEYFRAME_DIM,
+) -> tuple[int, int, int]:
+    """Downscale oversized staged PNG copies in-place via macOS `sips` without touching originals."""
+    if max(width, height) <= max_dim:
+        return size_bytes, width, height
+    sips_bin = shutil.which("sips")
+    if not sips_bin:
+        return size_bytes, width, height
+    try:
+        proc = subprocess.run(
+            [sips_bin, "-Z", str(max_dim), str(path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and path.is_file():
+            new_w, new_h = _read_png_dimensions(path)
+            if new_w > 0 and new_h > 0:
+                return path.stat().st_size, new_w, new_h
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return size_bytes, width, height
 
 
 def _safe_basename(raw_name: str, fallback: str) -> str:
@@ -3951,8 +4067,12 @@ def _execute_vlm_attempt(
                     base = f"{idx:02d}_{base}"
                 used_names.add(base)
                 dst = staged_dir / base
-                staged_kf_bytes += _copy_file_nofollow(kp, dst)
+                copied_bytes = _copy_file_nofollow(kp, dst)
                 width, height = _read_png_dimensions(dst)
+                final_bytes, width, height = _downscale_staged_png(
+                    dst, width=width, height=height, size_bytes=copied_bytes,
+                )
+                staged_kf_bytes += final_bytes
                 staged_max_kf_dim = max(staged_max_kf_dim, width, height)
                 staged_keyframes.append(dst)
                 expected_artifacts.append(base)
@@ -3989,6 +4109,7 @@ def _execute_vlm_attempt(
         )
 
         vlm_started = time.monotonic()
+        stage_media_ms = int((vlm_started - stage_started) * 1000)
         timed_out = False
         stdout_text = ""
         stderr_text = ""
@@ -4042,7 +4163,7 @@ def _execute_vlm_attempt(
             "staged_kf_bytes": staged_kf_bytes,
             "staged_max_kf_dim": staged_max_kf_dim,
             "prompt_chars": len(prompt),
-            "stage_media_ms": int((time.monotonic() - stage_started) * 1000),
+            "stage_media_ms": stage_media_ms,
             "vlm_duration_ms": vlm_duration_ms,
             "telemetry_bytes": len(tel_text.encode("utf-8")),
         })

@@ -595,6 +595,8 @@ def run_skydive_capture(
                         keyframes.append(str(frame))
                         keyframe_displays.append(applied_display)
 
+                frame_interval = max(0.01, float(frame_interval_secs))
+                use_custom_sleep = "sleep" in ops
                 while time.monotonic() < deadline:
                     if report_server.event.is_set() or report_path.is_file():
                         if not keyframes:
@@ -605,10 +607,25 @@ def run_skydive_capture(
                     now = time.monotonic()
                     if now >= next_frame:
                         _capture_one_frame()
-                        next_frame = now + max(0.01, float(frame_interval_secs))
+                        next_frame = now + frame_interval
                     remaining = deadline - time.monotonic()
-                    if remaining > 0:
-                        sleep(max(0.01, min(max(0.01, float(frame_interval_secs)), remaining)))
+                    if remaining <= 0:
+                        break
+                    wait_until_frame = max(0.01, next_frame - time.monotonic())
+                    wait_secs = max(0.01, min(wait_until_frame, remaining))
+                    if use_custom_sleep:
+                        sleep(wait_secs)
+                    else:
+                        # Wake immediately on HTTP report submission; poll file fallback every 0.25s.
+                        wait_deadline = time.monotonic() + wait_secs
+                        while True:
+                            if report_server.event.is_set() or report_path.is_file():
+                                break
+                            slice_secs = min(0.25, wait_deadline - time.monotonic())
+                            if slice_secs <= 0:
+                                break
+                            if report_server.event.wait(timeout=slice_secs):
+                                break
                 if not report and report_path.is_file():
                     report = _load_report(report_path)
                 if report:

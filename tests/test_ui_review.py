@@ -2249,6 +2249,84 @@ class FunctionalCriteriaAndRoutingTests(unittest.TestCase):
         self.assertEqual(result.secondary_review["cli"], "grok")
         self.assertEqual(result.decision, "pass")
 
+    def test_heavy_agy_coding_pin_steps_down_to_lighter_same_family_for_auto_vlm(self) -> None:
+        stack = model_stack.ModelStack(
+            catalog=_sample_agy_catalog(),
+            config={"model_stack": {"pins": {"agy": "gemini-4-neon-xhigh"}}},
+            env={},
+        )
+        resources = _FakeResources({"agy"}, stack=stack)
+        env_clear = {
+            "HFLOW_UI_VERIFY_REVIEWER": "",
+            "HFLOW_UI_VERIFY_MODEL": "",
+            "HFLOW_UI_VERIFY_EFFORT": "",
+            "HFLOW_AGY_MODEL": "",
+        }
+        with mock.patch.dict(os.environ, env_clear, clear=False):
+            # Default medium risk steps down xhigh coding pin to same-family low
+            sel_med = ui_review.resolve_vlm_reviewer(
+                UiVerifyPolicy(), risk_tier="medium", resources=resources, model_stack_obj=stack,
+            )
+            self.assertEqual(sel_med.model_id, "gemini-4-neon-low")
+            self.assertEqual(sel_med.effort, "low")
+
+            # High risk steps down xhigh coding pin to same-family medium
+            sel_high = ui_review.resolve_vlm_reviewer(
+                UiVerifyPolicy(), risk_tier="high", resources=resources, model_stack_obj=stack,
+            )
+            self.assertEqual(sel_high.model_id, "gemini-4-neon-medium")
+            self.assertEqual(sel_high.effort, "medium")
+
+            # Explicit reviewer pin still honors xhigh
+            sel_explicit = ui_review.resolve_vlm_reviewer(
+                UiVerifyPolicy(reviewer="agy:gemini-4-neon-xhigh"),
+                risk_tier="medium", resources=resources, model_stack_obj=stack,
+            )
+            self.assertEqual(sel_explicit.model_id, "gemini-4-neon-xhigh")
+            self.assertEqual(sel_explicit.effort, "xhigh")
+
+    def test_keyframe_dedupe_downscale_and_stage_media_timing_separation(self) -> None:
+        kf_a1 = self.tmp / "kf_01.png"
+        kf_a2 = self.tmp / "kf_02.png"
+        kf_b1 = self.tmp / "kf_03.png"
+        bytes_a = _make_png_bytes(32, 32, solid_rgb=None)
+        bytes_b = _make_png_bytes(40, 32, solid_rgb=None)
+        kf_a1.write_bytes(bytes_a)
+        kf_a2.write_bytes(bytes_a)
+        kf_b1.write_bytes(bytes_b)
+
+        selected = ui_review._select_keyframes_for_tier(
+            [str(kf_a1), str(kf_a2), str(kf_b1)], "keyframes",
+        )
+        self.assertEqual(selected, [str(kf_a1), str(kf_b1)])
+
+        # _downscale_staged_png invokes sips -Z only when oversized
+        big = self.tmp / "big.png"
+        big.write_bytes(bytes_a)
+        sips_calls: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            sips_calls.append(list(cmd))
+            big.write_bytes(_make_png_bytes(16, 10, solid_rgb=None))
+            return type("Proc", (), {"returncode": 0})()
+
+        with mock.patch("hflow.ui_review.shutil.which", return_value="/usr/bin/sips"), \
+             mock.patch("hflow.ui_review.subprocess.run", side_effect=fake_run):
+            size_after, w_after, h_after = ui_review._downscale_staged_png(
+                big, width=3456, height=2234, size_bytes=1200000, max_dim=1600,
+            )
+            self.assertEqual(sips_calls, [["/usr/bin/sips", "-Z", "1600", str(big)]])
+            self.assertEqual((w_after, h_after), (16, 10))
+            self.assertGreater(size_after, 0)
+
+            # Small image skips sips completely
+            sips_calls.clear()
+            size_small, w_s, h_s = ui_review._downscale_staged_png(
+                big, width=800, height=600, size_bytes=50000, max_dim=1600,
+            )
+            self.assertEqual(sips_calls, [])
+            self.assertEqual((size_small, w_s, h_s), (50000, 800, 600))
+
 
 if __name__ == "__main__":
     unittest.main()
