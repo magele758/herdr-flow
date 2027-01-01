@@ -49,7 +49,7 @@
 | **局部卡死破局** | 盲目重试 | 整批推倒重来 | 全局重跑 | 同错指纹触发 `escalation.triggered`，主控**只把卡住的分片**切为 `pair` 或 `race` 攻坚 |
 | **会话与配额上限** | 从头再来 | 手动复制粘贴摘要 | 状态易失 | 启动期与运行中即时识别配额/额度耗尽（`quota_exhausted`），自动切换到另一健康 Runner（**跨配额桶**优先于同桶，桶外先同档位再相邻档位，仅无跨桶候选时回退同桶；保持严格跨模型族异构与工作区进度）；`relay` 发布不可变 `Next` 检查点（单次消费 CAS），`hflow run --from-next` 无缝续跑 |
 | **权威状态存储** | 对话上下文 | 终端屏幕 | 私有云端状态 | **20 张表的 SQLite WAL 账本**（事件、任务板、Claim、检查点、SHA-256 Manifest、验测缓存、判决、遥测、故障域与交付记录） |
-| **Worker CLI 边界** | 无限制调用 | 可能递归派工 | 软性提示词 | `HFLOW_WORKER=1` CLI 气闸：**仅 7 条数据面命令**，**37 个控制面命令**在**参数解析前**即以退出码 `3` 拦截 |
+| **Worker CLI 边界** | 无限制调用 | 可能递归派工 | 软性提示词 | `HFLOW_WORKER=1` CLI 气闸：**仅 8 条数据面命令**，**37 个控制面命令**（及 5 个禁用数据面子操作）在**参数解析前**即以退出码 `3` 拦截 |
 | **合入落地** | 手工 | 手工 | 往往自动提交 | v3 默认 `manual` 收尾：`hflow closeout --run "$RUN_ID"` 先看计划，`--apply` 才落地；启用 `judge` / `strict` 时可经 `hflow deliver` 由异构高档 Release Judge + Python 确定性安全护栏自主落地，撞红线发 Inbox 决策卡升级人工 |
 
 <a id="sixty-seconds"></a>
@@ -251,7 +251,7 @@ flowchart TB
 
     C --> FM
     FM --> WK
-    WK -- "仅 7 条数据面命令" --> SB
+    WK -- "仅 8 条数据面命令" --> SB
     FM --> SB
     SB --> G
     G --> V1["Herdr GPUI Mod"]
@@ -269,9 +269,9 @@ flowchart TB
 
 气闸通过环境变量绑定的身份实施 **`hflow` CLI 访问控制**——防止 Worker 经由 `hflow` 递归派工或篡改主控状态（它属于 CLI 控制面守卫，而非操作系统级 Shell 沙箱或密码学身份认证）。v3 Worker 启动时注入 `HFLOW_WORKER=1` 与必需的 `HFLOW_RUN_ID`、`HFLOW_TASK_ID`、`HFLOW_ATTEMPT_ID`（`HFLOW_ACTOR` 未设时默认回退 `HFLOW_TASK_ID`，`HFLOW_ROLE` 可选；旧版 v1 `spawn` 仅设置 `HFLOW_WORKER=1` 而不注入 v3 绑定变量）。
 
-| 控制面禁用名单（共 37 个 `CONTROL_PLANE_COMMANDS`，**参数解析前**直接拒绝，退出码 `3`） | 完整 7 条 Worker 数据面许可名单 |
+| 控制面禁用名单（共 37 个 `CONTROL_PLANE_COMMANDS`，**参数解析前**直接拒绝，退出码 `3`） | 完整 8 条 Worker 数据面许可名单 |
 | :--- | :--- |
-| `run`、`race`、`relay`、`pair`、`decompose`、`audit`、`spawn`、`retry`、`fix`、`merge`、`close`、`closeout`、`stop`、`deliver`、`prune`、`agy-switch`、`tail`、`doctor`、`cursor-models`、`graph`、`watch`、`ui`、`models`、`executors`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`nodes`、`sync-nodes`、`compute`、`sound`、`verify`、保留名 `switch`/`resume`，以及 **`board apply`** 和 **`verdict compare`** | • `hflow mention <target> --text ...` —— 给绑定 run 的参与者发消息<br/>• `hflow note add` / `hflow note next` —— 记录进展或发布 `Next` 检查点<br/>• `hflow wait --for <type>` —— 等待绑定 run 事件（禁止 `--batch`，退出码 `3`）<br/>• `hflow artifact add` / `hflow artifact list` —— 登记或查看 SHA-256 Manifest<br/>• `hflow verdict submit` / `hflow verdict show` —— 提交或查看判决（禁止提交 `ui_visual`，退出码 `3`）<br/>• `hflow board show` —— 只读查看绑定 run 的 DAG 任务板<br/>• `hflow status` —— 仅查看绑定 run（Worker 路径忽略 `--batch`，跨 run `--run` 返回退出码 `3`） |
+| `run`、`race`、`relay`、`pair`、`decompose`、`audit`、`spawn`、`retry`、`fix`、`merge`、`close`、`closeout`、`stop`、`deliver`、`prune`、`agy-switch`、`tail`、`doctor`、`cursor-models`、`graph`、`watch`、`ui`、`models`、`executors`、`rules`、`config`、`selftest`、`evolve`、`retro`、`ui-verify`、`nodes`、`sync-nodes`、`compute`、`sound`、`verify`、保留名 `switch`/`resume`，以及 **`board apply`**、**`verdict compare`**、**`research init`**、**`research index`** 和 **`research promote`** | • `hflow mention <target> --text ...` —— 给绑定 run 的参与者发消息<br/>• `hflow note add` / `hflow note next` —— 记录进展或发布 `Next` 检查点<br/>• `hflow wait --for <type>` —— 等待绑定 run 事件（禁止 `--batch`，退出码 `3`）<br/>• `hflow artifact add` / `hflow artifact list` —— 登记或查看 SHA-256 Manifest<br/>• `hflow verdict submit` / `hflow verdict show` —— 提交或查看判决（禁止提交 `ui_visual`，退出码 `3`）<br/>• `hflow board show` —— 只读查看绑定 run 的 DAG 任务板<br/>• `hflow status` —— 仅查看绑定 run（Worker 路径忽略 `--batch`，跨 run `--run` 返回退出码 `3`）<br/>• `hflow research list` / `hflow research show` —— 只读查看项目研究主题与文档（禁止 `init` / `index` / `promote`，退出码 `3`） |
 
 参数解析后的运行时身份校验（缺少 `HFLOW_RUN_ID`/`HFLOW_TASK_ID`/`HFLOW_ATTEMPT_ID`、跨 run 指定 `--run`、`wait --batch` 或提交 `ui_visual` 判决）同样返回退出码 `3`（`EXIT_FORBIDDEN`）。
 
@@ -339,7 +339,7 @@ hflow ui --run "$RUN_ID"                       # 127.0.0.1 交互式 SVG + SSE
 - **实时发现 + 贝叶斯经验可靠度**：并发探测本机已安装 CLI 的模型目录（`$HFLOW_HOME/model-catalog.json`，TTL 6 小时），基于 7 天滚动窗口做指数衰减评分（半衰期 3.5 天、先验 `0.75`），自动下调退化模型顺位，同时维持跨族异构覆盖并标注配额桶。
 - **`show` / `diff` 过期目录自动刷新**：`hflow models show` 与 `hflow models diff` 会读取该目录，并只刷新 TTL 已过期或已记录 `source_mtimes` 与本机 CLI 配置/缓存文件不一致的 CLI。目录文件不存在时不探测。刷新失败时保留该 CLI 已缓存的模型，并写入带有逐 CLI 失败状态的合并快照，不会用空的失败条目替换仍可用的模型列表。失败探测在本次写入的 TTL 下仍视为过期：旧发现时间缺失、无法解析，或本次把 `catalog_ttl_secs` 调长时，也不会把条目标成新鲜。目录探测保留宿主 CLI 认证与配置环境、注入禁止自动更新环境变量（`NO_UPDATE_NOTIFIER=1` 与清单 `disable_autoupdate_env`），绝不改写宿主 CLI 主目录。同一次命令不会再次探测，即使合并快照改写了目录文件；下一次 `hflow models show` 或 `diff` 会重试。`ResourceManager` 在普通调度和执行路径上使用同一套过期目录探测，除非 `HFLOW_WORKER=1`。刷新采用 `model_stack.catalog_ttl_secs`（默认 6 小时），不沿用快照里旧的 TTL。`HFLOW_WORKER=1` 不探测。`hflow models show --refresh`、`hflow models list --refresh` 与 `hflow models refresh` 仍会完整探测。解析结果会去掉匹配 `model_stack.global_exclude_patterns` 的模型。目录已经落盘时，OMP 原生默认模型只读叠加 `modelRoles.default`（来自 `OMP_CODING_AGENT_DIR`、`$OMP_HOME/agent` 或 `~/.omp/agent` 的 `config.yml` / `config.yaml` / `config.json`），绝不写入 `~/.omp`。`cursor-agent` 只有在 `--help` 以 0 退出且输出能识别方言时，才把 `{status: verified, verified: true, dialect: unified|legacy}` 写入 `$HFLOW_HOME/adapt/caps.json`。帮助探测超时、输出为空，或输出没有清单要求的 legacy 旗标时，模型列表成功也不会验证方言，更不会覆盖已有的已验证记录。仅含 `--login` 的认证提示不算，只含 `--model` 或 `--permission-mode` 的输出也不算。`HFLOW_WORKER=1` 不写这份缓存。`show`、`diff` 与这次刷新都不会改写 pin。
 - **槽位固定与零改源码扩展**：支持固定槽位（`model_stack.pins`），也支持自由新增执行器、模型、槽位与档位池；显式 `model_stack.tiers` 成员归属（按 `high` > `mid` > `low` 优先，忽略 `audit`）决定各槽位的生效档位，并优先于 `model_stack.slots.<slot>.tier`。可通过 `hflow models register --discover` 查看尚未注册模型，再用 `hflow models register <cli> <model_id>` 或 `hflow models register <cli>:<model_id>` 创建槽位；默认策略为 `pin`，并将槽位追加到推断或指定档位池。`hflow models diff --json` 返回 `unregistered_count`，文本输出在发现候选时提示运行 `hflow models register --discover`。
-- **本机可视化配置中心（`hflow config`、`hflow config ui` 或 `hflow ui` 的 `/config`）**提供 **4 个标签页**。「执行器与可用模型」包含执行性能档位（Balanced / Turbo）、Worker 默认视图 `hidden|split|tabs`、自主交付配置与计算池（Compute Pool）设置卡片，同时展示执行器清单来源与弃用/拒收旗标。其余三页为「逻辑槽位与档位池」、「仓库 Rules 插件（只读）」和「视觉验证」。「执行器与可用模型」与「逻辑槽位与档位池」中的「发现的新模型（一键注册 Slot）」卡片可调整建议槽位、档位与策略后点「一键注册 Slot」；档位选项在执行器不支持只读时不提供 `audit`。非只读模型仍不能在未加 `--force` 时直接注册到 `audit`。仅已启用执行器下已启用、未绑定槽位且无需 `--force` 即可注册的模型行可点「+ 注册 Slot」（非禁用、非 Cursor `auto`/`composer` 与不允许的 Grok 等策略禁用、不匹配 `model_stack.global_exclude_patterns`、也不是 Claude 别名绑定排除）。「+ 注册 Slot」与「一键注册 Slot」均可注册未出现在缓存 CLI 目录中的已配置 `custom_models`。`new_flagship` 漂移仅在目标模型出现在执行器状态且可注册时提供「注册为新 Slot」，均调用 `register_model_slot`。CLI 可用 `--dry-run` 预览，`--overwrite` 覆盖同名槽位并去掉 `Lab`、`cursor` 等大小写或别名残留键，`--force` 忽略目录缺失或策略拦截。`--discover` 不能与位置参数同时使用；直接注册会拒绝发现专用旗标 `--cli`、`--include-fast`、`--include-disabled`；发现模式会拒绝注册专用旗标 `--slot`、`--tier`、`--extra-tier`、`--policy`、`--prepend`、`--no-tier`、`--include-pattern`、`--overwrite`、`--force`、`--dry-run`。「逻辑槽位与档位池」展示生效档位并保存已编辑的档位池。保存时按生效 `high` / `mid` / `low` 档位同步已有 `model_stack.slots` 条目的 `tier`；若槽位从全部显式池移除，则自动恢复其默认档位；未涉及槽位沿用自身配置档位。各页顶部均附只读「模型漂移」与「适配事件」横幅。界面与[完整 15 个 CLI 子命令](#参考手册)共用本机 `$HFLOW_HOME/config.json`，更新以原子方式写入。
+- **本机可视化配置中心（`hflow config`、`hflow config ui` 或 `hflow ui` 的 `/config`）**提供 **4 个标签页**。「执行器与可用模型」包含执行性能档位（Balanced / Turbo）、Worker 默认视图 `hidden|split|tabs`、自主交付配置、项目研究策略与计算池（Compute Pool）设置卡片，同时展示执行器清单来源与弃用/拒收旗标。其余三页为「逻辑槽位与档位池」、「仓库 Rules 插件（只读）」和「视觉验证」。「执行器与可用模型」与「逻辑槽位与档位池」中的「发现的新模型（一键注册 Slot）」卡片可调整建议槽位、档位与策略后点「一键注册 Slot」；档位选项在执行器不支持只读时不提供 `audit`。非只读模型仍不能在未加 `--force` 时直接注册到 `audit`。仅已启用执行器下已启用、未绑定槽位且无需 `--force` 即可注册的模型行可点「+ 注册 Slot」（非禁用、非 Cursor `auto`/`composer` 与不允许的 Grok 等策略禁用、不匹配 `model_stack.global_exclude_patterns`、也不是 Claude 别名绑定排除）。「+ 注册 Slot」与「一键注册 Slot」均可注册未出现在缓存 CLI 目录中的已配置 `custom_models`。`new_flagship` 漂移仅在目标模型出现在执行器状态且可注册时提供「注册为新 Slot」，均调用 `register_model_slot`。CLI 可用 `--dry-run` 预览，`--overwrite` 覆盖同名槽位并去掉 `Lab`、`cursor` 等大小写或别名残留键，`--force` 忽略目录缺失或策略拦截。`--discover` 不能与位置参数同时使用；直接注册会拒绝发现专用旗标 `--cli`、`--include-fast`、`--include-disabled`；发现模式会拒绝注册专用旗标 `--slot`、`--tier`、`--extra-tier`、`--policy`、`--prepend`、`--no-tier`、`--include-pattern`、`--overwrite`、`--force`、`--dry-run`。「逻辑槽位与档位池」展示生效档位并保存已编辑的档位池。保存时按生效 `high` / `mid` / `low` 档位同步已有 `model_stack.slots` 条目的 `tier`；若槽位从全部显式池移除，则自动恢复其默认档位；未涉及槽位沿用自身配置档位。各页顶部均附只读「模型漂移」与「适配事件」横幅。界面与[完整 16 个 CLI 子命令](#参考手册)共用本机 `$HFLOW_HOME/config.json`，更新以原子方式写入。
 - **任务完成提示音。** 默认仅在终态交付触发点（`deliver` 为 `delivered`、`closeout --apply` 为 `completed`）播放内置 `cow-mooing.wav`（来源 `hyper-vibekanban`，Apache-2.0，由 `scripts/build.py` 打包），避免多 Wave 中途的 `run` / `audit` / `awaiting_closeout` / `v1_batch` 提前误报；如需多 Wave 收口后兜底提醒，可显式调用 `hflow sound play [--sound PRESET] [--file PATH] [--force]`。可选 `--on-failure` 在失败、中止或取消时也播放。在 `HFLOW_WORKER=1`、`CI`、dry-run 或 `HFLOW_SOUND=0` 时抑制播放。可用 `hflow config set-sound [--enable|--disable] [--sound cow-mooing] [--file PATH] [--triggers LIST|none] [--on-failure|--no-on-failure] [--test] [--reset]` 或配置中心卡片配置。`HFLOW_SOUND_FILE` 可指向自定义音频文件，`HFLOW_SOUND_TRIGGERS` 可覆盖触发点列表。
 - **无感切换 AGY 账号与本机 Herdr 批量重载（`hflow agy-switch`）**：仅调用官方 OAuth 切号流程（`agy logout` / `agy login --no-browser` / `agy usage`，绝不触碰 Keychain），登录成功后对符合条件的本机 Shell 托管 Herdr `agy` 终端执行优雅批量退出与原地重载（检测到进程会话 UUID 时以 `agy -r <uuid>` 精准恢复以防同目录多标签页串会话，否则回退 `agy -c`）。默认安全跳过 `working`、`blocked`、`hf-*`、当前终端自身与远端会话；支持 `--dry-run`、`--reload-only`、`--include-working`、`--continue-only`、`--no-reload`、`-f`、`--json`，也可在 `~/.zshrc` 添加可选薄封装 `agy-switch() { hflow agy-switch "$@"; }`。
 
@@ -547,7 +547,22 @@ hflow compute clear-cache --repo .                        # 清理当前仓库�
   - **远端 `git bundle` 流式回退与 `poll` 真实错误摘要**：Worker 无法直连 Git Hub（非 `255` 退出码且命中连接错误）时，`GitBranchHub.prepare_remote_worktree` 自动经 SSH `stdin` 流式导入 `git bundle`（`transport="bundle"`），跳过 hub 推送，故障转移抢救仅提交不推送（`push=False`），回收提交时经 SSH `stdout` 以 base64 bundle 拉回（`pull_remote_branch_bundle`）。`RemoteTmuxExecutor.poll` 在失败时附带去除 ANSI 的 `$marker.log` 尾部（`log_tail`）与单行摘要（最多 240 字符）写入 `error`，并在 `poll`、`read_log`、`tail`、`salvage_git_work`、`send`、`kill` 中统一透传 `wsl_distro`。
 - **远端 CoW 缓存**：Linux SSH worktree 检出成功后，若 `~/.hflow-worktrees/<slug>/.warm-cache` 存在，会尽力用 `cp -a --reflink=always` 水合其中被 git 忽略的顶层及下一层 `node_modules`、`dist`、`build`、`out`。文件系统不支持 reflink 时，依赖回退为符号链接，构建产物做有界复制或干净跳过。水合不向 stdout 输出，也不导致 worktree 创建失败。`HFLOW_WORKSPACE_HYDRATION=off` 关闭该行为。
 - **OPC OS 与 v1 兼容**：`--json-events` 输出 NDJSON 生命周期事件流；全面兼容 v2 `ExecutionSpec`（`repoPath`、`verifyCommand`、`qaPolicy`、`closeoutPolicy`）与 v1 `spawn` 批次。
-- **零依赖单文件分发**：刻意**不是** `pip install` 包。[`scripts/build.py`](scripts/build.py) 将全部 **40 个纯标准库模块** 打进单个自包含可执行文件（`dist/hflow` → `~/.local/bin/hflow`，约 **2.6 MB**），内嵌 SHA-256 构建清单（`hflow --build-info`），原子替换并留存 `hflow.prev` 备份，同步 Skill/规则并安装两款 Herdr Mod（`mods/hflow-graph/` 与 `mods/hflow-workers/`，本机检测到 `herdr-app` 时自动执行 `herdr-app check` 校验）。
+- **零依赖单文件分发**：刻意**不是** `pip install` 包。[`scripts/build.py`](scripts/build.py) 将全部 **41 个纯标准库模块** 打进单个自包含可执行文件（`dist/hflow` → `~/.local/bin/hflow`，约 **2.6 MB**），内嵌 SHA-256 构建清单（`hflow --build-info`），原子替换并留存 `hflow.prev` 备份，同步 Skill/规则并安装两款 Herdr Mod（`mods/hflow-graph/` 与 `mods/hflow-workers/`，本机检测到 `herdr-app` 时自动执行 `herdr-app check` 校验）。
+
+### 项目级研究文档沉淀（`hflow research`）
+
+将调研、架构设计、RFC 与分析报告沉淀在目标仓库内，避免散落在临时或工具私有目录：
+
+- **7 级目录解析与路径围栏**：按优先级从高到低解析项目研究目录：`--research-dir` > `ExecutionSpec.research.root_dir` > `HFLOW_RESEARCH_DIR` > 仓库 `.hflow/research.json` > 命中的 `$HFLOW_HOME/rules/<pack>/rule.json` > `$HFLOW_HOME/config.json` 的 `research` > `docs/research`。所有读写均执行逐层 `O_NOFOLLOW` 围栏，拒绝绝对路径、`..` 与禁用目录。（提示：`qa_closeout.py` 与 `delivery.py` 在脏树暂存/自动提交时会忽略 `.hflow/`，如需共享 `.hflow/research.json` 请显式提交到 Git。）
+- **标准主题结构与幂等索引**：主题目录固定为 `<research_dir>/<YYYY-MM-DD>-<slug>/`，含受限 YAML 1.2 frontmatter、`SUMMARY.md` 与哨兵围栏管理的幂等 `INDEX.md`（`<!-- hflow-research-index:start -->` / `<!-- hflow-research-index:end -->`）。通过 `hflow research init|list|show|index|promote` 管理（`list` 与 `show` 属于 Worker 只读数据面；`init`、`index`、`promote` 仅限主控）。`promote` 支持从 run 产物/笔记（`--from-run`）、隔离 worktree（`--from-worktree`）或外部文件（`--from`）沉淀，内置 SHA-256 幂等去重、冲突策略（`--overwrite` / `--rename-on-conflict`）与隐私检查（`--privacy-check block|warn|off`）；本机默认策略通过 `hflow config set-research` 配置。
+- **简报规范与连续上下文注入**：非 mock Worker 简报自动注入按角色和写范围定制的 `[项目内研究文档沉淀规范]`，严禁将报告写入 `.claude/`、`~/.claude/plans/`、宿主 `brain/scratch`、`/tmp` 等目录；非 `qa_fix`、非 mock Worker 还会注入有界且已脱敏的只读 `[项目已有研究索引摘要]`（源自 `INDEX.md` 主题，默认 `max_context_topics=8`、`max_context_chars=1600`，可用 `HFLOW_RESEARCH_CONTEXT=0|1` 覆盖）。
+- **自动索引、抢救与清理保护**：`auto_index_on_closeout` 开启且研究目录有变更时，`closeout` 与 `deliver` 自动刷新 `INDEX.md`。`worktree_gc.py` 在未显式 `hflow stop --apply --discard-unmerged` 时保护含未沉淀研究文件的 worktree（原因 `unpromoted_research`）；`salvage_worktree_research()` 在强删前将未合并/未跟踪/被忽略研究文件归档为 `research_salvage` 产物（默认 `preserve_race_losers=true`）；`hflow prune` 默认保护未沉淀研究产物，并输出带 `promote` 提示的 `unpromoted_research` 提醒。
+
+### sTLA+ 形式化验证（`formal/`）
+
+- **4 份有界规格、25 个负向变异**：[`formal/`](formal/) 对 `herdr-flow` 最高风险并发状态机进行 sTLA+ 建模（`DeliveryGuardrails`、`DagSpeculativePipeline` 含 3 种基线模式、`WorktreeGcSafety` 与 `ComputePoolLease`），共 **6** 组基线 TLC 配置、**25** 个负向变异对照（`4 + 4 + 9 + 8`）以证明每条不变量/时序属性在护栏被破坏时确实触发、**4** 份白话视图模块（`formal/views/*.view.mjs`）以及记录 `sync_commit` 与 `19` 项已知源码问题的 `formal/manifest.json`。
+- **零依赖校验器与优雅跳过**：运行 `make test-formal`（执行 `python3 scripts/formal_check.py --require-stla`）、`python3 scripts/formal_check.py --list` 或 `python3 scripts/formal_check.py --spec <id> --skip-mutations --json`。按 `--stla-bin` > `HFLOW_STLA_BIN` > `PATH` > `~/.local/bin/stla` 查找 `stla`；TLC 在临时 `-metadir` 中以 `-workers 1 -noGenerateSpecTE` 运行（不在仓库残留 `states/` 或 `*_TTrace_*`）；未加 `--require-stla` 且缺少 `stla` 时以 `0` 退出并返回 `status="skipped_no_stla"`。
+- **仓内本地 Skill**：[`.agents/skills/verify-herdr-flow-formal/SKILL.md`](.agents/skills/verify-herdr-flow-formal/SKILL.md) 汇总了白话属性表、覆盖映射、漂移维护流程与如实记录的已知问题。该 Skill 仅保留在**本仓库内**，**不会**被 `scripts/build.py --install` 自动同步到宿主目录。
 
 <a id="quick-start"></a>
 
@@ -654,7 +669,7 @@ hflow ui --run "$RUN_ID"
 ## 参考手册
 
 <details>
-<summary><strong>全部 43 个 CLI 命令</strong></summary>
+<summary><strong>全部 44 个 CLI 命令</strong></summary>
 
 | 分组 | 命令 | 用途 |
 | :--- | :--- | :--- |
@@ -674,12 +689,13 @@ hflow ui --run "$RUN_ID"
 | 数据面 | `hflow verdict` | `submit` · `show` · `compare`（`compare` 仅主控，接收 `--audit` 与 `--against`） |
 | 数据面 | `hflow board` | `show` · `apply`（`apply` 仅主控） |
 | 数据面 | `hflow status` | 查看绑定 run、`--runs` 列表或 v1 `--batch`（动态展示 Cursor 槽位实际解析模型） |
+| 数据面 | `hflow research` | `init` · `list` · `show` · `index` · `promote` —— 项目级研究文档沉淀（`list` 与 `show` 允许 Worker 只读调用，`init`、`index` 与 `promote` 仅限主控；支持 `--repo`、`--research-dir`、`--json`） |
 | 可视化观测 | `hflow graph` | 导出快照（`unicode`、`ascii`、`mermaid`、`json`、`html`） |
 | 可视化观测 | `hflow watch` | 交互式备用屏终端观察器 |
 | 可视化观测 | `hflow ui` | 本机回环 Web UI（`127.0.0.1`，SVG + SSE + `/config` + 视频检查器） |
 | 模型与规则 | `hflow models` | `show` · `refresh` · `list` · `pin` · `unpin` · `stats` · `doctor` · `diff` · `register`（`--discover` 或省略目标进入发现；注册支持 `CLI MODEL_ID` / `CLI:MODEL_ID`、`--slot`、`--tier` / `--extra-tier`、`--policy`，默认 `pin`；默认追加档位池，`--prepend` 改为前插，`--no-tier` 不加入；`--include-pattern` 可重复；发现可用 `--cli`、`--include-fast`、`--include-disabled`；`--discover` 不能与位置参数并用，直接注册会拒绝这些发现专用旗标，发现模式会拒绝 `--policy`、`--slot`、`--tier`、`--extra-tier`、`--prepend`、`--no-tier`、`--include-pattern`、`--overwrite`、`--force`、`--dry-run` 等注册专用旗标；`--refresh` 先刷新目录，`--dry-run` 只预览，`--overwrite` 覆盖同名槽位并去掉大小写或别名残留键，`--force` 忽略目录缺失或策略拦截；`--json` 输出 JSON） |
 | 模型与规则 | `hflow executors` | `list` · `show` · `probe`（默认 `--sandbox shadow`，支持 `--model`）· `events`（6-CLI 声明式清单、只读探针与漂移事件） |
-| 模型与规则 | `hflow config` | `ui`（默认可视化配置中心）· `show` · `set-executor` · `add-model` · `remove-model` · `set-slot` · `delete-slot` · `restore-slot` · `set-ui-verify` · `set-view` · `set-profile` · `set-delivery` · `set-compute` · `set-sre` · `set-sound` |
+| 模型与规则 | `hflow config` | `ui`（默认可视化配置中心）· `show` · `set-executor` · `add-model` · `remove-model` · `set-slot` · `delete-slot` · `restore-slot` · `set-ui-verify` · `set-view` · `set-profile` · `set-delivery` · `set-compute` · `set-research` · `set-sre` · `set-sound` |
 | 模型与规则 | `hflow sound` | `play [--sound PRESET] [--file PATH] [--force] [--json]` — 显式播放完成提示音（适合多 Wave 终局兜底）；默认遵守 `HFLOW_SOUND=0`、`CI` 与 `enabled=false`，传 `--force` 强制播放 |
 | 模型与规则 | `hflow rules` | `list` · `match` · `show` · `check` · `init` · `init-delivery` |
 | 模型与规则 | `hflow cursor-models` | 列出 `cursor-agent` 本机可用模型 ID |
@@ -743,6 +759,9 @@ hflow ui --run "$RUN_ID"
 | `HFLOW_SOUND` | 设为 `0`（`false`/`no`/`off`）关闭完成提示音；`1`（`true`/`yes`/`on`）开启。覆盖 `$HFLOW_HOME/config.json` 中的 `sound.enabled` |
 | `HFLOW_SOUND_FILE` | 自定义完成提示音文件路径，或内置预设名 `cow-mooing`。覆盖 `sound.custom_file` / `sound.sound` |
 | `HFLOW_SOUND_TRIGGERS` | 逗号分隔的自动提示音触发点（`deliver`、`closeout`、`run`、`audit`、`v1_batch` 或 `none`；默认：`deliver,closeout`）。覆盖 `sound.triggers` |
+| `HFLOW_RESEARCH_DIR` | 覆盖相对于仓库根的项目研究文档根目录（默认 `docs/research`；优先于 `.hflow/research.json` 与更低配置层，被 `ExecutionSpec.research.root_dir` 与 `--research-dir` 覆盖） |
+| `HFLOW_RESEARCH_CONTEXT` | 设为 `0`/`1`（`false`/`true`/`no`/`yes`/`off`/`on`）关闭或强制向 Worker 简报注入只读 `[项目已有研究索引摘要]`（源自 `INDEX.md`，覆盖 `research.inject_context`） |
+| `HFLOW_STLA_BIN` | 指定 `scripts/formal_check.py` 使用的 `stla` 可执行文件路径或命令名（优先于 `PATH` 与 `~/.local/bin/stla`，被 `--stla-bin` 覆盖） |
 | `HFLOW_WORKSPACE_HYDRATION` | `auto`（默认）、`cow`、`symlink`、`copy` 或 `off`。`auto` 把被忽略的依赖和构建产物以写时复制水合进隔离 worktree 与验收克隆；非 CoW 文件系统上依赖用符号链接、产物做有界复制。`off` 关闭水合。可选 `.hflow/hydrate.json` 提供仓库默认（包含、排除与回退上限）；本变量覆盖文件中的模式 |
 | `HFLOW_UI_VERIFY` | 覆盖 `ui_verify.mode`（`off`、`auto` 或 `always`） |
 | `HFLOW_UI_VERIFY_REVIEWER` / `HFLOW_UI_VERIFY_MODEL` / `HFLOW_UI_VERIFY_EFFORT` | 覆盖 UI-verify 多模态审查者、模型或推理档 |
@@ -829,6 +848,16 @@ hflow ui --run "$RUN_ID"
     "notify_inbox": true,
     "notify_on_delivered": false
   },
+  "research": {
+    "default_dir": "docs/research",
+    "inject_directive": true,
+    "inject_context": true,
+    "max_context_topics": 8,
+    "max_context_chars": 1600,
+    "auto_index_on_closeout": true,
+    "privacy_check": "block",
+    "preserve_race_losers": true
+  },
   "compute_pool": {
     "enabled": false,
     "mode": "off",
@@ -889,7 +918,7 @@ hflow ui --run "$RUN_ID"
 <summary><strong>目录结构与 Makefile 目标</strong></summary>
 
 ```text
-src/hflow/                # 40 个纯标准库模块，单文件打包至 ~/.local/bin/hflow
+src/hflow/                # 41 个纯标准库模块，单文件打包至 ~/.local/bin/hflow
   __init__.py             包入口与版本元信息
   contracts.py            冻结 v3 数据类、退出码、GraphSnapshot v1 与用户配置
   executor_manifest.py    6-CLI 声明式执行器清单注册表与安全本机 JSON 覆盖
@@ -915,6 +944,7 @@ src/hflow/                # 40 个纯标准库模块，单文件打包至 ~/.loc
   model_stack.py          自适应模型发现、排序、固定、漂移检测与目录缓存
   config_ui.py            本机回环可视化配置中心
   repo_rules.py           私有仓库规则引擎（5 个生命周期阶段与自主交付规则）
+  research.py             项目级研究文档沉淀、7 级目录解析、INDEX.md 索引、提升与抢救
   ui_verify.py            UI / 工作流录屏、Stage 0 预检与媒体门禁
   ui_review.py            隔离只读多模态录像审查
   prune.py                计划优先的磁盘与终端回收：UI 草稿、过期录像、孤儿活跃与已结束 Herdr 终端（hc rm）及临时目录
@@ -929,14 +959,16 @@ src/hflow/                # 40 个纯标准库模块，单文件打包至 ~/.loc
   evolve_loop.py          确定性运行后审查与人工门禁演进提案
   notify_sound.py         跨平台牛叫完成提示音（cow-mooing）
   selftest.py             L0–L3 阶梯自检、隐私脱敏与本地自进化引擎
-  cli.py                  统一 CLI 入口（43 条命令）与 HFLOW_WORKER=1 气闸
+  cli.py                  统一 CLI 入口（44 条命令）与 HFLOW_WORKER=1 气闸
 mods/hflow-graph/         Herdr Desktop GPUI 图谱 Mod（gpui-kit JS 贝塞尔 DAG）
 mods/hflow-workers/       Herdr Desktop GPUI 浮层 Mod（隐藏 Worker 列表、终端聚焦与 2×2 实况墙）
 skill/SKILL.md            主控操作手册（队形、多 Wave、自主交付与 UI 验证闭环）
 rules/AGENTS.md           主控与 Worker 自动协同规则
-scripts/                  build.py（单文件打包）、check.py（阶梯测试）、install.sh
+formal/                   有界 sTLA+ 规格（4 份规格、25 个变异、manifest.json）与 views/*.view.mjs
+.agents/skills/verify-herdr-flow-formal/SKILL.md  仓内形式化验证 Skill（不随 build.py 安装）
+scripts/                  build.py（单文件打包）、check.py（阶梯测试）、formal_check.py（sTLA+ 校验器）、install.sh
 tests/                    标准库 unittest 套件 + 严格脱敏故障夹具
-Makefile                  test-l0 · test-l1 · test · test-l2 · build · install · release · ci
+Makefile                  test-l0 · test-l1 · test · test-l2 · test-formal · build · install · release · ci
 ```
 
 | Make 目标 | 执行命令 |
@@ -945,6 +977,7 @@ Makefile                  test-l0 · test-l1 · test · test-l2 · build · inst
 | `make test-l1` | `python3 scripts/check.py --tier l1 --jobs 4` |
 | `make test` | `python3 scripts/check.py --tier all --jobs 4` |
 | `make test-l2` | `PYTHONPATH=src python3 -m hflow.cli selftest --tier l2` |
+| `make test-formal` | `python3 scripts/formal_check.py --require-stla` |
 | `make build` | `python3 scripts/build.py --verify` |
 | `make install` | `python3 scripts/build.py --install --verify` |
 | `make ci` | `python3 scripts/check.py --tier all --jobs 4 --build-verify` |
@@ -959,7 +992,7 @@ Makefile                  test-l0 · test-l1 · test · test-l2 · build · inst
 - **证据说话，不凭感觉。** 硬验收优先于主观意见；判决绑定冻结的 `subject_sha`；启动与就绪信号只用于追踪进度。
 - **异构是特性，不是负担。** 候选与审计员默认来自不同模型族，避免单一厂商的盲区直接变成你的线上缺陷。
 - **策略留在 CLI 之外。** 五种原子队形可自由拼出任意多 Wave 编排，没有终将被业务撑破的刚性流水线 DSL。
-- **Worker 最小权限。** CLI 气闸是显式的 7 条数据面白名单，控制面命令在参数解析前即被拦截。
+- **Worker 最小权限。** CLI 气闸是显式的 8 条数据面白名单，控制面命令与 5 个禁用数据面子操作在参数解析前即被拦截。
 - **落地没有意外。** v3 按 run 收尾与自主交付均默认 `manual` 计划预览；启用 `judge` / `strict` 自动落地时仍由异构高档 Release Judge 与不可绕过的 Python 确定性安全护栏把关，撞红线立刻停在 `needs_human` 等待人工确认。
 - **非侵入与隐私内建于工程。** 主机、模型固定、执行器覆盖与私有规则都留在 `$HFLOW_HOME`；只读探针在影子主目录沙箱中执行，绝不自动升级宿主 CLI 或写入 6 个宿主 CLI 主目录；L0 门禁全仓扫描防泄露。
 
