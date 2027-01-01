@@ -34,7 +34,7 @@ from types import SimpleNamespace
 from typing import Any, Sequence
 from urllib.parse import urlsplit
 
-from . import model_stack, qa_closeout, repo_rules, resources, ui_verify
+from . import model_stack, qa_closeout, repo_rules, resources, ui_verify, research
 from .contracts import (
     DEFAULT_DELIVERY_AUTONOMY,
     DEFAULT_DELIVERY_CI_TIMEOUT_SECS,
@@ -853,8 +853,21 @@ def _normalize_human_question(
     }
 
 
+def _append_delivery_note(result: DeliveryResult, note: str) -> None:
+    """Attach a non-fatal lifecycle hint while remaining compatible with old contracts."""
+    text = str(note or "").strip()
+    if not text:
+        return
+    notes = getattr(result, "notes", None)
+    if not isinstance(notes, list):
+        notes = []
+        setattr(result, "notes", notes)
+    if text not in notes:
+        notes.append(text)
+
+
 def _delivery_result_from_dict(data: dict[str, Any]) -> DeliveryResult:
-    return DeliveryResult(
+    result = DeliveryResult(
         delivery_id=str(data.get("delivery_id") or new_id("dlv")),
         run_id=str(data.get("run_id") or ""),
         repo_path=str(data.get("repo_path") or ""),
@@ -883,6 +896,10 @@ def _delivery_result_from_dict(data: dict[str, Any]) -> DeliveryResult:
         updated_at=str(data.get("updated_at") or utc_now_iso()),
         schema_version=int(data.get("schema_version", 1)),
     )
+    notes = data.get("notes")
+    if isinstance(notes, list):
+        setattr(result, "notes", [str(item) for item in notes if str(item).strip()])
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -2414,8 +2431,48 @@ class DeliveryEngine:
         if status_proc.returncode != 0:
             return False, (status_proc.stderr or status_proc.stdout or "git status failed").strip()
         dirty = _parse_porcelain_v1(status_proc.stdout)
+        research_dir = ""
+        research_enabled = False
+        try:
+            resolution = research.resolve_research_root(
+                work, spec_policy=getattr(spec, "research", None), strict_config=False,
+            )
+            research_dir = resolution.relative_dir.strip("/")
+            research_enabled = bool(resolution.effective_policy.get("auto_index_on_closeout", True))
+        except Exception:
+            pass
+        if research_dir and research_enabled and any(
+            path == research_dir or path.startswith(research_dir + "/") for path in dirty
+        ):
+            try:
+                research.sync_index(
+                    work, cli_research_dir=research_dir,
+                    spec_policy=getattr(spec, "research", None), run_id=result.run_id, ledger=self.ledger,
+                )
+                status_proc = self._cmd(
+                    ["git", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"],
+                    cwd=work, timeout=15,
+                )
+                if status_proc.returncode == 0:
+                    dirty = _parse_porcelain_v1(status_proc.stdout)
+            except Exception as exc:
+                _append_delivery_note(result, f"Research index: {exc}")
+        try:
+            audit = research.audit_run_research(
+                work, ledger=self.ledger, run_id=result.run_id, work_dir=work,
+                research_dir=research_dir or None, spec_policy=getattr(spec, "research", None),
+            )
+            for artifact in audit.get("unpromoted_artifacts") or []:
+                uri = str(artifact.get("uri") or artifact.get("kind") or "research artifact")
+                _append_delivery_note(result, f"Unpromoted research artifact: {uri}")
+        except Exception:
+            pass
         if selective and spec.paths:
-            dirty = {p: xy for p, xy in dirty.items() if _path_in_allowed(p, spec.paths)}
+            dirty = {
+                p: xy for p, xy in dirty.items()
+                if _path_in_allowed(p, spec.paths)
+                or (research_dir and research_enabled and p == f"{research_dir}/INDEX.md")
+            }
         if dirty:
             paths = sorted(dirty.keys())
             add_proc = self._cmd(["git", "add", "-A", "--", *paths], cwd=work, timeout=30)

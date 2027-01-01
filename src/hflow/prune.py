@@ -95,7 +95,43 @@ PROTECTED_JSON_NAMES: frozenset[str] = frozenset({
 })
 # Manual closeout still needs the recorded worktree. Protect that status
 # alongside runs that are actively executing.
-ACTIVE_RUN_STATUSES: frozenset[str] = frozenset({"running", "paused", "awaiting_closeout"})
+ACTIVE_RUN_STATUSES: frozenset[str] = frozenset({"planned", "running", "paused", "awaiting_closeout", "blocked"})
+
+_RESEARCH_MANIFEST_MAX_BYTES = 4 * 1024 * 1024
+
+
+def _read_json_nofollow(path: Path, *, max_bytes: int = _RESEARCH_MANIFEST_MAX_BYTES) -> dict[str, Any] | None:
+    """Read a regular JSON file without following a symlink, bounded in size."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(path, flags)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            fd = -1
+            data = json.load(stream)
+    except (OSError, ValueError, TypeError):
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return data if isinstance(data, dict) else None
+
+
+def _research_manifest_entries(artifact_dir: Path) -> dict[str, tuple[str, str]]:
+    manifest = _read_json_nofollow(artifact_dir.with_suffix(".json"))
+    if not manifest:
+        return {}
+    entries: dict[str, tuple[str, str]] = {}
+    for entry in manifest.get("entries") or ():
+        if not isinstance(entry, dict):
+            continue
+        uri = str(entry.get("uri") or "")
+        if uri:
+            entries[Path(uri).name] = (str(entry.get("kind") or ""), str(entry.get("sha256") or ""))
+    return entries
 
 
 @dataclass
@@ -123,6 +159,7 @@ class PrunePolicy:
     awaiting_closeout_max_age_days: float = 14.0
     evolve_queue_keep_last: int = 200
     evolve_queue_max_age_days: float = 30.0
+    include_research_artifacts: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -163,6 +200,7 @@ class PruneReport:
     reaped_delivery_ids: list[str] = field(default_factory=list)
     # Dead-coordinator runs moved to ``cancelled`` on apply. Empty on dry-run.
     reconciled_runs: list[str] = field(default_factory=list)
+    unpromoted_research: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -174,6 +212,8 @@ class _Media(NamedTuple):
     mtime: float
     run_id: str
     artifact_dir: Path
+    research_kind: str = ""
+    research_sha256: str = ""
 
 
 def _nonnegative(value: float) -> float:
@@ -2324,7 +2364,37 @@ def _iter_child_dirs(root: Path, errors: list[str]) -> list[Path]:
     return found
 
 
-def _scan_media(run_dir: Path, run_id: str, *, keep_verdicts: bool, errors: list[str]) -> list[_Media]:
+def _research_run_state(ledger: Any, run_id: str) -> tuple[set[str], int]:
+    promoted: set[str] = set()
+    unpromoted = 0
+    if ledger is None:
+        return promoted, unpromoted
+    try:
+        for event in ledger.list_events(run_id, event_types=["research.promoted"], limit=500):
+            payload = event.payload if isinstance(getattr(event, "payload", None), dict) else {}
+            promoted.update(str(sha) for sha in payload.get("sha256s") or () if str(sha))
+    except Exception:
+        pass
+    try:
+        from .research import RESEARCH_ARTIFACT_KINDS
+        for manifest in ledger.list_manifests(run_id):
+            for entry in manifest.entries:
+                if entry.kind in RESEARCH_ARTIFACT_KINDS and entry.sha256 not in promoted:
+                    unpromoted += 1
+    except Exception:
+        pass
+    return promoted, unpromoted
+
+
+def _scan_media(
+    run_dir: Path,
+    run_id: str,
+    *,
+    keep_verdicts: bool,
+    errors: list[str],
+    promoted_sha256s: set[str] | None = None,
+    include_research_artifacts: bool = False,
+) -> list[_Media]:
     artifacts = run_dir / "artifacts"
     if artifacts.is_symlink():
         errors.append(f"skip symlink: {artifacts}")
@@ -2345,14 +2415,33 @@ def _scan_media(run_dir: Path, run_id: str, *, keep_verdicts: bool, errors: list
             continue
         # Published bundles store media directly in the artifact directory.
         # The prune contract also names artifacts/<id>/files/ and UI keyframes may live in frames/.
-        found.extend(_media_in(artifact, run_id, artifact, keep_verdicts=keep_verdicts, errors=errors))
+        research_entries = _research_manifest_entries(artifact)
+        found.extend(_media_in(
+            artifact, run_id, artifact, keep_verdicts=keep_verdicts, errors=errors,
+            research_entries=research_entries,
+        ))
         for sub_name in ("files", "frames"):
             sub_dir = artifact / sub_name
             if sub_dir.is_symlink():
                 errors.append(f"skip symlink: {sub_dir}")
                 continue
             if sub_dir.is_dir():
-                found.extend(_media_in(sub_dir, run_id, artifact, keep_verdicts=keep_verdicts, errors=errors))
+                found.extend(_media_in(
+                    sub_dir, run_id, artifact, keep_verdicts=keep_verdicts, errors=errors,
+                    research_entries=research_entries,
+                ))
+    if not include_research_artifacts:
+        promoted = promoted_sha256s or set()
+        try:
+            from .research import RESEARCH_ARTIFACT_KINDS
+        except ImportError:
+            RESEARCH_ARTIFACT_KINDS = frozenset()
+        found = [
+            item for item in found
+            if not item.research_kind
+            or item.research_kind not in RESEARCH_ARTIFACT_KINDS
+            or item.research_sha256 in promoted
+        ]
     return found
 
 
@@ -2363,6 +2452,7 @@ def _media_in(
     *,
     keep_verdicts: bool,
     errors: list[str],
+    research_entries: dict[str, tuple[str, str]] | None = None,
 ) -> list[_Media]:
     found: list[_Media] = []
     try:
@@ -2386,7 +2476,8 @@ def _media_in(
         except OSError as exc:
             errors.append(f"stat failed: {child}: {exc}")
             continue
-        found.append(_Media(child, stat.st_size, stat.st_mtime, run_id, artifact_dir))
+        kind, sha256 = (research_entries or {}).get(child.name, ("", ""))
+        found.append(_Media(child, stat.st_size, stat.st_mtime, run_id, artifact_dir, kind, sha256))
     return found
 
 
@@ -3707,6 +3798,7 @@ def _collect(
     active_set = set(active_ids)
     items: list[PruneItem] = []
     media: list[_Media] = []
+    unpromoted_research: list[dict[str, Any]] = []
     for runs_dir in runs_dirs:
         if runs_dir.is_symlink():
             errors.append(f"skip symlink: {runs_dir}")
@@ -3742,9 +3834,18 @@ def _collect(
                             ))
                         except OSError as exc:
                             errors.append(f"stat failed: {scratch}: {exc}")
+            promoted_sha256s, unpromoted_count = _research_run_state(opened, run_id)
+            if unpromoted_count:
+                unpromoted_research.append({
+                    "run_id": run_id,
+                    "count": unpromoted_count,
+                    "hint": f"hflow research promote --from-run {run_id} --topic <slug>",
+                })
             if policy.include_media:
                 media.extend(_scan_media(
                     run_dir, run_id, keep_verdicts=policy.keep_verdicts, errors=errors,
+                    promoted_sha256s=promoted_sha256s,
+                    include_research_artifacts=policy.include_research_artifacts,
                 ))
     if policy.include_media:
         items.extend(_select_media(media, policy, now))
@@ -4004,6 +4105,7 @@ def _collect(
         stale_deliveries=stale_deliveries,
         reaped_delivery_ids=reaped_delivery_ids,
         reconciled_runs=reconciled_runs,
+        unpromoted_research=unpromoted_research,
     )
 
 
@@ -4116,6 +4218,11 @@ def format_prune_report(report: PruneReport) -> str:
             lines.append("reaped deliveries: " + ", ".join(report.reaped_delivery_ids))
     if report.skipped_active_runs:
         lines.append("skipped active runs: " + ", ".join(report.skipped_active_runs))
+    for advisory in report.unpromoted_research:
+        lines.append(
+            f"unpromoted_research: {advisory.get('run_id', '')} ({advisory.get('count', 0)}); "
+            f"hint: {advisory.get('hint', '')}"
+        )
     if report.reconciled_runs:
         lines.append("reconciled dead runs: " + ", ".join(report.reconciled_runs))
     if report.errors:

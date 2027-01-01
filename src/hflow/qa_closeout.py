@@ -16,7 +16,7 @@ import time
 from typing import Any, Mapping, Sequence
 
 try:
-    from . import repo_rules
+    from . import repo_rules, research
     from .contracts import (
         VERIFY_STATUSES, VERDICT_DECISIONS, AuditVerdict, CloseoutResult, EventEmitter,
         ExecutionSpec, VerifyResult, execution_profile_config,
@@ -24,6 +24,7 @@ try:
     from .model_stack import CatalogSnapshot, ModelStack, detect_model_family
 except ImportError:
     import repo_rules
+    import research
     from contracts import (
         VERIFY_STATUSES, VERDICT_DECISIONS, AuditVerdict, CloseoutResult, EventEmitter,
         ExecutionSpec, VerifyResult, execution_profile_config,
@@ -1357,6 +1358,35 @@ def _closeout_digest_material(spec: ExecutionSpec) -> str:
     return f"{command}\0{ui_target}"
 
 
+def _allowed_research_path(rel_path: str, allowed_paths: list[str]) -> bool:
+    """Match a changed path against write scope, tolerating old memory implementations."""
+    if not allowed_paths:
+        return False
+    normalized = str(rel_path or "").replace("\\", "/").lstrip("/")
+    try:
+        from . import memory
+        return bool(memory.path_matches_scope(normalized, allowed_paths))
+    except Exception:
+        for raw in allowed_paths:
+            scope = str(raw or "").replace("\\", "/").strip().strip("/")
+            if not scope or scope in (".", "**", "*"):
+                return True
+            if normalized == scope or normalized.startswith(scope + "/"):
+                return True
+        return False
+
+
+def _research_root_and_policy(work: Path, spec: ExecutionSpec) -> tuple[str, bool]:
+    try:
+        resolution = research.resolve_research_root(
+            work, spec_policy=getattr(spec, "research", None), strict_config=False,
+        )
+    except Exception:
+        return "", False
+    return resolution.relative_dir.strip("/"), bool(
+        resolution.effective_policy.get("auto_index_on_closeout", True)
+    )
+
 def run_closeout(
     spec: ExecutionSpec, *, repo_path: str, work_dir: str | None = None,
     work_branch: str | None = None, target_branch: str | None = None,
@@ -1483,16 +1513,50 @@ def run_closeout(
         # NUL separates literal paths, and disabling rename detection exposes both endpoints.
         dirty = {entry[3:]: entry[:2] for entry in status.split("\0") if entry
                  if not entry[3:].startswith(".hflow/")}
+        research_dir, auto_index = _research_root_and_policy(work, spec)
+        research_changed = bool(research_dir and any(
+            path == research_dir or path.startswith(research_dir + "/") for path in dirty
+        ))
+        if apply and auto_index and research_changed:
+            try:
+                research.sync_index(
+                    work, cli_research_dir=research_dir, spec_policy=getattr(spec, "research", None),
+                    run_id=announcement_run_id,
+                )
+                status = require(
+                    "git", "--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames",
+                    "--untracked-files=all", "--ignore-submodules=none", cwd=work, strip=False,
+                )
+                dirty = {entry[3:]: entry[:2] for entry in status.split("\0") if entry
+                         if not entry[3:].startswith(".hflow/")}
+            except Exception as exc:
+                notes.append(f"Research index: {exc}")
+        try:
+            research_audit = research.audit_run_research(
+                repo, ledger=getattr(spec, "ledger", None), run_id=announcement_run_id, work_dir=work,
+                research_dir=research_dir or None, spec_policy=getattr(spec, "research", None),
+                base_sha=head,
+            )
+            if research_audit.get("has_activity"):
+                result.research_summary = research_audit
+        except Exception as exc:
+            notes.append(f"Research audit: {exc}")
         if allowed_paths is not None:
-            scope_paths = []
+            normalized_allowed: list[str] = []
             for declared in allowed_paths:
                 path = Path(declared)
                 if path.is_absolute() and path.is_relative_to(work):
                     path = path.relative_to(work)
                 if not declared or path.is_absolute() or ".." in path.parts:
                     raise RuntimeError(f"Invalid allowed path {declared!r}")
-                scope_paths.append(path)
-            outside = [path for path in dirty if not any(Path(path).is_relative_to(root) for root in scope_paths)]
+                normalized_allowed.append(path.as_posix())
+            outside = []
+            for path in dirty:
+                if _allowed_research_path(path, normalized_allowed):
+                    continue
+                if research_dir and path == f"{research_dir}/INDEX.md" and auto_index:
+                    continue
+                outside.append(path)
             if outside:
                 raise RuntimeError("Uncommitted changes outside allowed_paths: " + ", ".join(map(repr, outside)))
 

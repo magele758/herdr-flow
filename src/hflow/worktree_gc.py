@@ -43,10 +43,12 @@ class WorktreeGcPlan:
     dirty: bool = False
     discard_unmerged: bool = False
     _git_refs: tuple[str, str] = field(default=("main", ""), init=False, repr=False, compare=False)
+    _research_paths: list[str] = field(default_factory=list, init=False, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         del data["_git_refs"]
+        del data["_research_paths"]
         return data
 
 
@@ -427,6 +429,25 @@ def _plan_managed_worktree(
             plan.reason = "status_unavailable"
             return
         plan.dirty = bool(status.stdout)
+        # Research outputs may be untracked or gitignored and therefore are not
+        # represented by a normal dirty-worktree check. Keep them unless the
+        # caller explicitly requested discard_unmerged.
+        try:
+            from . import research
+            discovered = research.discover_worktree_research(path)
+            research_paths = sorted(set(
+                str(item) for key in ("dirty_tracked", "untracked", "ignored")
+                for item in (discovered.get(key) or [])
+                if str(item)
+            ))
+        except Exception:
+            research_paths = []
+        plan._research_paths = research_paths
+        if research_paths and not plan.discard_unmerged:
+            plan.dirty = True
+            plan.action = "keep"
+            plan.reason = "unpromoted_research"
+            return
 
     unique = _unique_commits(repo, branch_oid, target_oid, base_oid)
     plan.unique_commits = unique or []
@@ -972,6 +993,12 @@ def plan_stop_run(
             report.git_gc.kept_paths = [
                 plan.worktree_path for plan in report.git_gc.plans if plan.action == "keep"
             ]
+        for plan in report.git_gc.plans:
+            if plan.discard_unmerged and plan._research_paths:
+                report.notes.append(
+                    f"Discarded unpromoted research in {plan.worktree_path}: "
+                    + ", ".join(plan._research_paths)
+                )
         report.notes.append(f"Cancel with reason {reason}")
         if report.coordinator_liveness == "live":
             matched = (
@@ -1030,6 +1057,12 @@ def execute_stop_run(
                 report.notes.append("Git cleanup deferred because terminal cleanup failed")
             elif not keep_git:
                 plans = _stop_git_plans(ledger, latest, attempts, discard_unmerged)
+                for plan in plans:
+                    if plan.discard_unmerged and plan._research_paths:
+                        report.notes.append(
+                            f"Discarded unpromoted research in {plan.worktree_path}: "
+                            + ", ".join(plan._research_paths)
+                        )
                 report.git_gc = apply_run_git_gc(plans)
                 report.errors.extend(report.git_gc.errors)
     except Exception as exc:
