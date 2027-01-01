@@ -1323,7 +1323,127 @@ class HerdrFleetWorkerExecutor:
         )
         if inbox_directive:
             lines.append(inbox_directive)
-        return "\n\n".join(lines)
+        prompt = "\n\n".join(lines)
+        research_directive = self._research_persistence_directive(
+            prompt,
+            runner=task.runner,
+            role=self._effective_prompt_role(task),
+            readonly=task.readonly,
+            allowed_paths=task.paths,
+            work_dir=task.work_dir,
+        )
+        if research_directive:
+            prompt = f"{prompt}\n\n{research_directive}" if prompt else research_directive
+        return prompt
+
+    def _research_policy_root(self, repo_path: str):
+        from . import research
+
+        return research.resolve_research_root(
+            repo_path,
+            spec_policy=getattr(self.spec, "research", None),
+            strict_config=False,
+        )
+
+    def _research_persistence_directive(
+        self,
+        prompt: str,
+        *,
+        runner: str,
+        role: str,
+        readonly: bool,
+        allowed_paths: Sequence[str] | None,
+        work_dir: str,
+        is_v1: bool = False,
+    ) -> str:
+        try:
+            from . import research
+        except ImportError:
+            return ""
+        if research.WORKER_RESEARCH_PERSISTENCE_HEADER in (prompt or ""):
+            return ""
+        repo_path = work_dir or str(getattr(self.spec, "repo_path", "") or "")
+        if not repo_path:
+            return ""
+        try:
+            resolution = self._research_policy_root(repo_path)
+        except Exception:
+            return ""
+        if not bool(resolution.effective_policy.get("inject_directive", True)):
+            return ""
+        topic_slug = str(resolution.effective_policy.get("topic_slug") or "").strip()
+        topic_dir = f"{resolution.relative_dir}/{topic_slug}/" if topic_slug else ""
+        try:
+            return research.build_worker_research_persistence_directive(
+                research_dir=resolution.relative_dir,
+                runner=runner,
+                role=role,
+                readonly=readonly,
+                allowed_paths=tuple(allowed_paths or ()),
+                topic_dir=topic_dir,
+                is_v1=is_v1,
+            )
+        except Exception:
+            return ""
+
+    def _preserve_race_losers_enabled(self) -> bool:
+        try:
+            repo = str(Path(self.spec.repo_path).expanduser().resolve())
+            resolution = self._research_policy_root(repo)
+            return bool(resolution.effective_policy.get("preserve_race_losers", True))
+        except Exception:
+            return True
+
+    def _salvage_worktree_research(self, path: str) -> None:
+        if not path or not self._preserve_race_losers_enabled():
+            return
+        run_id = str(self.spec.run_id or "").strip()
+        if not run_id:
+            return
+        try:
+            resolved = str(Path(path).expanduser().resolve())
+            repo = str(Path(self.spec.repo_path).expanduser().resolve())
+        except OSError:
+            return
+        if resolved == repo or not Path(resolved).is_dir():
+            return
+        try:
+            from . import research
+        except ImportError:
+            return
+        task_id = str(self.spec.task_id or "") or "task"
+        attempt_id = ""
+        base_sha = ""
+        with self._lock:
+            meta = self._worktree_meta.get(path) or self._worktree_meta.get(resolved)
+        if meta:
+            base_sha = str(meta[2] or "")
+        try:
+            for attempt in self.ledger.list_attempts(run_id):
+                work_dir = str(attempt.get("work_dir") or "")
+                if not work_dir:
+                    continue
+                try:
+                    if str(Path(work_dir).expanduser().resolve()) == resolved:
+                        attempt_id = str(attempt.get("attempt_id") or "")
+                        task_id = str(attempt.get("task_id") or task_id)
+                        break
+                except OSError:
+                    continue
+        except Exception:
+            pass
+        try:
+            research.salvage_worktree_research(
+                resolved,
+                ledger=self.ledger,
+                memory=self.memory,
+                run_id=run_id,
+                task_id=task_id,
+                attempt_id=attempt_id or "salvage",
+                base_sha=base_sha,
+            )
+        except Exception:
+            pass
 
     def _record_pre_spawn_family(
         self,
@@ -2670,6 +2790,17 @@ class HerdrFleetWorkerExecutor:
             )
             if inbox_directive:
                 audit_inbox_block = f"\n{inbox_directive}\n"
+            audit_research_block = ""
+            research_directive = self._research_persistence_directive(
+                "",
+                runner=runner,
+                role="auditor",
+                readonly=True,
+                allowed_paths=(),
+                work_dir=audit_dir or repo,
+            )
+            if research_directive:
+                audit_research_block = f"\n{research_directive}\n"
             # A shard-scoped audit must never see the parent run's repo-wide title/description
             # or the sibling shard list; only the shard contract below is authoritative.
             if scope:
@@ -2742,7 +2873,7 @@ class HerdrFleetWorkerExecutor:
                 "Note: Automated test verification already ran and passed outside this read-only audit sandbox; "
                 "do not fail solely because the read-only sandbox blocks temporary-directory writes.\n"
                 f"{incremental_block}"
-                f"{audit_multi_agent}{audit_inbox_block}"
+                f"{audit_multi_agent}{audit_inbox_block}{audit_research_block}"
                 "Evaluate strictly across four quality dimensions:\n"
                 "- Correctness (正确性: meets requirements and contracts without bugs).\n"
                 "- Code & architecture cleanliness (代码与架构整洁度: clean, maintainable, idiomatic).\n"
@@ -2990,7 +3121,17 @@ class HerdrFleetWorkerExecutor:
         if head.returncode != 0 or head.stdout.strip() != base_sha:
             return False
         status = _git(path, "status", "--porcelain")
-        return status.returncode == 0 and not status.stdout.strip()
+        if status.returncode != 0 or status.stdout.strip():
+            return False
+        try:
+            from . import research
+
+            discovered = research.discover_worktree_research(path, base_sha=base_sha)
+        except Exception:
+            return False
+        if discovered.get("has_research") or discovered.get("has_uncommitted_research") or discovered.get("ignored"):
+            return False
+        return True
 
     def _prune_empty_worktree(self, path: str) -> None:
         with self._lock:
@@ -3362,6 +3503,7 @@ class HerdrFleetWorkerExecutor:
                 worktrees = list(self._worktrees.items())
             for path, repo in worktrees:
                 try:
+                    self._salvage_worktree_research(path)
                     self._remove_worktree(path, repo)
                 except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                     errors.append(str(exc))
