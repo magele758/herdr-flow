@@ -1,6 +1,6 @@
 PYTHON ?= python3
 
-.PHONY: test-l0 test-l1 test test-l2 build install release ci
+.PHONY: test-l0 test-l1 test test-l2 test-formal build install release ci
 
 test-l0:
 	$(PYTHON) scripts/check.py --tier l0
@@ -13,6 +13,9 @@ test:
 
 test-l2:
 	PYTHONPATH=src $(PYTHON) -m hflow.cli selftest --tier l2
+
+test-formal:
+	$(PYTHON) scripts/formal_check.py --require-stla
 
 build:
 	$(PYTHON) scripts/build.py --verify

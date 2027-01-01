@@ -1,0 +1,817 @@
+{
+  "schema_version": 1,
+  "sync_commit": "30473418fea44dfd02b17c93d3723329b3e00dd6",
+  "tool": {
+    "binary": "stla",
+    "min_tlc_release": "1.43.0"
+  },
+  "specs": [
+    {
+      "id": "delivery-guardrails",
+      "module": "DeliveryGuardrails",
+      "tla": "formal/DeliveryGuardrails.tla",
+      "cfg": "formal/DeliveryGuardrails.cfg",
+      "view": "formal/views/DeliveryGuardrails.view.mjs",
+      "summary": "Models the delivery engine lifecycle: Release Judge voting and backup substitution, QA verdict reuse double-checks, PR auto-merge CI registration grace, and stale judging record reaping.",
+      "promise": "A fresh release never ships without full consensus above the confidence floor and clear guardrails, reused QA evidence stays valid through the final recheck, PR direct merges respect CI registration grace, and stalled deliveries eventually terminate.",
+      "harm": "Without these guardrails, a rejected or low-confidence change could ship, stale QA verdicts could authorize drifted trees, pull requests could merge before CI workflows register, or orphaned judging records could hang delivery indefinitely.",
+      "covered_files": [
+        {
+          "path": "src/hflow/delivery.py",
+          "symbols": [
+            "DeliveryEngine",
+            "DeliveryEngine.deliver",
+            "DeliveryEngine._try_reuse_qa_verdict",
+            "DeliveryEngine._resolve_author_evidence",
+            "DeliveryEngine._run_pr_auto_merge_wait",
+            "DeliveryEngine._commit_worktree",
+            "DeliveryEngine._run_rollback",
+            "DeliveryEngine._persist",
+            "DeliveryEngine._mark_step",
+            "deliver_run",
+            "run_release_judge",
+            "enforce_delivery_guardrails",
+            "hard_gate_blockers",
+            "_gate_strictly_passed",
+            "_summarize_ledger_verify_results",
+            "select_judge_candidates",
+            "_initial_judge_runners",
+            "_find_ci_workflows",
+            "_parse_porcelain_v1",
+            "_invoke_headless_cli"
+          ]
+        },
+        {
+          "path": "src/hflow/ledger.py",
+          "symbols": [
+            "Ledger",
+            "Ledger.upsert_delivery",
+            "Ledger.reap_stale_deliveries",
+            "Ledger.list_verdicts",
+            "Ledger.list_verify_result_records"
+          ]
+        },
+        {
+          "path": "src/hflow/qa_closeout.py",
+          "symbols": [
+            "run_closeout",
+            "run_qa_loop",
+            "release_blocks_ship"
+          ]
+        },
+        {
+          "path": "src/hflow/contracts.py",
+          "symbols": [
+            "DeliveryPolicy",
+            "DeliveryVerdict",
+            "DeliveryResult",
+            "DEFAULT_DELIVERY_STALE_JUDGING_SECS",
+            "DEFAULT_DELIVERY_MIN_CONFIDENCE",
+            "DEFAULT_DELIVERY_REUSE_QA_VERDICT"
+          ]
+        }
+      ],
+      "bounds": [
+        "1 delivery ID with one entry choice and one post-reap late-judge overwrite scenario",
+        "Discrete clock with Grace=2 and Deadline=3",
+        "19 judge vote profiles with at most 2 primary slots and at most 2 backup slots",
+        "9 normalized guardrail inputs plus preflight_failed",
+        "14 QA reuse cases and 7 orphan row combinations",
+        "16 CI observation snapshots with expected workflow count in {0, 2}",
+        "CHECK_DEADLOCK FALSE with weak fairness WF_s(Next)"
+      ],
+      "exclusions": [
+        "Full runner-pool ranking, arbitrary policy combinations, and regex matching semantics",
+        "Judge JSON syntax, subprocess trees, and real shell, Git, or GitHub CLI execution",
+        "GitHub branch-protection internals, remote auto-merge execution, and PR base-branch verification",
+        "Per-step Git effects and completed_steps skip mechanics beyond target outcome classes",
+        "Concurrent SQLite transactions beyond the modeled post-reap late-judge overwrite"
+      ],
+      "cases": [
+        {
+          "id": "baseline",
+          "constants": {
+            "Mutation": "\"baseline\""
+          },
+          "description": "Default Release Judge voting, QA reuse double-check, PR auto-merge CI grace, and stale judging reaping."
+        }
+      ],
+      "mutations": [
+        {
+          "id": "primary_only",
+          "constants": {
+            "Mutation": "\"primary_only\""
+          },
+          "expected_rc": 12,
+          "expected_property": "ReleaseDecision",
+          "description": "Taking the primary slot vote directly bypasses dual-slot abort dominance, confidence floor, and deterministic guardrails."
+        },
+        {
+          "id": "no_recheck",
+          "constants": {
+            "Mutation": "\"no_recheck\""
+          },
+          "expected_rc": 12,
+          "expected_property": "QaEvidence",
+          "description": "Accepting a drifted final QA re-read allows stale QA reuse to ship."
+        },
+        {
+          "id": "early_merge",
+          "constants": {
+            "Mutation": "\"early_merge\""
+          },
+          "expected_rc": 12,
+          "expected_property": "PrEvidence",
+          "description": "Omitting the registration-grace check allows direct PR merge before CI workflows register."
+        },
+        {
+          "id": "disable_reap",
+          "constants": {
+            "Mutation": "\"disable_reap\""
+          },
+          "expected_rc": 13,
+          "expected_property": "DeliveryProgress",
+          "description": "Disabling stale judging reap leaves expired orphan rows stuck indefinitely."
+        }
+      ],
+      "known_findings": [
+        {
+          "id": "DG-01",
+          "title": "Reaping does not fence a late-finishing judge from overwriting the delivery",
+          "status": "open",
+          "locations": [
+            "src/hflow/delivery.py",
+            "src/hflow/ledger.py"
+          ],
+          "description": "A judge running with a longer timeout can finish after another caller reaps its row to failed, then persist judged and delivered with its stale record and overwrite the reap log without a generation check."
+        },
+        {
+          "id": "DG-02",
+          "title": "Read-only plan preview with resume can regress an already delivered record",
+          "status": "open",
+          "locations": [
+            "src/hflow/cli.py",
+            "src/hflow/delivery.py"
+          ],
+          "description": "Passing both --plan and --resume for an already delivered ID bypasses the delivered shortcut because of the not plan_only guard and overwrites the stored record back to pending."
+        },
+        {
+          "id": "DG-03",
+          "title": "Resuming a judged ship decision does not verify that worktree HEAD still matches subject_sha",
+          "status": "open",
+          "locations": [
+            "src/hflow/cli.py",
+            "src/hflow/delivery.py"
+          ],
+          "description": "When resuming from a persisted judged/ship record before closeout_commit, same_judged_sha only compares metadata, allowing a newer worktree HEAD commit to be pinned and shipped under the older subject_sha."
+        },
+        {
+          "id": "DG-04",
+          "title": "QA reuse final recheck is separated from commit staging by a TOCTOU window",
+          "status": "open",
+          "locations": [
+            "src/hflow/delivery.py"
+          ],
+          "description": "Unrelated untracked files added between the final QA reuse recheck and local_commit are staged by _commit_worktree while the reused QA verdict still points to the earlier clean SHA."
+        },
+        {
+          "id": "DG-05",
+          "title": "safe_selective drops allowed_paths filtering on local_merge and push_branch",
+          "status": "open",
+          "locations": [
+            "src/hflow/delivery.py",
+            "src/hflow/qa_closeout.py"
+          ],
+          "description": "When Release Judge returns ship with safe_selective, local_merge and push_branch invoke run_closeout with allowed_paths=None, staging and committing all non-.hflow dirty files outside the allowed scope."
+        },
+        {
+          "id": "DG-06",
+          "title": "Fresh Release Judge can ship when a required gate has missing evidence",
+          "status": "open",
+          "locations": [
+            "src/hflow/cli.py",
+            "src/hflow/delivery.py"
+          ],
+          "description": "Unlike QA reuse, hard_gate_blockers and enforce_delivery_guardrails only block on observed failures, so a missing required verify gate does not prevent a high-confidence ship verdict."
+        },
+        {
+          "id": "DG-07",
+          "title": "Dual-judge heterogeneity fallback and partial abort handling have asymmetric guarantees",
+          "status": "open",
+          "locations": [
+            "src/hflow/delivery.py"
+          ],
+          "description": "Strict mode can fall back to two same-family runners when no cross-family pair remains, an abort paired with an unfillable error slot downgrades to synthesized ask_human instead of abort, and QA reuse vs fresh judging consult different risk sources."
+        },
+        {
+          "id": "DG-08",
+          "title": "Existing open PR lookup does not verify the PR target base branch",
+          "status": "open",
+          "locations": [
+            "src/hflow/delivery.py"
+          ],
+          "description": "Looking up an existing PR filters only by head and state, so an open PR targeting a different base branch can be auto-merged while the returned DeliveryResult reports the requested target branch."
+        },
+        {
+          "id": "DG-09",
+          "title": "Observed MERGED PR without headRefOid skips HEAD verification and runs post steps in feature worktree",
+          "status": "open",
+          "locations": [
+            "src/hflow/delivery.py"
+          ],
+          "description": "When wait_until_merged observes MERGED with an empty headRefOid, HEAD mismatch checking is skipped and post-merge ship or post_verify commands still execute in the feature worktree rather than the merged target tree."
+        },
+        {
+          "id": "DG-10",
+          "title": "Read-only judge runners without readonly capability fall back to writable invocation",
+          "status": "open",
+          "locations": [
+            "src/hflow/delivery.py",
+            "src/hflow/resources.py"
+          ],
+          "description": "If a selected runner raises a read-only capability ValueError, _invoke_headless_cli retries with readonly=False in the delivery working directory, leaving write prevention up to the runner."
+        }
+      ]
+    },
+    {
+      "id": "dag-speculative-pipeline",
+      "module": "DagSpeculativePipeline",
+      "tla": "formal/DagSpeculativePipeline.tla",
+      "cfg": "formal/DagSpeculativePipeline.cfg",
+      "view": "formal/views/DagSpeculativePipeline.view.mjs",
+      "summary": "Models decompose DAG scheduling across worktree streaming unlock and shared-workspace wave barriers, serialized shard integration, quality-gated vs best-of-all speculative repair, and bounded quota failover.",
+      "promise": "Dependent shards only start after prerequisites are accepted and merged, worktree merges stay serialized, shared-mode write claims never overlap, speculative repairs run across distinct runner families above the quality floor, and every run settles.",
+      "harm": "Without these guarantees, downstream shards could branch from unmerged parents, concurrent merges or overlapping shared edits could corrupt integration, low-quality repairs could win or cancel themselves, or quota retries could loop or collapse heterogeneity.",
+      "covered_files": [
+        {
+          "path": "src/hflow/formations.py",
+          "symbols": [
+            "FormationOrchestrator",
+            "FormationOrchestrator._run_decompose",
+            "FormationOrchestrator._merge_shard",
+            "FormationOrchestrator._board_status",
+            "FormationOrchestrator._isolation",
+            "FormationOrchestrator._compute_wave_budget",
+            "FormationOrchestrator._different_runner",
+            "FormationOrchestrator._claim",
+            "FormationOrchestrator._run_worker",
+            "FormationOrchestrator._run_worker_with_failover",
+            "FormationOrchestrator._quota_failure_reason",
+            "FormationOrchestrator._pick_failover_runner",
+            "_valid_score"
+          ]
+        },
+        {
+          "path": "src/hflow/memory.py",
+          "symbols": [
+            "SharedMemory",
+            "SharedMemory.runnable_tasks",
+            "SharedMemory.claim_write_scope",
+            "validate_board_dag",
+            "paths_overlap",
+            "_scope_search",
+            "_normalize_paths"
+          ]
+        },
+        {
+          "path": "src/hflow/ledger.py",
+          "symbols": [
+            "Ledger.acquire_claim",
+            "Ledger.release_claim",
+            "Ledger.reap_orphaned_claims",
+            "_claim_paths_overlap"
+          ]
+        },
+        {
+          "path": "src/hflow/resources.py",
+          "symbols": [
+            "ResourceManager.select_failover_runner",
+            "rank_failover_candidates",
+            "detect_quota_exhausted",
+            "is_quota_exhausted",
+            "filter_quality_runners"
+          ]
+        },
+        {
+          "path": "src/hflow/contracts.py",
+          "symbols": [
+            "DEFAULT_MAX_QUOTA_FAILOVERS",
+            "TURBO_SPECULATIVE_REPAIR_RUNNERS",
+            "SPECULATIVE_REPAIR_MODES",
+            "DEFAULT_SPECULATIVE_REPAIR_MODE",
+            "DEFAULT_SPECULATIVE_REPAIR_MIN_SCORE",
+            "DEFAULT_MIN_RACE_QUALITY_SCORE"
+          ]
+        }
+      ],
+      "bounds": [
+        "4-task DAG A/B/C/D with C<-[A,B] and D<-[A]",
+        "Integer write scopes with A/B/C overlapping and D disjoint",
+        "3 runners across 3 distinct families and 3 distinct quota buckets",
+        "MaxConcurrent=2, RepairK=2, EarlyWin=85, MinScore=70, MaxFailovers=1, global quota budget <= 1",
+        "FailTask=B with ScoreChoices={0, 78, 90} (plus 65 under drop_min_score), where 0 encodes an absent score"
+      ],
+      "exclusions": [
+        "Git object contents, merge conflicts, and SHA strings beyond merged-set membership",
+        "Glob NFA semantics in runtime ledger claims",
+        "Straggler hedging, skip_audit mode, and pair/race/audit formations",
+        "Remote hosts, compute pool offloading, and worktree GC/hydration"
+      ],
+      "cases": [
+        {
+          "id": "worktree_quality_gated",
+          "constants": {
+            "Isolation": "\"worktree\"",
+            "RepairMode": "\"quality_gated\"",
+            "Mutation": "\"none\""
+          },
+          "description": "Worktree streaming DAG with quality-gated early-win speculative repair."
+        },
+        {
+          "id": "worktree_best_of_all",
+          "constants": {
+            "Isolation": "\"worktree\"",
+            "RepairMode": "\"best_of_all\"",
+            "Mutation": "\"none\""
+          },
+          "description": "Worktree streaming DAG with best-of-all speculative repair waiting for all siblings."
+        },
+        {
+          "id": "shared",
+          "constants": {
+            "Isolation": "\"shared\"",
+            "RepairMode": "\"quality_gated\"",
+            "Mutation": "\"none\""
+          },
+          "description": "Shared-workspace wave-barrier decompose with disjoint active write-claim serialization."
+        }
+      ],
+      "mutations": [
+        {
+          "id": "unlock_on_ready",
+          "constants": {
+            "Isolation": "\"worktree\"",
+            "RepairMode": "\"quality_gated\"",
+            "Mutation": "\"unlock_on_ready\""
+          },
+          "expected_rc": 12,
+          "expected_property": "StartRespectsDeps",
+          "description": "Unlocking downstream tasks when upstream is ready instead of accepted starts shards before integration finishes."
+        },
+        {
+          "id": "no_claim_check",
+          "constants": {
+            "Isolation": "\"shared\"",
+            "RepairMode": "\"quality_gated\"",
+            "Mutation": "\"no_claim_check\""
+          },
+          "expected_rc": 12,
+          "expected_property": "SharedClaimsDisjoint",
+          "description": "Disabling shared write-claim checks lets concurrent workers hold overlapping write scopes."
+        },
+        {
+          "id": "skip_merge",
+          "constants": {
+            "Isolation": "\"worktree\"",
+            "RepairMode": "\"quality_gated\"",
+            "Mutation": "\"skip_merge\""
+          },
+          "expected_rc": 12,
+          "expected_property": "AcceptedWasMerged",
+          "description": "Accepting worktree shards without merging leaves accepted tasks missing from integration HEAD."
+        },
+        {
+          "id": "drop_min_score",
+          "constants": {
+            "Isolation": "\"worktree\"",
+            "RepairMode": "\"quality_gated\"",
+            "Mutation": "\"drop_min_score\""
+          },
+          "expected_rc": 12,
+          "expected_property": "WinnerPassedMinScore",
+          "description": "Dropping the 0.70 minimum score gate lets a 0.65 repair candidate win selection."
+        }
+      ],
+      "known_findings": [
+        {
+          "id": "DSP-01",
+          "title": "Runtime ledger._claim_paths_overlap ignores glob patterns",
+          "status": "open",
+          "locations": [
+            "src/hflow/ledger.py",
+            "src/hflow/memory.py",
+            "src/hflow/formations.py"
+          ],
+          "description": "ledger._claim_paths_overlap only compares normalized path-segment prefixes instead of glob-aware memory.paths_overlap, so overlapping glob and concrete claims are missed if they bypass board creation."
+        },
+        {
+          "id": "DSP-02",
+          "title": "Missing audit score (None) bypasses the 0.70 minimum score floor",
+          "status": "open",
+          "locations": [
+            "src/hflow/formations.py"
+          ],
+          "description": "_valid_score(None) returns valid and speculative audit only rejects scores when score_val is not None and below 0.70, letting a scoreless passed candidate win wait-all selection when no higher-scored candidate exists."
+        },
+        {
+          "id": "DSP-03",
+          "title": "skip_audit under quality_gated cancels live siblings immediately",
+          "status": "open",
+          "locations": [
+            "src/hflow/formations.py"
+          ],
+          "description": "_repair_selection_mode returns skip_audit before checking live_siblings, allowing the first verify-passing repair to cancel still-running siblings without waiting for quality selection."
+        },
+        {
+          "id": "DSP-04",
+          "title": "Missing cross-family auditor skips audit and emits unregistered speculative.audit_skipped",
+          "status": "open",
+          "locations": [
+            "src/hflow/formations.py",
+            "src/hflow/contracts.py"
+          ],
+          "description": "When no cross-family auditor exists, audit_repair skips auditing and allows verify-passing repairs into wait-all selection; the emitted speculative.audit_skipped event is missing from contracts.EVENT_TYPES."
+        }
+      ]
+    },
+    {
+      "id": "worktree-gc-safety",
+      "module": "WorktreeGcSafety",
+      "tla": "formal/WorktreeGcSafety.tla",
+      "cfg": "formal/WorktreeGcSafety.cfg",
+      "view": "formal/views/WorktreeGcSafety.view.mjs",
+      "summary": "Models coordinator locking, dead-run reconciliation, watchdog EOF cleanup, safe Git worktree and branch GC rechecks, and prune protection for active runs, caller terminals, and evidence records.",
+      "promise": "Cleanup never steals an active lock, never cancels live runs or closes the calling terminal, never deletes unmerged unique commits without explicit stop discard, never purges verdicts or delivery rows, leaves dry-runs read-only, and always releases locks.",
+      "harm": "Without these boundaries, background GC or watchdog cleanup could kill a live run or the operator's own terminal, destroy unmerged commits, delete audit evidence, or strand coordinator locks indefinitely.",
+      "covered_files": [
+        {
+          "path": "src/hflow/worktree_gc.py",
+          "symbols": [
+            "WATCHDOG_INTERNAL_FLAG",
+            "DEFAULT_LIVENESS_GRACE_SECS",
+            "acquire_coordinator_lock",
+            "release_coordinator_lock",
+            "coordinator_liveness",
+            "reconcile_dead_runs",
+            "run_watchdog_loop",
+            "_terminal_ids",
+            "_close_terminals",
+            "plan_run_git_gc",
+            "apply_run_git_gc",
+            "_apply_git_plan",
+            "plan_stop_run",
+            "execute_stop_run"
+          ]
+        },
+        {
+          "path": "src/hflow/prune.py",
+          "symbols": [
+            "ACTIVE_RUN_STATUSES",
+            "PROTECTED_JSON_NAMES",
+            "PrunePolicy",
+            "plan_prune",
+            "run_prune",
+            "_active_runs",
+            "_stale_awaiting_closeout_run",
+            "_scan_orphan_terminals",
+            "_scan_finished_terminals",
+            "_plan_inactive_git_gc",
+            "_apply_git_gc",
+            "_is_blocked_payload",
+            "_scan_media",
+            "_collect_stale_deliveries",
+            "_reap_db_deliveries"
+          ]
+        },
+        {
+          "path": "src/hflow/ledger.py",
+          "symbols": [
+            "Ledger.cancel_run",
+            "Ledger.reap_stale_deliveries"
+          ]
+        },
+        {
+          "path": "src/hflow/formations.py",
+          "symbols": [
+            "FormationOrchestrator.execute",
+            "FormationOrchestrator._start_watchdog",
+            "FormationOrchestrator._reconcile_dead_runs_on_startup"
+          ]
+        }
+      ],
+      "bounds": [
+        "1 invocation and 1 run across 4 partitioned initial-state groups",
+        "7 liveness evidence subsets with grace-boundary age in {900, 901}",
+        "4 Git history states with independent post-plan and post-remove drift",
+        "4 path safety categories and 3 delivery states",
+        "Deadlock checking enabled with terminal self-loops and weak fairness WF_s(Next)"
+      ],
+      "exclusions": [
+        "Real Git object store internals and filesystem directory-swap races",
+        "Lockless platforms without flock support",
+        "UI lock traversal and multi-process concurrent SQLite transactions",
+        "Remote terminal lifecycles beyond excluding non-local worker IDs"
+      ],
+      "cases": [
+        {
+          "id": "baseline",
+          "constants": {
+            "Mutation": "\"none\""
+          },
+          "description": "Default reconciliation, watchdog EOF handling, Git GC rechecks, and prune evidence protection."
+        }
+      ],
+      "mutations": [
+        {
+          "id": "guess",
+          "constants": {
+            "Mutation": "\"guess\""
+          },
+          "expected_rc": 12,
+          "expected_property": "CancelSafe",
+          "description": "Treating unknown liveness as dead cancels runs that have not exceeded the liveness grace period."
+        },
+        {
+          "id": "staleStatus",
+          "constants": {
+            "Mutation": "\"staleStatus\""
+          },
+          "expected_rc": 12,
+          "expected_property": "CancelSafe",
+          "description": "Skipping the locked status re-read cancels a run that already moved to awaiting_closeout."
+        },
+        {
+          "id": "steal",
+          "constants": {
+            "Mutation": "\"steal\""
+          },
+          "expected_rc": 12,
+          "expected_property": "LockSafe",
+          "description": "Watchdog entering locked cleanup while the coordinator still holds the lock breaks mutual exclusion."
+        },
+        {
+          "id": "leak",
+          "constants": {
+            "Mutation": "\"leak\""
+          },
+          "expected_rc": 13,
+          "expected_property": "Released",
+          "description": "Stalling in the release phase prevents cleanup from releasing the coordinator lock."
+        },
+        {
+          "id": "active",
+          "constants": {
+            "Mutation": "\"active\""
+          },
+          "expected_rc": 12,
+          "expected_property": "Protected",
+          "description": "Ignoring the active/awaiting_closeout shield removes a protected run's worktree."
+        },
+        {
+          "id": "noReplan",
+          "constants": {
+            "Mutation": "\"noReplan\""
+          },
+          "expected_rc": 12,
+          "expected_property": "Preserve",
+          "description": "Removing a worktree without rechecking Git history destroys unique or dirty changes added after planning."
+        },
+        {
+          "id": "noRefCheck",
+          "constants": {
+            "Mutation": "\"noRefCheck\""
+          },
+          "expected_rc": 12,
+          "expected_property": "Preserve",
+          "description": "Deleting a branch ref without re-verifying history drops unique commits added after checkout removal."
+        },
+        {
+          "id": "caller",
+          "constants": {
+            "Mutation": "\"caller\""
+          },
+          "expected_rc": 12,
+          "expected_property": "CallerSafe",
+          "description": "Omitting caller-terminal exclusion allows cleanup to close the calling operator's terminal."
+        },
+        {
+          "id": "purge",
+          "constants": {
+            "Mutation": "\"purge\""
+          },
+          "expected_rc": 12,
+          "expected_property": "KeepEvidence",
+          "description": "Pruning verdict and delivery records like ordinary media destroys protected audit evidence."
+        }
+      ],
+      "known_findings": [
+        {
+          "id": "WGC-01",
+          "title": "Watchdog EOF can cancel awaiting_closeout before pipe OK is written",
+          "status": "open",
+          "locations": [
+            "src/hflow/formations.py",
+            "src/hflow/worktree_gc.py",
+            "src/hflow/ledger.py"
+          ],
+          "description": "If a coordinator exits after persisting awaiting_closeout but before sending OK over the watchdog pipe, run_watchdog_loop only exempts completed and cancels awaiting_closeout (reproducible on baseline via INVARIANT AwaitSurvivesEOF)."
+        },
+        {
+          "id": "WGC-02",
+          "title": "Stale active snapshot in prune can remove a clean merged re-activated checkout",
+          "status": "open",
+          "locations": [
+            "src/hflow/prune.py",
+            "src/hflow/worktree_gc.py"
+          ],
+          "description": "prune plans Git GC before closing orphans and reconciling; if a new coordinator acquires the lock in between, reconcile skips cancellation without recording the run in failed_terminal_runs and Git apply does not re-read active ledger status."
+        },
+        {
+          "id": "WGC-03",
+          "title": "Prune caller-terminal exclusion omits bare-ID comparison",
+          "status": "open",
+          "locations": [
+            "src/hflow/prune.py",
+            "src/hflow/worktree_gc.py"
+          ],
+          "description": "prune._scan_orphan_terminals compares HC_TERMINAL_ID only as a raw string, whereas worktree_gc._terminal_ids also strips namespace prefixes to exclude the bare local terminal ID."
+        }
+      ]
+    },
+    {
+      "id": "compute-pool-lease",
+      "module": "ComputePoolLease",
+      "tla": "formal/ComputePoolLease.tla",
+      "cfg": "formal/ComputePoolLease.cfg",
+      "view": "formal/views/ComputePoolLease.view.mjs",
+      "summary": "Models compute-pool warm-slot leasing, per-host circuit breaker transitions, remote infrastructure vs code-failure classification, fail-stop sequential verification retries, and single-command verify-cache isolation.",
+      "promise": "Two jobs never share a warm slot simultaneously, OPEN hosts grant no new leases and code failures never trip the breaker, multi-command verification stops on the first failure without skipping prefixes across retries or leaking into single-command cache, and every request settles.",
+      "harm": "Without these invariants, concurrent jobs could corrupt a shared remote checkout, ordinary test failures could blackhole healthy nodes, retried sequences could skip prerequisite build steps on a clean host, or partial runs could poison verification caches.",
+      "covered_files": [
+        {
+          "path": "src/hflow/compute_pool.py",
+          "symbols": [
+            "ComputePool",
+            "ComputePool._try_acquire_slot_lock",
+            "ComputePool._release_slot_lock",
+            "ComputePool._reserve_locked",
+            "ComputePool._reserve",
+            "ComputePool._release",
+            "ComputePool._trip_locked",
+            "ComputePool._mark_recovered_locked",
+            "ComputePool.select_node",
+            "ComputePool.sync_workspace",
+            "ComputePool._result",
+            "ComputePool._aborted_result",
+            "ComputePool.run_command",
+            "ComputePool.run_command_sequence",
+            "extract_failed_targets",
+            "_ENV_ERROR"
+          ]
+        },
+        {
+          "path": "src/hflow/resources.py",
+          "symbols": [
+            "ResourceManager._remember_verify_cache",
+            "ResourceManager._offload_verification",
+            "ResourceManager.run_verification",
+            "ResourceManager.run_verification_sequence",
+            "canonical_verify_repo_key",
+            "_verify_cache_hit_valid",
+            "_clean_git_tree_sha"
+          ]
+        },
+        {
+          "path": "src/hflow/ledger.py",
+          "symbols": [
+            "Ledger.save_verify_result",
+            "Ledger.get_verify_cache",
+            "Ledger.put_verify_cache"
+          ]
+        },
+        {
+          "path": "src/hflow/contracts.py",
+          "symbols": [
+            "DEFAULT_VERIFY_CACHE_TTL_SECS",
+            "DEFAULT_COMPUTE_CIRCUIT_COOLDOWN_SECS"
+          ]
+        }
+      ],
+      "bounds": [
+        "2 initial-state projections: pool management (1 host, 2 jobs, 2 slots, warm={2}) and verification dispatch",
+        "Dispatch models 1 request with n in 1..3 commands across 2 remote hosts plus optional local fallback host 3",
+        "7 raw outcome classes (pass, exit1, targetEnv, timeout, aborted, ssh, disk)",
+        "Deadlock checking enabled with terminal self-loops and weak fairness WF_s(Next)"
+      ],
+      "exclusions": [
+        "Filesystems without flock support and multi-probe HALF_OPEN exclusivity",
+        "Starvation-free queueing, cross-host fairness, and lingering remote process cleanup",
+        "Verify-cache key hash collisions and custom pools without sequence API"
+      ],
+      "cases": [
+        {
+          "id": "baseline",
+          "constants": {
+            "Mutation": "\"none\""
+          },
+          "description": "Default warm-slot mutex, circuit breaker transitions, fail-stop sequential verification, and cache isolation."
+        }
+      ],
+      "mutations": [
+        {
+          "id": "double",
+          "constants": {
+            "Mutation": "\"double\""
+          },
+          "expected_rc": 12,
+          "expected_property": "Mutex",
+          "description": "Ignoring occupied slots leases the same warm slot to two concurrent jobs."
+        },
+        {
+          "id": "ignoreOpen",
+          "constants": {
+            "Mutation": "\"ignoreOpen\""
+          },
+          "expected_rc": 12,
+          "expected_property": "Breaker",
+          "description": "Granting a new lease while the circuit breaker is OPEN bypasses host cooldown."
+        },
+        {
+          "id": "tripCode",
+          "constants": {
+            "Mutation": "\"tripCode\""
+          },
+          "expected_rc": 12,
+          "expected_property": "Breaker",
+          "description": "Opening the circuit breaker on ordinary verify_fail blackholes healthy nodes for code failures."
+        },
+        {
+          "id": "mislabel",
+          "constants": {
+            "Mutation": "\"mislabel\""
+          },
+          "expected_rc": 12,
+          "expected_property": "NoMislabel",
+          "description": "Classifying a plain exit-1 failure as remote_env_error mislabels code failures as infrastructure faults."
+        },
+        {
+          "id": "continue",
+          "constants": {
+            "Mutation": "\"continue\""
+          },
+          "expected_rc": 12,
+          "expected_property": "FailStop",
+          "description": "Continuing a multi-command sequence after verify_fail breaks fail-stop execution."
+        },
+        {
+          "id": "resume",
+          "constants": {
+            "Mutation": "\"resume\""
+          },
+          "expected_rc": 12,
+          "expected_property": "Prefix",
+          "description": "Skipping already-passed prefix steps after failing over to a fresh host runs later commands without prior build outputs."
+        },
+        {
+          "id": "cacheRead",
+          "constants": {
+            "Mutation": "\"cacheRead\""
+          },
+          "expected_rc": 12,
+          "expected_property": "CacheIsolation",
+          "description": "Allowing multi-command sequences to hit single-command verify cache skips uncached steps."
+        },
+        {
+          "id": "cacheWrite",
+          "constants": {
+            "Mutation": "\"cacheWrite\""
+          },
+          "expected_rc": 12,
+          "expected_property": "CacheIsolation",
+          "description": "Storing single-step passes from a multi-command sequence into verify cache leaks partial results."
+        }
+      ],
+      "known_findings": [
+        {
+          "id": "CPL-01",
+          "title": "Exit 127 with test targets or exit 1 quoting disk-full text can be misclassified as remote_env_error",
+          "status": "open",
+          "locations": [
+            "src/hflow/compute_pool.py"
+          ],
+          "description": "Environment-error heuristics classify exit 127 as remote_env_error even when a completion marker and failed test targets are present, and classify targetless exit 1 quoting disk-full text as remote_env_error, risking false breaker trips and retries."
+        },
+        {
+          "id": "CPL-02",
+          "title": "Late abort signal in finally can overwrite an earlier observed verify_fail in sequences",
+          "status": "open",
+          "locations": [
+            "src/hflow/compute_pool.py",
+            "src/hflow/resources.py"
+          ],
+          "description": "When a stop signal arrives after step 1 already returned verify_fail, run_command_sequence appends an aborted entry in finally and run_verification_sequence reports aborted instead of preserving the earlier code failure."
+        }
+      ]
+    }
+  ]
+}
