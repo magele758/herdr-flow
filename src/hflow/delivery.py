@@ -2536,27 +2536,28 @@ class DeliveryEngine:
             )
             for path in outside:
                 del dirty[path]
+        target = result.target_branch or spec.target_branch
+        head_sha = self._git_stdout(work, "rev-parse", "--verify", "HEAD")
+        target_sha = ""
+        if target:
+            target_sha = (
+                self._git_stdout(work, "rev-parse", "--verify", f"refs/heads/{target}^{{commit}}")
+                or self._git_stdout(work, "rev-parse", "--verify", f"{target}^{{commit}}")
+            )
+        diff_base = target_sha if (target_sha and target_sha != head_sha) else ""
+        if not diff_base and self.ledger is not None and result.run_id:
+            try:
+                run_row = self.ledger.get_run(result.run_id)
+                cand_base = str((run_row or {}).get("base_sha") or "").strip() if isinstance(run_row, dict) else ""
+                if cand_base and cand_base != head_sha:
+                    if self._cmd(["git", "cat-file", "-e", f"{cand_base}^{{commit}}"], cwd=work, timeout=15).returncode == 0:
+                        diff_base = cand_base
+            except Exception:
+                diff_base = ""
+        work_path = Path(work)
+        written_meta: dict[str, Any] = {}
+        generated: str | None = None
         if research_dir and research_enabled and not index_protected:
-            target = result.target_branch or spec.target_branch
-            head_sha = self._git_stdout(work, "rev-parse", "--verify", "HEAD")
-            target_sha = ""
-            if target:
-                target_sha = (
-                    self._git_stdout(work, "rev-parse", "--verify", f"refs/heads/{target}^{{commit}}")
-                    or self._git_stdout(work, "rev-parse", "--verify", f"{target}^{{commit}}")
-                )
-            diff_base = target_sha if (target_sha and target_sha != head_sha) else ""
-            if not diff_base and self.ledger is not None and result.run_id:
-                try:
-                    run_row = self.ledger.get_run(result.run_id)
-                    cand_base = str((run_row or {}).get("base_sha") or "").strip() if isinstance(run_row, dict) else ""
-                    if cand_base and cand_base != head_sha:
-                        if self._cmd(["git", "cat-file", "-e", f"{cand_base}^{{commit}}"], cwd=work, timeout=15).returncode == 0:
-                            diff_base = cand_base
-                except Exception:
-                    diff_base = ""
-            work_path = Path(work)
-            written_meta: dict[str, Any] = {}
             try:
                 generated = qa_closeout._sync_research_index(
                     work_path, spec, research_dir, dirty,
@@ -2570,71 +2571,71 @@ class DeliveryEngine:
                 )
             except RuntimeError as exc:
                 return False, str(exc)
-            has_dirty_index = any(
-                research.is_root_index_rel(
-                    qa_closeout._normalize_research_alias_path(work_path_obj, research_dir, p),
-                    research_dir,
-                )
-                for p in dirty
+        has_dirty_index = bool(research_dir) and any(
+            research.is_root_index_rel(
+                qa_closeout._normalize_research_alias_path(work_path_obj, research_dir, p),
+                research_dir,
             )
-            if generated or has_dirty_index:
-                def _rollback_delivery_index() -> None:
-                    if not generated:
-                        return
-                    research._rollback_index_if_unchanged(
-                        work_path,
-                        research_dir,
-                        written_stat=written_meta.get("written_stat"),
-                        written_sha256=str(written_meta.get("written_sha256") or ""),
-                        had_before=bool(written_meta.get("had_before", False)),
-                        prior_bytes=written_meta.get("prior_bytes"),
-                        index_name=str(written_meta.get("index_name") or research.INDEX_FILENAME),
-                        prior_mode=written_meta.get("prior_mode"),
-                    )
+            for p in dirty
+        )
+        if generated or has_dirty_index:
+            def _rollback_delivery_index() -> None:
+                if not generated:
+                    return
+                research._rollback_index_if_unchanged(
+                    work_path,
+                    research_dir,
+                    written_stat=written_meta.get("written_stat"),
+                    written_sha256=str(written_meta.get("written_sha256") or ""),
+                    had_before=bool(written_meta.get("had_before", False)),
+                    prior_bytes=written_meta.get("prior_bytes"),
+                    index_name=str(written_meta.get("index_name") or research.INDEX_FILENAME),
+                    prior_mode=written_meta.get("prior_mode"),
+                )
 
-                repo_target = Path(result.repo_path or work)
-                stages_to_check = tuple(dict.fromkeys(str(s) for s in (rule_stages or ("closeout",)) if str(s))) or ("closeout",)
-                for stage_name in stages_to_check:
-                    try:
-                        post_rules = repo_rules.evaluate_repo_rules(
-                            repo_target,
-                            stage=stage_name,
-                            work_dir=work_path,
-                            target_sha=head_sha,
-                            base_sha=target_sha or diff_base,
-                            apply=True,
-                            run_id=result.run_id,
-                            repo_hint=repo_target,
-                        )
-                    except ValueError as exc:
-                        _rollback_delivery_index()
-                        return False, f"Repository rules: {exc}"
-                    if post_rules.blocked or not post_rules.passed:
-                        _rollback_delivery_index()
-                        return False, post_rules.summary or "Blocked by repository rules"
-                if generated:
-                    if result.run_id:
-                        try:
-                            research._emit_research_event(
-                                self.ledger,
-                                result.run_id,
-                                "research.indexed",
-                                {
-                                    "research_dir": research_dir,
-                                    "index_path": generated,
-                                },
-                            )
-                        except Exception:
-                            pass
-                    status_proc = self._cmd(
-                        [*status_args, "--", f":(top,literal){generated}"], cwd=work, timeout=15,
+            repo_target = Path(result.repo_path or work)
+            stages_to_check = tuple(dict.fromkeys(str(s) for s in (rule_stages or ("closeout",)) if str(s))) or ("closeout",)
+            for stage_name in stages_to_check:
+                try:
+                    post_rules = repo_rules.evaluate_repo_rules(
+                        repo_target,
+                        stage=stage_name,
+                        work_dir=work_path,
+                        target_sha=head_sha,
+                        base_sha=target_sha or diff_base,
+                        apply=True,
+                        run_id=result.run_id,
+                        repo_hint=repo_target,
                     )
-                    if status_proc.returncode != 0:
-                        return False, (status_proc.stderr or status_proc.stdout or "git status failed").strip()
-                    dirty.pop(generated, None)
-                    refreshed = qa_closeout._closeout_dirty_paths(status_proc.stdout)
-                    if generated in refreshed:
-                        dirty[generated] = refreshed[generated]
+                except ValueError as exc:
+                    _rollback_delivery_index()
+                    return False, f"Repository rules: {exc}"
+                if post_rules.blocked or not post_rules.passed:
+                    _rollback_delivery_index()
+                    return False, post_rules.summary or "Blocked by repository rules"
+            if generated:
+                if result.run_id:
+                    try:
+                        research._emit_research_event(
+                            self.ledger,
+                            result.run_id,
+                            "research.indexed",
+                            {
+                                "research_dir": research_dir,
+                                "index_path": generated,
+                            },
+                        )
+                    except Exception:
+                        pass
+                status_proc = self._cmd(
+                    [*status_args, "--", f":(top,literal){generated}"], cwd=work, timeout=15,
+                )
+                if status_proc.returncode != 0:
+                    return False, (status_proc.stderr or status_proc.stdout or "git status failed").strip()
+                dirty.pop(generated, None)
+                refreshed = qa_closeout._closeout_dirty_paths(status_proc.stdout)
+                if generated in refreshed:
+                    dirty[generated] = refreshed[generated]
         try:
             audit = research.audit_run_research(
                 work, ledger=self.ledger, run_id=result.run_id, work_dir=work,

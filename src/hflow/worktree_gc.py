@@ -19,6 +19,7 @@ import re
 import signal
 import stat
 import subprocess
+import sys
 import time
 from typing import Any, Callable, Iterator
 
@@ -48,6 +49,7 @@ class WorktreeGcPlan:
     _research_dir: str = field(default="", init=False, repr=False, compare=False)
     _explicit_research_dir: str = field(default="", init=False, repr=False, compare=False)
     _spec_policy: Any = field(default=None, init=False, repr=False, compare=False)
+    _active_paths: tuple[str, ...] = field(default=(), init=False, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -56,6 +58,7 @@ class WorktreeGcPlan:
         del data["_research_dir"]
         del data["_explicit_research_dir"]
         del data["_spec_policy"]
+        del data["_active_paths"]
         return data
 
 
@@ -309,8 +312,54 @@ def _tree_path(repo: Path, value: str) -> Path:
     return path if path.is_absolute() else repo / path
 
 
+def _ancestor_inodes(path: Path) -> set[tuple[int, int]]:
+    inodes: set[tuple[int, int]] = set()
+    cur = path
+    while cur != Path(cur.anchor):
+        try:
+            st = os.lstat(cur)
+            if not stat.S_ISLNK(st.st_mode):
+                inodes.add((st.st_dev, st.st_ino))
+        except OSError:
+            pass
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return inodes
+
+
 def _overlaps(path: Path, other: Path) -> bool:
-    return path.is_relative_to(other) or other.is_relative_to(path)
+    if path.is_relative_to(other) or other.is_relative_to(path):
+        return True
+    try:
+        p_res = path.expanduser().resolve(strict=False)
+    except OSError:
+        p_res = path
+    try:
+        o_res = other.expanduser().resolve(strict=False)
+    except OSError:
+        o_res = other
+    if p_res.is_relative_to(o_res) or o_res.is_relative_to(p_res):
+        return True
+    if sys.platform in ("darwin", "win32"):
+        p_parts = tuple(part.casefold() for part in p_res.parts)
+        o_parts = tuple(part.casefold() for part in o_res.parts)
+        n = min(len(p_parts), len(o_parts))
+        if n > 0 and p_parts[:n] == o_parts[:n]:
+            return True
+    try:
+        pst = os.lstat(p_res)
+        if not stat.S_ISLNK(pst.st_mode) and (pst.st_dev, pst.st_ino) in _ancestor_inodes(o_res):
+            return True
+    except OSError:
+        pass
+    try:
+        ost = os.lstat(o_res)
+        if not stat.S_ISLNK(ost.st_mode) and (ost.st_dev, ost.st_ino) in _ancestor_inodes(p_res):
+            return True
+    except OSError:
+        pass
+    return False
 
 
 def _git_oid(repo: Path, ref: str) -> str:
@@ -415,6 +464,7 @@ def plan_run_git_gc(
             plan._explicit_research_dir = research_dir
             plan._research_dir = research_dir
             plan._spec_policy = policy
+            plan._active_paths = tuple(str(p) for p in active)
             _plan_managed_worktree(
                 plan, path, repo, registration, target_ref, target_oid, base_oid, spec_policy=policy,
             )
@@ -525,10 +575,14 @@ def apply_run_git_gc(
 def _apply_git_plan(plan: WorktreeGcPlan, report: WorktreeGcReport) -> None:
     repo, path = Path(plan.repo_path), Path(plan.worktree_path)
     target, base = plan._git_refs
+    recheck_active = tuple(dict.fromkeys((
+        *(p.worktree_path for p in report.plans if p.reason == "active_path"),
+        *plan._active_paths,
+    )))
     current, = plan_run_git_gc(
         repo, [], target_branch=target, base_sha=base, discard_unmerged=plan.discard_unmerged,
         extra_worktrees=[(str(path), plan.branch)],
-        active_paths=tuple(p.worktree_path for p in report.plans if p.reason == "active_path"),
+        active_paths=recheck_active,
         research_dir=plan._explicit_research_dir,
         run=({"spec": {"research": plan._spec_policy}} if plan._spec_policy else None),
     )

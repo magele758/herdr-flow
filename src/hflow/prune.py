@@ -3604,6 +3604,11 @@ def _apply_run_items(
                     active = _active_backup_ids(home, errors)
                     if active is None or path.name in active or time.time() - stats[0] <= _BACKUP_MAX_AGE_SECS:
                         continue
+                if (
+                    not (policy is not None and policy.include_research_artifacts)
+                    and _overlaps_protected_research(path, protected_dest_paths, protected_dest_inodes)
+                ):
+                    raise OSError(f"refused deleting {item.kind} containing promoted research destination")
                 _delete_tree(path)
                 if path.exists():
                     raise OSError("directory still exists")
@@ -3618,6 +3623,11 @@ def _apply_run_items(
                 home = path.parent.parent
                 if home not in evolve_homes:
                     raise OSError("refused path outside configured homes")
+                if (
+                    not (policy is not None and policy.include_research_artifacts)
+                    and _overlaps_protected_research(path, protected_dest_paths, protected_dest_inodes)
+                ):
+                    raise OSError("refused modifying evolve_queue overlapping promoted research destination")
                 if not _apply_evolve_queue_item(
                     home, item, policy=policy or PrunePolicy(), errors=errors,
                 ):
@@ -4188,6 +4198,8 @@ def _plan_inactive_git_gc(
     tmp_dirs: list[Path] | None = None,
     tmp_max_age_hours: float = 24.0,
     now: float | None = None,
+    protected_dest_paths: set[Path] | None = None,
+    protected_dest_inodes: set[tuple[int, int]] | None = None,
 ) -> tuple[list[PruneItem], list[Any], list[str]]:
     """Plan safe git worktree removal for inactive, dead-coordinator, and untracked tmp worktrees.
 
@@ -4311,6 +4323,10 @@ def _plan_inactive_git_gc(
     for run_id, run_plans in planned_batches:
         for plan in run_plans:
             if plan.action not in ("remove", "prune_stale"):
+                continue
+            if (protected_dest_paths or protected_dest_inodes) and _overlaps_protected_research(
+                Path(plan.worktree_path), protected_dest_paths, protected_dest_inodes,
+            ):
                 continue
             items.append(PruneItem(
                 kind="git_worktree",
@@ -4548,7 +4564,13 @@ def _collect(
 
     evolve_homes = tuple(dict.fromkeys(db.parent for db in db_paths)) if policy.include_evolve else ()
     for home in evolve_homes:
-        items.extend(_scan_evolve(home, policy=policy, now=now, errors=errors))
+        evolve_items = _scan_evolve(home, policy=policy, now=now, errors=errors)
+        if protected_dest_paths or protected_dest_inodes:
+            evolve_items = [
+                it for it in evolve_items
+                if not _overlaps_protected_research(Path(it.path), protected_dest_paths, protected_dest_inodes)
+            ]
+        items.extend(evolve_items)
 
     protected: set[str] = set()
     for db_path in db_paths:
@@ -4597,6 +4619,8 @@ def _collect(
             tmp_dirs=policy.tmp_dirs,
             tmp_max_age_hours=policy.tmp_max_age_hours,
             now=now,
+            protected_dest_paths=protected_dest_paths,
+            protected_dest_inodes=protected_dest_inodes,
         )
         items.extend(git_items)
 

@@ -956,8 +956,22 @@ def _verify_fd_matches_quad_and_sha(
     name: str,
     expected_quad: tuple[int, int, int, int],
     expected_sha256: str,
+    *,
+    expected_mode: int | None = None,
 ) -> bool:
-    """Verify a parked private entry matches ``(st_dev, st_ino, st_size, st_mtime_ns)`` and SHA-256."""
+    """Verify a parked private entry matches ``(st_dev, st_ino, st_size, st_mtime_ns)``, mode, and SHA-256."""
+    try:
+        st_pre = os.lstat(name, dir_fd=dir_fd)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st_pre.st_mode):
+        return False
+    if (st_pre.st_dev, st_pre.st_ino, st_pre.st_size, st_pre.st_mtime_ns) != expected_quad:
+        return False
+    if expected_mode is not None and stat.S_IMODE(st_pre.st_mode) != stat.S_IMODE(expected_mode):
+        return False
+    if not expected_sha256:
+        return True
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     except OSError:
@@ -968,24 +982,64 @@ def _verify_fd_matches_quad_and_sha(
             return False
         if (st1.st_dev, st1.st_ino, st1.st_size, st1.st_mtime_ns) != expected_quad:
             return False
-        if expected_sha256:
-            digest = hashlib.sha256()
-            while True:
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    break
-                digest.update(chunk)
-            if digest.hexdigest() != expected_sha256:
-                return False
+        if expected_mode is not None and stat.S_IMODE(st1.st_mode) != stat.S_IMODE(expected_mode):
+            return False
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+        if digest.hexdigest() != expected_sha256:
+            return False
         st2 = os.fstat(fd)
         return (
             (st2.st_dev, st2.st_ino, st2.st_size, st2.st_mtime_ns) == expected_quad
             and st2.st_ctime_ns == st1.st_ctime_ns
+            and stat.S_IMODE(st2.st_mode) == stat.S_IMODE(st1.st_mode)
         )
     except OSError:
         return False
     finally:
         os.close(fd)
+
+
+def _snapshot_parked_entry(
+    dir_fd: int,
+    name: str,
+) -> tuple[tuple[int, int, int, int], str, int] | None:
+    """Capture ``((st_dev, st_ino, st_size, st_mtime_ns), sha256_or_empty, mode)`` of a parked file."""
+    try:
+        st = os.lstat(name, dir_fd=dir_fd)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    quad = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    mode = stat.S_IMODE(st.st_mode)
+    sha = ""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError:
+        return quad, "", mode
+    try:
+        st1 = os.fstat(fd)
+        if not stat.S_ISREG(st1.st_mode):
+            return None
+        quad = (st1.st_dev, st1.st_ino, st1.st_size, st1.st_mtime_ns)
+        mode = stat.S_IMODE(st1.st_mode)
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+        sha = digest.hexdigest()
+    except OSError:
+        sha = ""
+    finally:
+        os.close(fd)
+    return quad, sha, mode
 
 
 def _restore_displaced_after_swap(
@@ -995,38 +1049,77 @@ def _restore_displaced_after_swap(
     *,
     staged_quad: tuple[int, int, int, int],
     staged_sha256: str,
+    staged_mode: int | None = None,
 ) -> None:
-    """Restore an unexpectedly modified file parked at ``displaced_name`` back to ``leaf_name``.
+    """Linearizably restore the newest concurrent save to ``leaf_name`` after an unexpected swap.
 
-    Only unlinks ``displaced_name`` after proving it now holds our own staged inode, so neither
-    the first nor a second concurrent save can ever be lost.
+    Loops compensating swaps so even N consecutive concurrent saves converge with the newest save
+    installed at ``leaf_name`` and only superseded/staged files unlinked.
     """
-    try:
-        swapped_back = _rename_swap_at(dir_fd, displaced_name, leaf_name)
-    except FileNotFoundError:
+    expected_quad = staged_quad
+    expected_sha = staged_sha256
+    expected_mode = staged_mode
+    putting_snap = _snapshot_parked_entry(dir_fd, displaced_name)
+
+    for _ in range(64):
+        # Fast check: if leaf_name was already overwritten by a newer concurrent save before we
+        # swap, leaf_name already holds the newer save and displaced_name holds an older save.
         try:
-            moved = _rename_exclusive_at(dir_fd, displaced_name, leaf_name)
-            if not moved:
-                os.link(displaced_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            live_st = os.lstat(leaf_name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            try:
+                moved = _rename_exclusive_at(dir_fd, displaced_name, leaf_name)
+                if not moved:
+                    os.link(displaced_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    os.unlink(displaced_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            return
+        except OSError:
+            return
+        live_quad = (live_st.st_dev, live_st.st_ino, live_st.st_size, live_st.st_mtime_ns)
+        if live_quad != expected_quad:
+            try:
                 os.unlink(displaced_name, dir_fd=dir_fd)
-        except OSError:
-            pass
-        return
-    except OSError:
-        return
-    if not swapped_back:
-        return
-    if _verify_fd_matches_quad_and_sha(dir_fd, displaced_name, staged_quad, staged_sha256):
+            except OSError:
+                pass
+            return
+
         try:
-            os.unlink(displaced_name, dir_fd=dir_fd)
+            swapped_back = _rename_swap_at(dir_fd, displaced_name, leaf_name)
+        except FileNotFoundError:
+            try:
+                moved = _rename_exclusive_at(dir_fd, displaced_name, leaf_name)
+                if not moved:
+                    os.link(displaced_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    os.unlink(displaced_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            return
         except OSError:
-            pass
-        return
-    # A second concurrent writer replaced ``leaf_name`` between swaps: put the newer save back.
-    try:
-        _rename_swap_at(dir_fd, displaced_name, leaf_name)
-    except OSError:
-        pass
+            return
+        if not swapped_back:
+            return
+
+        # After swap, leaf_name holds putting_snap and displaced_name holds whatever was at leaf_name.
+        if _verify_fd_matches_quad_and_sha(
+            dir_fd,
+            displaced_name,
+            expected_quad,
+            expected_sha,
+        ):
+            try:
+                os.unlink(displaced_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            return
+
+        # Another concurrent save raced onto leaf_name right before this swap and is now parked in
+        # displaced_name. Prepare next iteration to install that newer save back at leaf_name.
+        if putting_snap is None:
+            return
+        expected_quad, expected_sha, expected_mode = putting_snap
+        putting_snap = _snapshot_parked_entry(dir_fd, displaced_name)
 
 
 def _atomic_write_contained_with_stat(
@@ -1204,6 +1297,7 @@ def _atomic_write_contained_with_stat(
                             tmp_name,
                             expected_prior_stat[:4],
                             expected_prior_sha256 or "",
+                            expected_mode=effective_mode,
                         ):
                             displaced_name = tmp_name
                             tmp_name = None
@@ -1213,6 +1307,7 @@ def _atomic_write_contained_with_stat(
                                 leaf,
                                 staged_quad=pre_pub_quad,
                                 staged_sha256=payload_sha256,
+                                staged_mode=effective_mode,
                             )
                             raise ResearchConflictError(
                                 f"Destination file changed concurrently during atomic swap: {'/'.join(parts)}"
@@ -1223,24 +1318,11 @@ def _atomic_write_contained_with_stat(
                             pass
                         tmp_name = None
                     else:
-                        try:
-                            cur_st2 = os.lstat(leaf, dir_fd=dir_fd)
-                        except FileNotFoundError as exc:
-                            raise ResearchConflictError(
-                                f"Destination file changed concurrently before replace: {'/'.join(parts)}"
-                            ) from exc
-                        if (
-                            cur_st2.st_dev,
-                            cur_st2.st_ino,
-                            cur_st2.st_size,
-                            cur_st2.st_mtime_ns,
-                            cur_st2.st_ctime_ns,
-                        ) != expected_prior_stat:
-                            raise ResearchConflictError(
-                                f"Destination file changed concurrently before replace: {'/'.join(parts)}"
-                            )
-                        os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                        tmp_name = None
+                        # Fail closed when kernel atomic exchange is unavailable rather than
+                        # falling back to racy lstat + os.replace that can lose concurrent saves.
+                        raise ResearchPathError(
+                            f"Atomic exchange unavailable for conflict-checked update of {'/'.join(parts)}"
+                        )
                 else:
                     os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                     tmp_name = None
@@ -1582,9 +1664,10 @@ def _rollback_index_if_unchanged(
 
             if not _matches_written():
                 return False
+            expected_written_mode = stat.S_IMODE(os.fstat(cur_fd).st_mode)
 
             if had_before and prior_bytes is not None:
-                restore_mode = stat.S_IMODE(prior_mode) if prior_mode is not None else stat.S_IMODE(os.fstat(cur_fd).st_mode)
+                restore_mode = stat.S_IMODE(prior_mode) if prior_mode is not None else expected_written_mode
                 rb_open_mode = 0o000 if os.sep == "/" else 0o600
                 prior_sha256 = hashlib.sha256(prior_bytes).hexdigest()
                 tmp_name: str | None = None
@@ -1627,7 +1710,13 @@ def _rollback_index_if_unchanged(
                         return False
                     if not swapped:
                         return False
-                    if _verify_fd_matches_quad_and_sha(dir_fd, tmp_name, written_stat[:4], written_sha256):
+                    if _verify_fd_matches_quad_and_sha(
+                        dir_fd,
+                        tmp_name,
+                        written_stat[:4],
+                        written_sha256,
+                        expected_mode=expected_written_mode,
+                    ):
                         try:
                             os.unlink(tmp_name, dir_fd=dir_fd)
                         except OSError:
@@ -1642,6 +1731,7 @@ def _rollback_index_if_unchanged(
                         leaf_name,
                         staged_quad=rb_quad,
                         staged_sha256=prior_sha256,
+                        staged_mode=restore_mode,
                     )
                     return False
                 finally:
@@ -1680,7 +1770,13 @@ def _rollback_index_if_unchanged(
                     break
                 if trash_name is None:
                     return False
-                if _verify_fd_matches_quad_and_sha(dir_fd, trash_name, written_stat[:4], written_sha256):
+                if _verify_fd_matches_quad_and_sha(
+                    dir_fd,
+                    trash_name,
+                    written_stat[:4],
+                    written_sha256,
+                    expected_mode=expected_written_mode,
+                ):
                     try:
                         os.unlink(trash_name, dir_fd=dir_fd)
                     except OSError:
@@ -1785,8 +1881,6 @@ def _assert_not_host_cli_home(research_root: Path, environ: Mapping[str, str]) -
         try:
             cand = Path(raw_val).expanduser().resolve(strict=False)
         except (OSError, ValueError):
-            continue
-        if cand == Path(cand.anchor):
             continue
         candidates.append((env_key, cand))
 
@@ -2843,7 +2937,8 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
     # column indentation) so container-nested <pre>/comments/declarations/fences with continuation
     # indentation are parsed accurately AND automatically terminate when their enclosing container ends.
     _thematic_break_re = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
-    _list_marker_re = re.compile(r"^( {0,3})([-+*]|(\d{1,9})[.)])(?:([ \t]+)|$)")
+    _setext_underline_re = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
+    _list_marker_re = re.compile(r"^( {0,3})([-+*]|([0-9]{1,9})[.)])(?:([ \t]+)|$)")
     _bq_marker_re = re.compile(r"^ {0,3}>")
     # CommonMark §4.6 Rule 1: ANY of </pre>, </script>, </style>, </textarea> terminates Type 1.
     _html_type1_end_re = re.compile(r"</(?:pre|script|style|textarea)>", re.IGNORECASE)
@@ -3023,6 +3118,14 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
             offset += len(raw_line)
             continue
 
+        # Step 6b: CommonMark §4.3 Setext heading underline closes an active paragraph immediately.
+        in_para_before_open = bool(paragraph_lines) if not containers else in_container_para
+        if in_para_before_open and _setext_underline_re.match(rest):
+            _flush_paragraph()
+            in_container_para = False
+            offset += len(raw_line)
+            continue
+
         # Step 7: Open any new nested containers (blockquotes / list items) on this line.
         opened_container = False
         while True:
@@ -3094,12 +3197,18 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
                     active_block = ("html", _html_type2_end_re, len(containers))
                 offset += len(raw_line)
                 continue
-            # Top-level multi-line HTML comment (excluding standalone sentinels and single-line malformed markers).
-            if stripped not in (INDEX_START_MARKER, INDEX_END_MARKER) and not _html_type2_end_re.search(rest):
-                _flush_paragraph()
-                active_block = ("html", _html_type2_end_re, 0)
-                offset += len(raw_line)
-                continue
+            # Top-level HTML comment (excluding standalone sentinels and single-line malformed markers).
+            if stripped not in (INDEX_START_MARKER, INDEX_END_MARKER):
+                if not _html_type2_end_re.search(rest):
+                    _flush_paragraph()
+                    active_block = ("html", _html_type2_end_re, 0)
+                    offset += len(raw_line)
+                    continue
+                if INDEX_START_MARKER not in rest and INDEX_END_MARKER not in rest:
+                    # Single-line top-level HTML Type 2 block ends any preceding paragraph.
+                    _flush_paragraph()
+                    offset += len(raw_line)
+                    continue
         # Type 3: <? ... ?>
         if re.match(r"^ {0,3}<\?", rest):
             _flush_paragraph()
@@ -5171,14 +5280,26 @@ def _execute_promote_phases_2_and_3(
                 cur_chunk = [item]
                 continue
             single_min = _build_promotion_payload([item], include_sources=False)
-            if _payload_utf8_bytes(single_min) <= _PROMOTE_EVENT_HARD_PAYLOAD_BYTES:
+            if _payload_utf8_bytes(single_min) <= _PROMOTE_EVENT_MAX_PAYLOAD_BYTES:
                 promotion_payloads.append(single_min)
                 continue
             raise ResearchError(
-                f"Promoted destination record exceeds ledger 16 KiB payload cap: {item['dest']}"
+                f"Promoted destination record exceeds 12 KiB promotion event payload budget: {item['dest']}"
             )
         if cur_chunk:
             promotion_payloads.append(_build_promotion_payload(cur_chunk, include_sources=True))
+
+    # Pre-validate every planned promotion payload against ledger.shrink_event_payload BEFORE
+    # writing any files or updating INDEX.md so a payload can never be published and then truncated.
+    if promotion_payloads:
+        from . import ledger as ledger_mod
+
+        for payload_obj in promotion_payloads:
+            shrunk = ledger_mod.shrink_event_payload(dict(payload_obj))
+            if not isinstance(shrunk, dict) or shrunk.get("truncated") or shrunk != payload_obj:
+                raise ResearchError(
+                    "Planned research.promoted ledger event would be truncated; aborting before writes"
+                )
 
     if dry_run:
         any_mutation = topic_created or any(
