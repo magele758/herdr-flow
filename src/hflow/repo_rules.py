@@ -788,31 +788,40 @@ def _merge_delivery(current: DeliveryPolicy, matched: list[RulePack]) -> Deliver
 
 
 def _merge_research(current: ResearchPolicy, matched: list[RulePack]) -> ResearchPolicy:
-    """Use the first matched pack's research contract as base; explicit spec fields win on top."""
-    pack = next((item for item in matched if item.research), None)
-    if pack is None:
+    """Use matched packs' research defaults as base; keep `_explicit_fields` strictly to spec-explicit keys."""
+    research_packs = [item for item in matched if item.research]
+    if not research_packs:
         return current
-    base = {**pack.research, "source_pack": pack.pack_id}
+    primary_pack = research_packs[0]
+    base: dict[str, Any] = {}
+    # matched is sorted highest-priority first; overlay reversed so higher-priority packs win.
+    for pack in reversed(research_packs):
+        for key, val in pack.research.items():
+            if key in ("_explicit_fields", "source_pack"):
+                continue
+            if val is None or val == "":
+                continue
+            base[key] = val
+    base["source_pack"] = primary_pack.pack_id
+    base["_explicit_fields"] = []
     merged = ResearchPolicy.from_dict(base)
-    default = ResearchPolicy()
+
     explicit = set(current.explicit_fields())
-    if not explicit:
-        explicit = {
-            name for name in default.to_dict()
-            if name != "_explicit_fields" and getattr(current, name) != getattr(default, name)
-        }
-    for name in (
-        "inject_directive", "inject_context", "max_context_topics", "max_context_chars",
-        "auto_index_on_closeout", "preserve_race_losers",
-    ):
-        if getattr(current, name) is not None:
-            explicit.add(name)
+    if not current.source_pack:
+        default = ResearchPolicy()
+        for name in default.to_dict():
+            if name in ("_explicit_fields", "source_pack"):
+                continue
+            if getattr(current, name) != getattr(default, name):
+                explicit.add(name)
     explicit.discard("source_pack")
+    explicit.discard("_explicit_fields")
+
     for name in explicit:
         if hasattr(merged, name):
             setattr(merged, name, getattr(current, name))
-    merged.source_pack = pack.pack_id
-    merged._explicit_fields = tuple(sorted(set(merged.explicit_fields()) | explicit))
+    merged.source_pack = primary_pack.pack_id
+    merged._explicit_fields = tuple(sorted(explicit))
     return merged
 
 

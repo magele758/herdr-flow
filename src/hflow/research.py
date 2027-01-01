@@ -918,6 +918,7 @@ def resolve_research_root(
             source = "user_config"
 
     # Layer 5: Local repo rule pack ($HFLOW_HOME/rules/<pack>/rule.json)
+    spec_obj = getattr(spec_policy, "research", spec_policy)
     try:
         matched_ident, matched_packs = match_rule_packs(workspace_root, home=eff_home)
         if matched_packs:
@@ -939,6 +940,48 @@ def resolve_research_root(
         effective_policy["source_pack"] = pack.pack_id
         if pack_dir:
             rule_dir_chosen = pack_dir
+    # If spec_policy was pre-enriched from a rule pack not present under eff_home, apply only
+    # its pack-inherited (non-explicit) fields at Layer 5 so Layers 4/3/2/1 keep exact precedence.
+    if isinstance(spec_obj, ResearchPolicy) and spec_obj.source_pack and spec_obj.source_pack not in pack_research_by_id:
+        spec_explicit = spec_obj.explicit_fields()
+        inherited_pack_map = {
+            key: val
+            for key, val in spec_obj.to_dict().items()
+            if key not in ("_explicit_fields", "source_pack")
+            and key not in spec_explicit
+            and val is not None
+            and val != ""
+        }
+        if inherited_pack_map:
+            pack_dir = _apply_policy_layer(effective_policy, inherited_pack_map, strict_paths=True)
+            effective_policy.setdefault("source_pack", spec_obj.source_pack)
+            if pack_dir and not rule_dir_chosen:
+                rule_dir_chosen = pack_dir
+    elif (
+        isinstance(spec_obj, Mapping)
+        and isinstance(spec_obj.get("source_pack"), str)
+        and spec_obj.get("source_pack")
+        and spec_obj.get("source_pack") not in pack_research_by_id
+    ):
+        raw_explicit = spec_obj.get("_explicit_fields")
+        spec_explicit_keys = (
+            {str(k) for k in raw_explicit if str(k)}
+            if isinstance(raw_explicit, (list, tuple, set, frozenset))
+            else set()
+        )
+        inherited_pack_map = {
+            key: val
+            for key, val in spec_obj.items()
+            if key not in ("_explicit_fields", "source_pack")
+            and key not in spec_explicit_keys
+            and val is not None
+            and val != ""
+        }
+        if inherited_pack_map:
+            pack_dir = _apply_policy_layer(effective_policy, inherited_pack_map, strict_paths=True)
+            effective_policy.setdefault("source_pack", str(spec_obj["source_pack"]))
+            if pack_dir and not rule_dir_chosen:
+                rule_dir_chosen = pack_dir
     if rule_dir_chosen:
         relative_dir = rule_dir_chosen
         source = "rule_pack"
@@ -957,27 +1000,42 @@ def resolve_research_root(
         relative_dir = validate_relative_research_dir(raw_env_dir)
         source = "env"
 
-    # Layer 2: ExecutionSpec.research / ResearchPolicy
-    spec_obj = getattr(spec_policy, "research", spec_policy)
+    # Layer 2: ExecutionSpec.research / ResearchPolicy (spec-explicit fields ONLY)
     spec_map: dict[str, Any] = {}
     if isinstance(spec_obj, ResearchPolicy):
-        if not spec_obj.is_default():
-            explicit = spec_obj.explicit_fields()
-            spec_dict = spec_obj.to_dict()
-            src_pack_cfg = pack_research_by_id.get(spec_obj.source_pack, {}) if spec_obj.source_pack else {}
+        explicit = spec_obj.explicit_fields()
+        spec_dict = spec_obj.to_dict()
+        if explicit:
+            for key in explicit:
+                if key in ("_explicit_fields", "source_pack"):
+                    continue
+                val = spec_dict.get(key)
+                if val is None or val == "":
+                    continue
+                spec_map[key] = val
+        elif not spec_obj.source_pack and not spec_obj.is_default():
             for key, val in spec_dict.items():
                 if key in ("_explicit_fields", "source_pack"):
                     continue
                 if val is None or val == "":
                     continue
-                # If this policy was enriched from a rule pack, skip fields still identical
-                # to the pack so Layer 5 does not erroneously override Layers 3/4.
-                if spec_obj.source_pack and key in src_pack_cfg and src_pack_cfg.get(key) == val:
-                    continue
-                if not explicit or key in explicit:
-                    spec_map[key] = val
+                spec_map[key] = val
     elif isinstance(spec_obj, Mapping):
-        spec_map = dict(spec_obj)
+        raw_explicit = spec_obj.get("_explicit_fields")
+        if isinstance(raw_explicit, (list, tuple, set, frozenset)):
+            allowed_keys = {str(k) for k in raw_explicit if str(k)}
+            for key in allowed_keys:
+                if key in ("_explicit_fields", "source_pack"):
+                    continue
+                val = spec_obj.get(key)
+                if val is None or val == "":
+                    continue
+                spec_map[key] = val
+        elif not spec_obj.get("source_pack"):
+            spec_map = {
+                k: v for k, v in spec_obj.items()
+                if k not in ("_explicit_fields", "source_pack") and v is not None and v != ""
+            }
     if spec_map:
         spec_dir = _apply_policy_layer(effective_policy, spec_map, strict_paths=True)
         if spec_dir:
@@ -1386,7 +1444,11 @@ def _list_topic_documents_nofollow(
     )
 
 
-def _scan_topics(resolution: ResearchRootResolution) -> tuple[list[TopicRecord], list[str]]:
+def _scan_topics(
+    resolution: ResearchRootResolution,
+    *,
+    include_body_excerpts: bool = True,
+) -> tuple[list[TopicRecord], list[str]]:
     """Scan all topic directories under ``resolution.research_root`` via ``dir_fd`` + ``O_NOFOLLOW``."""
     scan_warnings: list[str] = []
     research_parts = tuple(resolution.relative_dir.split("/"))
@@ -1457,23 +1519,26 @@ def _scan_topics(resolution: ResearchRootResolution) -> tuple[list[TopicRecord],
             resolution.workspace_root, topic_rel_parts, topic_warnings,
         )
 
-        derived_title, derived_summary = _extract_markdown_heading_and_excerpt(body) if body else ("", "")
-        if not derived_title:
-            first_md = next((d for d in discovered_docs if d.lower().endswith(".md")), "")
-            if first_md:
-                try:
-                    raw_md = read_regular_contained(
-                        resolution.workspace_root, (*topic_rel_parts, *first_md.split("/")),
-                        max_bytes=256 * 1024,
-                    ).decode("utf-8", errors="replace")
-                    md_fm, md_body = parse_frontmatter(raw_md)
-                    derived_title = _clean_single_line(_scalar_str(md_fm.get("title")), max_len=160)
-                    if not derived_title:
-                        derived_title, fallback_sum = _extract_markdown_heading_and_excerpt(md_body)
-                        if not derived_summary:
-                            derived_summary = fallback_sum
-                except (FileNotFoundError, ResearchPathError):
-                    pass
+        derived_title = ""
+        derived_summary = ""
+        if include_body_excerpts:
+            derived_title, derived_summary = _extract_markdown_heading_and_excerpt(body) if body else ("", "")
+            if not derived_title:
+                first_md = next((d for d in discovered_docs if d.lower().endswith(".md")), "")
+                if first_md:
+                    try:
+                        raw_md = read_regular_contained(
+                            resolution.workspace_root, (*topic_rel_parts, *first_md.split("/")),
+                            max_bytes=256 * 1024,
+                        ).decode("utf-8", errors="replace")
+                        md_fm, md_body = parse_frontmatter(raw_md)
+                        derived_title = _clean_single_line(_scalar_str(md_fm.get("title")), max_len=160)
+                        if not derived_title:
+                            derived_title, fallback_sum = _extract_markdown_heading_and_excerpt(md_body)
+                            if not derived_summary:
+                                derived_summary = fallback_sum
+                    except (FileNotFoundError, ResearchPathError):
+                        pass
         if not derived_title:
             derived_title = dir_slug.replace("-", " ").replace("_", " ").title()
 
@@ -1561,6 +1626,28 @@ def _escape_md_link_label(text: str) -> str:
     return _escape_md_cell(text).replace("[", "\\[").replace("]", "\\]")
 
 
+def _render_index_row(topic: TopicRecord) -> str:
+    date_cell = _escape_md_cell(topic.date or "—")
+    encoded_id = url_quote(topic.topic_id, safe="-_.~")
+    link_target = (
+        f"./{encoded_id}/{SUMMARY_FILENAME}"
+        if topic.has_summary
+        else f"./{encoded_id}/"
+    )
+    raw_slug = topic.slug or topic.topic_id
+    slug_label = _escape_md_link_label(raw_slug)
+    title_clean = _escape_md_cell(topic.title)
+    if title_clean and title_clean.lower() != _escape_md_cell(raw_slug).lower():
+        topic_cell = f"[{slug_label}]({link_target}) — {title_clean}"
+    else:
+        topic_cell = f"[{slug_label}]({link_target})"
+    status_cell = f"`{_escape_md_cell(topic.status)}`"
+    summary_cell = _escape_md_cell(topic.summary) or "—"
+    docs_cell = str(len(topic.documents))
+    runs_cell = ", ".join(f"`{_escape_md_cell(rid)}`" for rid in topic.run_ids) if topic.run_ids else "—"
+    return f"| {date_cell} | {topic_cell} | {status_cell} | {summary_cell} | {docs_cell} | {runs_cell} |"
+
+
 def _render_index_block(topics: Sequence[TopicRecord]) -> str:
     lines = [
         INDEX_START_MARKER,
@@ -1573,29 +1660,24 @@ def _render_index_block(topics: Sequence[TopicRecord]) -> str:
         lines.append("| — | *(No research topics yet)* | — | — | 0 | — |")
     else:
         for topic in topics:
-            date_cell = _escape_md_cell(topic.date or "—")
-            encoded_id = url_quote(topic.topic_id, safe="-_.~")
-            link_target = (
-                f"./{encoded_id}/{SUMMARY_FILENAME}"
-                if topic.has_summary
-                else f"./{encoded_id}/"
-            )
-            raw_slug = topic.slug or topic.topic_id
-            slug_label = _escape_md_link_label(raw_slug)
-            title_clean = _escape_md_cell(topic.title)
-            if title_clean and title_clean.lower() != _escape_md_cell(raw_slug).lower():
-                topic_cell = f"[{slug_label}]({link_target}) — {title_clean}"
-            else:
-                topic_cell = f"[{slug_label}]({link_target})"
-            status_cell = f"`{_escape_md_cell(topic.status)}`"
-            summary_cell = _escape_md_cell(topic.summary) or "—"
-            docs_cell = str(len(topic.documents))
-            runs_cell = ", ".join(f"`{_escape_md_cell(rid)}`" for rid in topic.run_ids) if topic.run_ids else "—"
-            lines.append(
-                f"| {date_cell} | {topic_cell} | {status_cell} | {summary_cell} | {docs_cell} | {runs_cell} |"
-            )
+            lines.append(_render_index_row(topic))
     lines.extend(["", INDEX_END_MARKER])
     return "\n".join(lines)
+
+
+def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
+    """Return ``(start_idx, end_idx)`` for valid sentinels, ``None`` if absent, or raise on malformed state."""
+    start_count = existing.count(INDEX_START_MARKER)
+    end_count = existing.count(INDEX_END_MARKER)
+    if start_count == 0 and end_count == 0:
+        return None
+    if start_count != 1 or end_count != 1:
+        raise ResearchError("Malformed research index sentinel markers in INDEX.md")
+    start_idx = existing.find(INDEX_START_MARKER)
+    end_idx = existing.find(INDEX_END_MARKER)
+    if end_idx < start_idx + len(INDEX_START_MARKER):
+        raise ResearchError("Malformed research index sentinel markers in INDEX.md")
+    return start_idx, end_idx
 
 
 def _splice_index_document(existing: str | None, block: str, warnings: list[str]) -> str:
@@ -1606,9 +1688,9 @@ def _splice_index_document(existing: str | None, block: str, warnings: list[str]
             + block
             + "\n"
         )
-    start_idx = existing.find(INDEX_START_MARKER)
-    end_idx = existing.find(INDEX_END_MARKER, start_idx + len(INDEX_START_MARKER)) if start_idx != -1 else -1
-    if start_idx != -1 and end_idx != -1:
+    span = _validate_index_sentinels(existing)
+    if span is not None:
+        start_idx, end_idx = span
         return existing[:start_idx] + block + existing[end_idx + len(INDEX_END_MARKER) :]
     warnings.append(
         f"{INDEX_FILENAME} lacked valid sentinel markers; appended generated block without clobbering existing content."
@@ -2908,9 +2990,19 @@ def promote_research(
             violations=privacy_failures,
         )
 
-    # Phase 2: Destination planning, SHA-256 idempotency, and conflict validation (atomic before writes)
-    planned_writes: list[tuple[str, _CandidateSource, str, list[str]]] = []
+    # Phase 2: Destination planning, SHA-256 idempotency, conflict validation, and overwrite superseding
+    @dataclass
+    class _PlannedWrite:
+        dest_rel: str
+        cand: _CandidateSource
+        status: str
+        violations: list[str]
+        superseded: bool = False
+
+    planned_writes: list[_PlannedWrite] = []
     reserved_dests: dict[str, str] = {}
+    disk_shas: dict[str, str | None] = {}
+    active_by_dest: dict[str, list[int]] = {}
 
     for cand, violations in zip(candidates, item_violations):
         dest_rel = _route_destination_rel(
@@ -2919,54 +3011,238 @@ def promote_research(
         dest_parts = (*topic_parts, *dest_rel.split("/"))
         dest_repo_rel = f"{resolution.relative_dir}/{topic_id}/{dest_rel}"
 
-        existing_sha: str | None = None
-        if dest_rel in reserved_dests:
-            existing_sha = reserved_dests[dest_rel]
-        else:
+        if dest_rel not in disk_shas:
             try:
                 existing_bytes = read_regular_contained(
                     resolution.workspace_root, dest_parts, max_bytes=MAX_RESEARCH_FILE_BYTES,
                 )
-                existing_sha = hashlib.sha256(existing_bytes).hexdigest()
+                disk_shas[dest_rel] = hashlib.sha256(existing_bytes).hexdigest()
             except FileNotFoundError:
-                existing_sha = None
+                disk_shas[dest_rel] = None
+
+        existing_sha = reserved_dests[dest_rel] if dest_rel in reserved_dests else disk_shas[dest_rel]
+        idx = len(planned_writes)
 
         if existing_sha is not None:
             if existing_sha == cand.sha256:
                 status = "unchanged"
+                active_by_dest.setdefault(dest_rel, []).append(idx)
             elif on_conflict == "fail":
                 raise ResearchConflictError(
                     f"Destination file already exists with different content: {dest_repo_rel} "
                     "(use --overwrite or --rename-on-conflict)"
                 )
             elif on_conflict == "overwrite":
+                for prev_idx in active_by_dest.get(dest_rel, ()):
+                    planned_writes[prev_idx].status = "superseded"
+                    planned_writes[prev_idx].superseded = True
+                active_by_dest[dest_rel] = [idx]
                 status = "would_overwrite" if dry_run else "overwritten"
             else:
                 dest_rel = _next_renamed_rel(
                     resolution.workspace_root, topic_parts, dest_rel, set(reserved_dests.keys()),
                 )
+                disk_shas.setdefault(dest_rel, None)
                 status = "would_create" if dry_run else "renamed"
+                active_by_dest.setdefault(dest_rel, []).append(idx)
         else:
             status = "would_create" if dry_run else "created"
+            active_by_dest.setdefault(dest_rel, []).append(idx)
 
         reserved_dests[dest_rel] = cand.sha256
-        planned_writes.append((dest_rel, cand, status, violations))
+        planned_writes.append(_PlannedWrite(dest_rel, cand, status, violations, superseded=False))
 
     items_out = [
         {
-            "source": cand.source,
-            "origin": cand.origin,
-            "dest": f"{resolution.relative_dir}/{topic_id}/{dest_rel}",
-            "sha256": cand.sha256,
-            "size_bytes": len(cand.data),
-            "status": status,
-            "privacy_violations": violations,
+            "source": plan.cand.source,
+            "origin": plan.cand.origin,
+            "dest": f"{resolution.relative_dir}/{topic_id}/{plan.dest_rel}",
+            "sha256": plan.cand.sha256,
+            "size_bytes": len(plan.cand.data),
+            "status": plan.status,
+            "superseded": plan.superseded,
+            "surviving": not plan.superseded,
+            "privacy_violations": plan.violations,
         }
-        for dest_rel, cand, status, violations in planned_writes
+        for plan in planned_writes
     ]
 
+    # Phase 2b: Pre-render prospective SUMMARY.md & INDEX.md row and run privacy scan BEFORE any writes
+    summary_parts = (*topic_parts, SUMMARY_FILENAME)
+    has_sum_on_disk = False
+    raw_summary_disk = ""
+    if not topic_created:
+        try:
+            raw_summary_disk = read_regular_contained(
+                resolution.workspace_root, summary_parts,
+            ).decode("utf-8", errors="replace")
+            has_sum_on_disk = True
+        except FileNotFoundError:
+            has_sum_on_disk = False
+
+    promoted_summary_plan = next(
+        (plan for plan in reversed(planned_writes) if not plan.superseded and plan.dest_rel == SUMMARY_FILENAME),
+        None,
+    )
+    if promoted_summary_plan is not None:
+        raw_summary = promoted_summary_plan.cand.data.decode("utf-8", errors="replace")
+        fm, body = parse_frontmatter(raw_summary)
+        has_sum = True
+    elif has_sum_on_disk:
+        raw_summary = raw_summary_disk
+        fm, body = parse_frontmatter(raw_summary)
+        has_sum = True
+    else:
+        raw_summary, fm, body, has_sum = "", {}, "", False
+
+    existing_disk_docs = (
+        _list_topic_documents_nofollow(resolution.workspace_root, topic_parts, [])
+        if not topic_created
+        else []
+    )
+    prospective_docs = sorted(
+        set(existing_disk_docs)
+        | {plan.dest_rel for plan in planned_writes if not plan.superseded and plan.dest_rel != SUMMARY_FILENAME}
+    )
+    prior_runs = _dedup_str_list(fm.get("run_ids"))
+    prior_docs = _dedup_str_list(fm.get("documents"))
+    merged_runs = _dedup_str_list([*prior_runs, *([run_id_clean] if run_id_clean else [])])
+    topic_title_str = _clean_single_line(
+        title
+        or _scalar_str(fm.get("title"))
+        or (existing_topic.title if existing_topic else topic_slug.replace("-", " ").title()),
+        max_len=160,
+    )
+    wrote_any_planned = any(
+        not plan.superseded
+        and plan.status != "unchanged"
+        and disk_shas.get(plan.dest_rel) != plan.cand.sha256
+        for plan in planned_writes
+    )
+
+    updated_fm: dict[str, Any] = {}
+    prospective_summary = ""
+    meta_changed = False
+    summary_body = ""
+    if has_sum or topic_created:
+        updated_fm = dict(fm)
+        updated_fm.setdefault("schema_version", 1)
+        updated_fm["topic_id"] = topic_id
+        updated_fm.setdefault("title", topic_title_str)
+        updated_fm.setdefault("date", topic_date)
+        updated_fm.setdefault("status", existing_topic.status if existing_topic else "active")
+        updated_fm.setdefault("summary", _scalar_str(fm.get("summary")))
+        if merged_runs:
+            updated_fm["run_ids"] = merged_runs
+        if topic_created and not updated_fm.get("base_sha"):
+            head_sha = _git_head_sha(resolution.workspace_root)
+            if head_sha:
+                updated_fm["base_sha"] = head_sha
+        updated_fm["documents"] = prospective_docs
+        meta_changed = (
+            wrote_any_planned
+            or topic_created
+            or merged_runs != prior_runs
+            or prospective_docs != prior_docs
+        )
+        if meta_changed:
+            updated_fm["updated_at"] = utc_now_iso()
+        summary_body = body.lstrip("\n") if body.strip() else (
+            f"# {topic_title_str}\n\n"
+            "<!-- Summarize key findings, decisions, and references here. -->\n"
+        )
+        prospective_summary = render_frontmatter(updated_fm) + "\n" + summary_body
+        if not prospective_summary.endswith("\n"):
+            prospective_summary += "\n"
+
+    prosp_status = (
+        _scalar_str(updated_fm.get("status")).lower()
+        if (has_sum or topic_created)
+        else (existing_topic.status if existing_topic else "active")
+    ) or "active"
+    if prosp_status not in VALID_TOPIC_STATUSES:
+        prosp_status = "active"
+    prosp_title = _clean_single_line(
+        (_scalar_str(updated_fm.get("title")) if (has_sum or topic_created) else "") or topic_title_str,
+        max_len=160,
+    )
+    prosp_fm_summary = _scalar_str(updated_fm.get("summary")) if (has_sum or topic_created) else ""
+    if prosp_fm_summary:
+        prosp_summary = _clean_single_line(prosp_fm_summary)
+    elif has_sum or topic_created:
+        _, prosp_summary = _extract_markdown_heading_and_excerpt(summary_body)
+    else:
+        prosp_summary = existing_topic.summary if existing_topic else ""
+    prosp_tags = _dedup_str_list(
+        updated_fm.get("tags") if (has_sum or topic_created) else (existing_topic.tags if existing_topic else ()),
+        lowercase=True,
+    )
+    prospective_topic = TopicRecord(
+        topic_id=topic_id,
+        slug=topic_slug,
+        date=(_scalar_str(updated_fm.get("date")) if (has_sum or topic_created) else "") or topic_date,
+        title=prosp_title,
+        status=prosp_status,
+        summary=prosp_summary,
+        tags=prosp_tags,
+        run_ids=merged_runs,
+        base_sha=_scalar_str(updated_fm.get("base_sha")) if (has_sum or topic_created) else "",
+        formation=_scalar_str(updated_fm.get("formation")) if (has_sum or topic_created) else "",
+        documents=prospective_docs,
+        updated_at=_scalar_str(updated_fm.get("updated_at")) if (has_sum or topic_created) else "",
+        relative_path=f"{resolution.relative_dir}/{topic_id}",
+        has_summary=bool(has_sum or topic_created),
+        has_frontmatter=bool(updated_fm),
+    )
+    prospective_index_row = _render_index_row(prospective_topic)
+
+    if selftest_mod is not None:
+        meta_targets: list[tuple[str, str]] = [
+            ("metadata:topic_id", topic_id),
+            ("metadata:title", title),
+            ("metadata:title", prosp_title),
+            ("metadata:summary", prosp_summary),
+            ("metadata:tags", "\n".join(prosp_tags)),
+        ]
+        if prospective_summary:
+            meta_targets.append((SUMMARY_FILENAME, prospective_summary))
+        meta_targets.append((INDEX_FILENAME, prospective_index_row))
+
+        meta_violations_by_source: dict[str, list[str]] = {}
+        for label, text_val in meta_targets:
+            if not text_val:
+                continue
+            found = selftest_mod.assert_privacy_clean(
+                text_val, strict=True, allow_test_placeholders=False,
+            )
+            if not found:
+                continue
+            bucket = meta_violations_by_source.setdefault(label, [])
+            for v in found:
+                if v not in bucket:
+                    bucket.append(v)
+
+        if meta_violations_by_source:
+            if eff_privacy == "block":
+                meta_failures = [
+                    {"source": label, "violations": vlist}
+                    for label, vlist in meta_violations_by_source.items()
+                ]
+                detail = "; ".join(
+                    f"{entry['source']} ({', '.join(entry['violations'][:3])})"
+                    for entry in meta_failures[:5]
+                )
+                raise ResearchPrivacyError(
+                    f"Privacy check blocked promotion due to unsafe metadata ({len(meta_failures)}): {detail}",
+                    violations=meta_failures,
+                )
+            for label, vlist in meta_violations_by_source.items():
+                warnings.append(f"Privacy warning in {label}: {', '.join(vlist[:5])}")
+
     if dry_run:
-        any_mutation = topic_created or any(status != "unchanged" for _, _, status, _ in planned_writes)
+        any_mutation = topic_created or any(
+            not plan.superseded and plan.status != "unchanged" for plan in planned_writes
+        )
         return {
             "ok": True,
             "action": "promote",
@@ -2984,7 +3260,17 @@ def promote_research(
             "warnings": warnings,
         }
 
-    # Phase 3: Commit writes atomically
+    # Pre-check existing INDEX.md sentinel integrity BEFORE any writes so malformed INDEX.md fails atomically
+    try:
+        existing_index_raw = read_regular_contained(
+            resolution.workspace_root, (*research_parts, INDEX_FILENAME),
+        ).decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        existing_index_raw = None
+    if existing_index_raw is not None:
+        _validate_index_sentinels(existing_index_raw)
+
+    # Phase 3: Commit writes atomically (skip superseded items so only surviving payloads are written)
     mkdir_contained_nofollow(resolution.workspace_root, topic_parts)
     if topic_created and run_id_clean:
         _emit_research_event(
@@ -3001,68 +3287,19 @@ def promote_research(
             home=eff_home,
         )
 
-    wrote_any = False
-    for dest_rel, cand, status, _ in planned_writes:
-        if status == "unchanged":
+    for plan in planned_writes:
+        if plan.superseded or plan.status == "unchanged":
+            continue
+        if disk_shas.get(plan.dest_rel) == plan.cand.sha256:
             continue
         atomic_write_contained(
             resolution.workspace_root,
-            (*topic_parts, *dest_rel.split("/")),
-            cand.data,
+            (*topic_parts, *plan.dest_rel.split("/")),
+            plan.cand.data,
         )
-        wrote_any = True
 
-    # Refresh SUMMARY.md frontmatter idempotently (no updated_at churn when nothing changed)
-    summary_parts = (*topic_parts, SUMMARY_FILENAME)
-    try:
-        raw_summary = read_regular_contained(resolution.workspace_root, summary_parts).decode("utf-8", errors="replace")
-        fm, body = parse_frontmatter(raw_summary)
-        has_sum = True
-    except FileNotFoundError:
-        raw_summary, fm, body, has_sum = "", {}, "", False
-
-    if has_sum or topic_created:
-        current_docs = _list_topic_documents_nofollow(resolution.workspace_root, topic_parts, warnings)
-        prior_runs = _dedup_str_list(fm.get("run_ids"))
-        prior_docs = _dedup_str_list(fm.get("documents"))
-        merged_runs = _dedup_str_list([*prior_runs, *([run_id_clean] if run_id_clean else [])])
-        topic_title_str = _clean_single_line(
-            title
-            or _scalar_str(fm.get("title"))
-            or (existing_topic.title if existing_topic else topic_slug.replace("-", " ").title()),
-            max_len=160,
-        )
-        updated_fm = dict(fm)
-        updated_fm.setdefault("schema_version", 1)
-        updated_fm["topic_id"] = topic_id
-        updated_fm.setdefault("title", topic_title_str)
-        updated_fm.setdefault("date", topic_date)
-        updated_fm.setdefault("status", existing_topic.status if existing_topic else "active")
-        updated_fm.setdefault("summary", _scalar_str(fm.get("summary")))
-        if merged_runs:
-            updated_fm["run_ids"] = merged_runs
-        if topic_created and not updated_fm.get("base_sha"):
-            head_sha = _git_head_sha(resolution.workspace_root)
-            if head_sha:
-                updated_fm["base_sha"] = head_sha
-        updated_fm["documents"] = current_docs
-        meta_changed = (
-            wrote_any
-            or topic_created
-            or merged_runs != prior_runs
-            or current_docs != prior_docs
-        )
-        if meta_changed:
-            updated_fm["updated_at"] = utc_now_iso()
-        summary_body = body.lstrip("\n") if body.strip() else (
-            f"# {topic_title_str}\n\n"
-            "<!-- Summarize key findings, decisions, and references here. -->\n"
-        )
-        new_summary = render_frontmatter(updated_fm) + "\n" + summary_body
-        if not new_summary.endswith("\n"):
-            new_summary += "\n"
-        if meta_changed or not has_sum:
-            atomic_write_contained(resolution.workspace_root, summary_parts, new_summary)
+    if (has_sum or topic_created) and (meta_changed or not has_sum_on_disk):
+        atomic_write_contained(resolution.workspace_root, summary_parts, prospective_summary)
 
     index_res = sync_index(
         resolution.workspace_root,
@@ -3073,11 +3310,18 @@ def promote_research(
         env=environ,
     )
 
+    # Deduplicate surviving items per destination so only the final surviving payload's sha256 is recorded
+    surviving_by_dest: dict[str, dict[str, Any]] = {}
+    for item in items_out:
+        if item["surviving"]:
+            surviving_by_dest[item["dest"]] = item
+    surviving_event_items = list(surviving_by_dest.values())
+
     event_ids: list[str] = []
     if run_id_clean:
         # Chunk promotion events so ledger's 16 KiB payload cap never truncates sha256s/source_uris
-        for start in range(0, len(items_out), _PROMOTE_EVENT_CHUNK_SIZE):
-            chunk = items_out[start : start + _PROMOTE_EVENT_CHUNK_SIZE]
+        for start in range(0, len(surviving_event_items), _PROMOTE_EVENT_CHUNK_SIZE):
+            chunk = surviving_event_items[start : start + _PROMOTE_EVENT_CHUNK_SIZE]
             eid = _emit_research_event(
                 active_ledger,
                 run_id_clean,
@@ -3142,28 +3386,63 @@ def _is_qa_fix_role(role: str | None) -> bool:
     return str(role or "").strip().lower() in ("qa_fix", "qa-fix")
 
 
-def _allowed_paths_cover_research_dir(allowed_paths: Sequence[str], research_dir: str) -> bool:
-    cleaned: list[str] = []
+def _classify_research_write_scope(
+    allowed_paths: Sequence[str],
+    research_dir: str,
+) -> tuple[str, list[str]]:
+    """Classify worker write scope relative to ``research_dir``: ``'dir'``, ``'files'``, or ``'none'``."""
+    entries: list[tuple[str, bool]] = []
     for raw in allowed_paths:
         text = str(raw or "").strip().replace("\\", "/")
         if not text:
             continue
+        trailing_slash = text.endswith("/")
         parts = [p for p in text.split("/") if p and p != "."]
         if not parts:
-            return True  # "." or "./" covers the entire repo
-        cleaned.append("/".join(parts))
-    if not cleaned:
-        return True
+            return "dir", []  # "." or "./" covers the entire repo
+        entries.append(("/".join(parts), trailing_slash))
+    if not entries:
+        return "dir", []
+
     target = research_dir.strip("/")
     try:
         from . import memory as memory_mod
-
-        return memory_mod.paths_overlap(cleaned, [target, f"{target}/**"])
     except Exception:
-        for pattern in cleaned:
-            if pattern in ("*", "**") or pattern == target or pattern.startswith(f"{target}/") or target.startswith(f"{pattern}/"):
-                return True
-        return False
+        memory_mod = None
+
+    def _overlaps_target(pattern: str) -> bool:
+        if memory_mod is not None:
+            try:
+                return bool(memory_mod.paths_overlap([pattern], [target, f"{target}/**"]))
+            except Exception:
+                pass
+        return (
+            pattern in ("*", "**")
+            or pattern == target
+            or pattern.startswith(f"{target}/")
+            or target.startswith(f"{pattern}/")
+        )
+
+    matched_files: list[str] = []
+    for pattern, trailing_slash in entries:
+        if not _overlaps_target(pattern):
+            continue
+        if trailing_slash or pattern in ("*", "**") or pattern == target or target.startswith(f"{pattern}/"):
+            return "dir", [pattern]
+        leaf = pattern.rsplit("/", 1)[-1]
+        if any(ch in leaf for ch in "*?[") or not Path(leaf).suffix:
+            return "dir", [pattern]
+        if pattern not in matched_files:
+            matched_files.append(pattern)
+
+    if matched_files:
+        return "files", matched_files
+    return "none", []
+
+
+def _allowed_paths_cover_research_dir(allowed_paths: Sequence[str], research_dir: str) -> bool:
+    mode, _ = _classify_research_write_scope(allowed_paths, research_dir)
+    return mode == "dir"
 
 
 def build_worker_research_persistence_directive(
@@ -3200,7 +3479,8 @@ def build_worker_research_persistence_directive(
             f"`{norm_dir}/`。"
         )
 
-    if _allowed_paths_cover_research_dir(allowed_paths, norm_dir):
+    scope_mode, matched_files = _classify_research_write_scope(allowed_paths, norm_dir)
+    if scope_mode == "dir":
         safe_topic_dir = _clean_single_line(topic_dir, max_len=200).replace("`", "")
         dest_hint = safe_topic_dir or f"{norm_dir}/<YYYY-MM-DD>-<slug>/"
         return (
@@ -3208,6 +3488,26 @@ def build_worker_research_persistence_directive(
             "- 严禁将最终研究报告、架构设计、RFC 或调研结论沉淀在 `.claude/`、`~/.claude/plans/`、宿主 `brain/scratch`、`.gemini/`、`.codex/`、`/tmp`（`$TMPDIR`）或仅留在 `$HFLOW_HOME/runs/<id>/artifacts`。\n"
             f"- 最终 Markdown 研究文档直接写入项目仓库内的 `{dest_hint}`，文中一律使用隐私干净的仓库相对路径（禁止个人家目录路径、内网地址或凭据）。\n"
             "- `hflow note add` 仅用于简短交接摘要（下游仅可见最近 2 条且截断至 280 字符），不要替代完整研究文档。"
+        )
+
+    if scope_mode == "files":
+        allowed_files_desc = "、".join(
+            f"`{_clean_single_line(p, max_len=240).replace('`', '')}`" for p in matched_files
+        )
+        if is_v1:
+            overflow = (
+                "若产生超出上述允许文件范围的新调研文档，请精炼写入最终回复交由外层主控通过 `hflow research promote` 沉淀。"
+            )
+        else:
+            overflow = (
+                "若产生超出上述允许文件范围的新调研文档，请通过 `hflow artifact add --file <path> --kind research` 发布，"
+                "并在 `hflow note add` 留下路径指引，由外层主控通过 `hflow research promote` 沉淀。"
+            )
+        return (
+            f"{WORKER_RESEARCH_PERSISTENCE_HEADER}\n"
+            "- 严禁将最终研究报告、架构设计、RFC 或调研结论沉淀在 `.claude/`、`~/.claude/plans/`、宿主 `brain/scratch`、`.gemini/`、`.codex/`、`/tmp`（`$TMPDIR`）或仅留在 `$HFLOW_HOME/runs/<id>/artifacts`。\n"
+            f"- 当前 `allowed_paths` 仅允许写入精确指定的研究文件路径：{allowed_files_desc}。请仅写入上述允许文件，文中一律使用隐私干净的仓库相对路径，严禁在 `{norm_dir}/` 下的其它路径新建或修改文件。\n"
+            f"- {overflow}"
         )
 
     if is_v1:
@@ -3225,12 +3525,22 @@ def build_worker_research_persistence_directive(
     )
 
 
-def _sanitize_context_field(text: str, *, max_len: int) -> str:
-    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or ""))
+def _sanitize_context_field(text: str, *, max_len: int, selftest_mod: Any = None) -> str:
+    raw = str(text or "")
+    if not raw:
+        return ""
+    if selftest_mod is None:
+        from . import selftest as selftest_mod
+    redacted = selftest_mod.redact_incident_text(raw)
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", redacted)
     cleaned = cleaned.replace("```", "").replace("`", "'").replace("[", "(").replace("]", ")")
     collapsed = " ".join(cleaned.split()).strip()
     if len(collapsed) > max_len:
-        return collapsed[: max_len - 1].rstrip() + "…"
+        collapsed = collapsed[: max_len - 1].rstrip() + "…"
+    if collapsed and selftest_mod.assert_privacy_clean(
+        collapsed, strict=True, allow_test_placeholders=False,
+    ):
+        return ""
     return collapsed
 
 
@@ -3247,6 +3557,10 @@ def format_briefing_research_context(
     env: Mapping[str, str] | None = None,
 ) -> str:
     """Format a bounded, sanitized read-only summary of existing research topics for briefings.
+
+    Derives metadata strictly from sanitized ``SUMMARY.md`` frontmatter / topic directory
+    names (never raw document body excerpts) and scrubs/verifies every rendered field via
+    ``selftest.redact_incident_text`` + ``selftest.assert_privacy_clean``.
 
     Returns ``""`` when disabled via ``HFLOW_RESEARCH_CONTEXT=0`` or policy, for
     ``qa_fix`` / ``mock`` workers, or when 0 eligible topics exist.
@@ -3294,7 +3608,8 @@ def format_briefing_research_context(
         return ""
 
     try:
-        topics, _ = _scan_topics(resolution)
+        # Never extract raw Markdown body excerpts into worker briefings
+        topics, _ = _scan_topics(resolution, include_body_excerpts=False)
     except ResearchError:
         return ""
 
@@ -3304,33 +3619,51 @@ def format_briefing_research_context(
     if not ordered:
         return ""
 
+    from . import selftest as selftest_mod
+
+    safe_rel_dir = _sanitize_context_field(resolution.relative_dir, max_len=160, selftest_mod=selftest_mod)
+    if not safe_rel_dir:
+        return ""
+
     header_lines = [
         RESEARCH_CONTEXT_HEADER,
-        f"目录: `{resolution.relative_dir}/`（只读历史研究索引；如需详情请运行 `hflow research show <topic_id>` 或直接读取对应文件；请以当前代码库现状为准。）",
+        f"目录: `{safe_rel_dir}/`（只读历史研究索引；如需详情请运行 `hflow research show <topic_id>` 或直接读取对应文件；请以当前代码库现状为准。）",
     ]
     base_text = "\n".join(header_lines)
     if len(base_text) >= eff_max_chars:
+        return ""
+    if selftest_mod.assert_privacy_clean(base_text, strict=True, allow_test_placeholders=False):
         return ""
 
     lines = list(header_lines)
     current_len = len(base_text)
     added_topics = 0
     for topic in ordered:
-        tid = _sanitize_context_field(topic.topic_id, max_len=96)
-        tdate = _sanitize_context_field(topic.date or "undated", max_len=16)
-        tstatus = _sanitize_context_field(topic.status, max_len=16)
-        ttitle = _sanitize_context_field(topic.title, max_len=100)
-        tsummary = _sanitize_context_field(topic.summary, max_len=140)
+        tid = _sanitize_context_field(topic.topic_id, max_len=96, selftest_mod=selftest_mod)
+        if not tid:
+            continue
+        tdate = _sanitize_context_field(topic.date or "undated", max_len=16, selftest_mod=selftest_mod) or "undated"
+        tstatus = _sanitize_context_field(topic.status, max_len=16, selftest_mod=selftest_mod) or "active"
+        ttitle = _sanitize_context_field(topic.title, max_len=100, selftest_mod=selftest_mod)
+        tsummary = _sanitize_context_field(topic.summary, max_len=140, selftest_mod=selftest_mod)
         doc_count = len(topic.documents)
-        entry = f"- {tdate} `{tid}` ({tstatus}, {doc_count} docs): {ttitle}"
+        entry = f"- {tdate} `{tid}` ({tstatus}, {doc_count} docs)"
+        if ttitle:
+            entry = f"{entry}: {ttitle}"
         if tsummary:
             entry = f"{entry} — {tsummary}"
+        if selftest_mod.assert_privacy_clean(entry, strict=True, allow_test_placeholders=False):
+            continue
         needed = 1 + len(entry)
         if current_len + needed > eff_max_chars:
             remaining = eff_max_chars - current_len - 1
             if remaining >= 32:
-                lines.append(entry[: remaining - 1].rstrip() + "…")
-                added_topics += 1
+                truncated = entry[: remaining - 1].rstrip() + "…"
+                if not selftest_mod.assert_privacy_clean(
+                    truncated, strict=True, allow_test_placeholders=False,
+                ):
+                    lines.append(truncated)
+                    added_topics += 1
             break
         lines.append(entry)
         current_len += needed
@@ -3338,7 +3671,10 @@ def format_briefing_research_context(
 
     if added_topics == 0:
         return ""
-    return "\n".join(lines)[:eff_max_chars]
+    rendered = "\n".join(lines)[:eff_max_chars]
+    if selftest_mod.assert_privacy_clean(rendered, strict=True, allow_test_placeholders=False):
+        return ""
+    return rendered
 
 
 # ---------------------------------------------------------------------------
@@ -3683,6 +4019,9 @@ def salvage_worktree_research(
             "uris": [],
             "event_id": "",
             "promote_hint": "",
+            "skipped": [],
+            "errors": [],
+            "complete": True,
         }
 
     attempt = ledger.get_attempt(attempt_id) if hasattr(ledger, "get_attempt") else None
@@ -3694,27 +4033,43 @@ def salvage_worktree_research(
 
     verified_rels: list[str] = []
     verified_payloads: list[tuple[str, bytes]] = []
+    skipped: list[str] = []
+    errors: list[str] = []
     total_size = 0
     for rel in rel_files:
         if len(verified_rels) >= MAX_PROMOTE_FILES:
-            break
+            skipped.append(rel)
+            errors.append(f"{rel}: exceeds max salvage file count ({MAX_PROMOTE_FILES})")
+            continue
         parts = tuple(p for p in rel.split("/") if p)
         if attempt_matches_wt:
             try:
                 fd, info = open_regular_contained_nofollow(wt, parts)
                 os.close(fd)
-            except (FileNotFoundError, ResearchPathError):
+            except (FileNotFoundError, ResearchPathError, OSError) as exc:
+                skipped.append(rel)
+                errors.append(f"{rel}: {exc}")
                 continue
-            if info.st_size > MAX_RESEARCH_FILE_BYTES or total_size + info.st_size > MAX_PROMOTE_TOTAL_BYTES:
+            if info.st_size > MAX_RESEARCH_FILE_BYTES:
+                skipped.append(rel)
+                errors.append(f"{rel}: exceeds max file size ({MAX_RESEARCH_FILE_BYTES} bytes)")
+                continue
+            if total_size + info.st_size > MAX_PROMOTE_TOTAL_BYTES:
+                skipped.append(rel)
+                errors.append(f"{rel}: exceeds max total salvage size ({MAX_PROMOTE_TOTAL_BYTES} bytes)")
                 continue
             total_size += info.st_size
             verified_rels.append(rel)
         else:
             try:
                 data = read_regular_contained(wt, parts, max_bytes=MAX_RESEARCH_FILE_BYTES)
-            except (FileNotFoundError, ResearchPathError):
+            except (FileNotFoundError, ResearchPathError, OSError) as exc:
+                skipped.append(rel)
+                errors.append(f"{rel}: {exc}")
                 continue
             if total_size + len(data) > MAX_PROMOTE_TOTAL_BYTES:
+                skipped.append(rel)
+                errors.append(f"{rel}: exceeds max total salvage size ({MAX_PROMOTE_TOTAL_BYTES} bytes)")
                 continue
             total_size += len(data)
             verified_rels.append(rel)
@@ -3729,6 +4084,9 @@ def salvage_worktree_research(
             "uris": [],
             "event_id": "",
             "promote_hint": "",
+            "skipped": skipped,
+            "errors": errors,
+            "complete": False,
         }
 
     mem = memory
@@ -3773,10 +4131,35 @@ def salvage_worktree_research(
             files=publish_files,
             actor="coordinator",
         )
+    except Exception as exc:
+        errors.append(f"publish_artifact failed: {exc}")
+        return {
+            "salvaged": False,
+            "count": 0,
+            "manifest_id": "",
+            "files": [],
+            "uris": [],
+            "event_id": "",
+            "promote_hint": "",
+            "skipped": list(dict.fromkeys([*skipped, *verified_rels])),
+            "errors": errors,
+            "complete": False,
+        }
     finally:
         if staged_dir is not None:
             shutil.rmtree(staged_dir, ignore_errors=True)
 
+    if len(manifest.entries) != len(verified_rels):
+        errors.append(
+            f"Published {len(manifest.entries)} artifact entry(ies) for {len(verified_rels)} verified file(s)"
+        )
+
+    complete = (
+        not skipped
+        and not errors
+        and len(verified_rels) == len(rel_files)
+        and len(manifest.entries) == len(rel_files)
+    )
     promote_hint = f"hflow research promote --from-run {run_id} --topic <slug>"
     event_id = _emit_research_event(
         ledger,
@@ -3788,6 +4171,9 @@ def salvage_worktree_research(
             "manifest_id": manifest.manifest_id,
             "files": verified_rels,
             "uris": [entry.uri for entry in manifest.entries],
+            "skipped": skipped,
+            "errors": errors,
+            "complete": complete,
             "promote_hint": promote_hint,
         },
         task_id=task_id,
@@ -3803,6 +4189,9 @@ def salvage_worktree_research(
         "uris": [entry.uri for entry in manifest.entries],
         "event_id": event_id,
         "promote_hint": promote_hint,
+        "skipped": skipped,
+        "errors": errors,
+        "complete": complete,
     }
 
 
