@@ -272,10 +272,44 @@ def _resolve_workspace_root(repo_path: str | Path) -> Path:
         probe = resolved.parent
     else:
         raise ResearchPathError(f"Repository path must be a directory or file: {repo_path}")
-    top = _run_git(probe, "rev-parse", "--show-toplevel")
-    if top.returncode == 0 and top.stdout.strip():
-        return Path(top.stdout.strip()).resolve()
+    for ancestor in (probe, *probe.parents):
+        if (ancestor / ".git").exists():
+            return ancestor
+    if os.environ.get("GIT_DIR"):
+        top = _run_git(probe, "rev-parse", "--show-toplevel")
+        if top.returncode == 0 and top.stdout.strip():
+            return Path(top.stdout.strip()).resolve()
     return probe
+
+
+def _resolve_canonical_repo_root_fast(workspace_root: Path) -> Path:
+    """Resolve canonical repository root for normal repos & linked worktrees without spawning git."""
+    dot_git = workspace_root / ".git"
+    if dot_git.is_file():
+        try:
+            first_line = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+        except (OSError, IndexError):
+            return workspace_root
+        if first_line.lower().startswith("gitdir:"):
+            raw_gitdir = first_line.split(":", 1)[1].strip()
+            gitdir = Path(raw_gitdir)
+            if not gitdir.is_absolute():
+                gitdir = (workspace_root / gitdir).resolve()
+            else:
+                gitdir = gitdir.resolve()
+            commondir_file = gitdir / "commondir"
+            common = gitdir
+            if commondir_file.is_file():
+                try:
+                    rel_common = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                    if rel_common:
+                        common = (gitdir / rel_common).resolve()
+                except OSError:
+                    pass
+            elif gitdir.parent.name == "worktrees":
+                common = gitdir.parent.parent.resolve()
+            return common.parent if common.name == ".git" else common
+    return workspace_root
 
 
 # ---------------------------------------------------------------------------
@@ -847,11 +881,10 @@ def resolve_research_root(
     7. ``default`` (``docs/research``)
     """
     workspace_root = _resolve_workspace_root(repo_path)
-    identity = resolve_repo_identity(workspace_root)
-    canonical_repo_root = Path(identity.canonical_root).resolve()
     environ = os.environ if env is None else env
     eff_home = _effective_home(home, environ)
     warnings: list[str] = []
+    canonical_repo_root = _resolve_canonical_repo_root_fast(workspace_root)
 
     # Layer 7: Built-in default
     relative_dir = DEFAULT_RESEARCH_DIR
@@ -886,7 +919,9 @@ def resolve_research_root(
 
     # Layer 5: Local repo rule pack ($HFLOW_HOME/rules/<pack>/rule.json)
     try:
-        _, matched_packs = match_rule_packs(workspace_root, home=eff_home)
+        matched_ident, matched_packs = match_rule_packs(workspace_root, home=eff_home)
+        if matched_packs:
+            canonical_repo_root = Path(matched_ident.canonical_root).resolve()
     except ValueError as exc:
         if strict_config:
             raise ResearchConfigError(f"Failed loading repo rule packs: {exc}") from exc

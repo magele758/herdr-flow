@@ -345,9 +345,10 @@ class CliEvolveLoopTests(unittest.TestCase):
         top_cmds = []
         for action in parser._subparsers._group_actions:
             top_cmds.extend(action.choices)
-        self.assertEqual(len(top_cmds), 43)
+        self.assertEqual(len(top_cmds), 44)
         self.assertIn("evolve", top_cmds)
         self.assertIn("sound", top_cmds)
+        self.assertIn("research", top_cmds)
         self.assertNotIn("snooze", top_cmds)
 
     def test_dismiss_incident_plan_does_not_mutate_and_human_outputs_are_truthful(self):

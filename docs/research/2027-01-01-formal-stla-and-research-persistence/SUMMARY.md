@@ -3,9 +3,9 @@ schema_version: 1
 topic_id: "2027-01-01-formal-stla-and-research-persistence"
 title: "sTLA+ Formal Verification & Project-Scoped Research Persistence"
 date: "2027-01-01"
-status: "active"
+status: "completed"
 tags: ["formal-verification", "stla", "tlc", "research-persistence", "architecture", "herdr-flow"]
-run_ids: ["run-df8d4d71a4be"]
+run_ids: ["run-df8d4d71a4be", "run-1800b3c7afb1", "run-77fcec8815bb"]
 base_sha: "30473418fea44dfd02b17c93d3723329b3e00dd6"
 formation: "decompose"
 documents: ["01-formal-delivery-guardrails.md", "02-formal-dag-speculative-repair.md", "03-formal-gc-watchdog-and-compute.md", "04-formal-harness-ci-and-skill.md", "05-project-research-architecture.md", "06-skill-rules-readme-impact.md"]
