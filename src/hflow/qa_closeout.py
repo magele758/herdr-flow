@@ -1716,6 +1716,21 @@ def run_closeout(
                 if command("git", "cat-file", "-e", f"{cand_base}^{{commit}}", cwd=work).returncode == 0:
                     diff_base = cand_base
 
+        try:
+            rule_report = repo_rules.evaluate_repo_rules(
+                repo, stage="closeout", work_dir=work, target_sha=head, base_sha=target_sha,
+                apply=apply, run_id=announcement_run_id, repo_hint=repo,
+            )
+        except ValueError as exc:
+            raise RuntimeError(f"Repository rules: {exc}") from exc
+        gate = _coerce_ui_gate(ui_gate)
+        if _ui_gate_open(gate):
+            result.ui_verify = gate
+        if apply and (rule_report.blocked or not rule_report.passed):
+            raise RuntimeError(rule_report.summary or "Blocked by repository rules")
+        if apply and _ui_gate_open(gate) and gate.get("blocked") is True:
+            raise RuntimeError(str(gate.get("reason") or "").strip() or "UI verification blocked closeout")
+
         if apply and auto_index and research_dir:
             generated = _sync_research_index(
                 work, spec, research_dir, dirty, base=diff_base,
@@ -1734,6 +1749,7 @@ def run_closeout(
                 for entry in status.split("\0"):
                     if entry[3:] == generated:
                         dirty[generated] = entry[:2]
+
         try:
             research_audit = research.audit_run_research(
                 repo, ledger=eff_ledger, run_id=announcement_run_id, work_dir=work,
@@ -1747,21 +1763,6 @@ def run_closeout(
                 record_research_note(f"Unpromoted research artifact: {uri}")
         except Exception as exc:
             record_research_note(f"Research audit: {exc}")
-
-        try:
-            rule_report = repo_rules.evaluate_repo_rules(
-                repo, stage="closeout", work_dir=work, target_sha=head, base_sha=target_sha,
-                apply=apply, run_id=announcement_run_id, repo_hint=repo,
-            )
-        except ValueError as exc:
-            raise RuntimeError(f"Repository rules: {exc}") from exc
-        gate = _coerce_ui_gate(ui_gate)
-        if _ui_gate_open(gate):
-            result.ui_verify = gate
-        if apply and (rule_report.blocked or not rule_report.passed):
-            raise RuntimeError(rule_report.summary or "Blocked by repository rules")
-        if apply and _ui_gate_open(gate) and gate.get("blocked") is True:
-            raise RuntimeError(str(gate.get("reason") or "").strip() or "UI verification blocked closeout")
 
         if not apply:
             if rule_report.matched_packs:

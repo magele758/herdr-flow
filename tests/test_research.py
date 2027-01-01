@@ -2010,22 +2010,22 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         self.assertTrue(wt_gc.is_dir())
         self.assertTrue(any("unpromoted_research" in err for err in report.errors))
 
-        # P0 #2 + P1 #8: Configured research root starting with Git pathspec magic ':(literal)docs/research'
-        # exercises BOTH ignored-file status discovery and committed-file diff discovery.
+        # P0 #2 + P0 #5 + P1 #8: Configured research root starting with Git pathspec magic
+        # ':(literal)docs/research' exercises BOTH ignored-directory record + walk AND committed-file diff.
         magic_root = ":(literal)docs/research"
-        self.write(self.repo / ".gitignore", f"/.hflow/\n/{magic_root}/2027-01-01-magic/ignored.md\n")
+        self.write(self.repo / ".gitignore", f"/.hflow/\n/{magic_root}/2027-01-01-ignored-dir/\n")
         self.git("add", ".gitignore")
-        self.git("commit", "-qm", "Ignore literal-magic research file")
+        self.git("commit", "-qm", "Ignore literal-magic research directory")
         magic_base = self.git("rev-parse", "HEAD")
         wt_magic = self._branch_worktree("hf-magic-pathspec")
         self.write(wt_magic / ".hflow/research.json", json.dumps({"rootDir": magic_root}) + "\n")
-        magic_committed = self.write(wt_magic / magic_root / "2027-01-01-magic/committed.md", "# Magic Committed\n")
-        self.git("--literal-pathspecs", "add", "--", f"{magic_root}/2027-01-01-magic/committed.md", cwd=wt_magic)
+        magic_committed = self.write(wt_magic / magic_root / "2027-01-01-committed/committed.md", "# Magic Committed\n")
+        self.git("--literal-pathspecs", "add", "--", f"{magic_root}/2027-01-01-committed/committed.md", cwd=wt_magic)
         self.git("commit", "-qm", "Commit under literal-magic research root", cwd=wt_magic)
-        magic_file = self.write(wt_magic / magic_root / "2027-01-01-magic/ignored.md", "# Magic Ignored\n")
+        magic_file = self.write(wt_magic / magic_root / "2027-01-01-ignored-dir/report.md", "# Magic Ignored Dir\n")
         disc_magic = research.discover_worktree_research(wt_magic, research_dir=magic_root, base_sha=magic_base)
-        self.assertIn(f"{magic_root}/2027-01-01-magic/ignored.md", disc_magic["ignored"])
-        self.assertIn(f"{magic_root}/2027-01-01-magic/committed.md", disc_magic["committed_new"])
+        self.assertIn(f"{magic_root}/2027-01-01-ignored-dir/report.md", disc_magic["ignored"])
+        self.assertIn(f"{magic_root}/2027-01-01-committed/committed.md", disc_magic["committed_new"])
         self.assertTrue(magic_committed.is_file())
         magic_plans = worktree_gc.plan_run_git_gc(
             self.repo,
@@ -2392,3 +2392,155 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                 "docs/research/2027-01-01-from-committed-wt/02-finding.md",
             ],
         )
+
+    def test_vrd_5330_three_way_case_alias_lock_enospc_bom_fm_only_dedupe_and_closeout_gate_order(self):
+        import errno as _errno
+        from hflow import v1_driver
+
+        # P0 #1 + P1 #6: Three-way case-alias discovery (config 'docs/research', on-disk 'Docs/Research',
+        # Git-tracked 'DOCS/RESEARCH') and ignored ancestor deduplication on case-insensitive FS.
+        self.write(self.repo / ".gitignore", "/Docs/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "Ignore /Docs/ ancestor")
+        anc_base = self.git("rev-parse", "HEAD")
+
+        wt_tri = self._branch_worktree("hf-tri-case-alias")
+        for idx in range(1, 5):
+            self.write(wt_tri / f"Docs/Research/2027-01-01-anc/f{idx}.md", f"# Ignored {idx}\n")
+        is_ci_fs = (wt_tri / "docs/research/2027-01-01-anc/f1.md").exists()
+        if is_ci_fs:
+            # P1 #6: 4 physical files under ignored /Docs/ ancestor must yield exactly 4 paths (never 8)
+            disc_anc = research.discover_worktree_research(
+                wt_tri, research_dir="docs/research", base_sha=anc_base,
+            )
+            self.assertEqual(len(disc_anc["ignored"]), 4, disc_anc["ignored"])
+            self.assertEqual(len(disc_anc["all_files"]), 4, disc_anc["all_files"])
+
+            # P0 #1: Commit a file tracked under a THIRD spelling 'DOCS/RESEARCH/...' while
+            # on-disk directory is 'Docs/Research' and configured root is 'docs/research'
+            wt_3way = self._branch_worktree("hf-3way-tracked")
+            self.write(wt_3way / "DOCS/RESEARCH/2027-01-01-three/report.md", "# Three-Way Tracked\n")
+            self.git("add", "-f", "DOCS/RESEARCH/2027-01-01-three/report.md", cwd=wt_3way)
+            self.git("commit", "-qm", "Commit uppercase tracked research", cwd=wt_3way)
+            # Rename on-disk directory casing to a second spelling ('Docs/Research') on APFS
+            os.rename(wt_3way / "DOCS", wt_3way / "_tmp_docs")
+            os.rename(wt_3way / "_tmp_docs", wt_3way / "Docs")
+            os.rename(wt_3way / "Docs/RESEARCH", wt_3way / "Docs/_tmp_res")
+            os.rename(wt_3way / "Docs/_tmp_res", wt_3way / "Docs/Research")
+            disc_3way = research.discover_worktree_research(
+                wt_3way, research_dir="docs/research", base_sha=anc_base,
+            )
+            self.assertEqual(len(disc_3way["committed_new"]), 1, disc_3way)
+            self.assertTrue(
+                v1_driver._worktree_unmerged_research_reason(wt_3way, str(self.repo), "hf-3way-tracked", anc_base),
+            )
+
+        # P0 #2: Lock path is TMPDIR-independent (inside .git), APFS-alias-invariant, and fails closed on OSError
+        lock_a = research._resolve_repo_lock_path(self.repo, self.home)
+        with patch.dict(os.environ, {"TMPDIR": str(self.root / "other-tmp")}):
+            lock_b = research._resolve_repo_lock_path(self.repo, self.home)
+        self.assertEqual(lock_a, lock_b)
+        self.assertIn(".git", str(lock_a))
+        lock_src = self.write(self.root / "lockfail/01.md", "# Lock Fail\n")
+        with patch.object(research, "_resolve_repo_lock_path", side_effect=OSError("lock dir unwritable")):
+            with self.assertRaisesRegex(research.ResearchError, "lock"):
+                research.promote_research(
+                    self.repo, topic_ref="lock-fail-topic", create_topic=True, date="2027-01-01",
+                    from_paths=[lock_src], on_conflict="fail",
+                )
+
+        # P0 #3: Exclusive-write O_EXCL fallback must unlink partial file on ENOSPC so retries succeed cleanly
+        research.init_topic(self.repo, slug="enospc-topic", date="2027-01-01", title="ENOSPC Topic")
+        enospc_src = self.write(self.root / "enospc/payload.md", "# Full Payload\n" + ("x" * 200) + "\n")
+        real_write = os.write
+        write_calls = {"n": 0}
+
+        def enospc_on_second_write(fd, buf):
+            # First write goes to staging temp file; fault-inject on fallback O_EXCL write
+            write_calls["n"] += 1
+            if write_calls["n"] == 2:
+                partial = bytes(buf)[:10]
+                real_write(fd, partial)
+                raise OSError(_errno.ENOSPC, "No space left on device")
+            return real_write(fd, buf)
+
+        with (
+            patch.object(os, "link", side_effect=OSError(_errno.EPERM, "hard links unsupported")),
+            patch.object(os, "write", side_effect=enospc_on_second_write),
+        ):
+            with self.assertRaises(OSError):
+                research.promote_research(
+                    self.repo, topic_ref="enospc-topic", from_paths=[enospc_src], on_conflict="fail",
+                )
+        dest_after_enospc = self.repo / "docs/research/2027-01-01-enospc-topic/payload.md"
+        self.assertFalse(dest_after_enospc.exists(), "Truncated destination must be unlinked on ENOSPC")
+        retry_after_enospc = research.promote_research(
+            self.repo, topic_ref="enospc-topic", from_paths=[enospc_src], on_conflict="fail",
+        )
+        self.assertEqual(retry_after_enospc["items"][0]["status"], "created")
+        self.assertEqual(dest_after_enospc.read_bytes(), enospc_src.read_bytes())
+
+        # P0 #4: BOM-prefixed lowercase summary.md AND frontmatter-only summary.md retry idempotently
+        bom_src = self.root / "bom_case/summary.md"
+        bom_src.parent.mkdir(parents=True, exist_ok=True)
+        bom_src.write_bytes(b"\xef\xbb\xbf# BOM Summary\r\n\r\nPreserved body.\r\n")
+        r_bom_1 = research.promote_research(
+            self.repo, topic_ref="bom-retry", create_topic=True, date="2027-01-01",
+            from_paths=[bom_src], on_conflict="fail",
+        )
+        self.assertEqual(r_bom_1["items"][0]["status"], "created")
+        r_bom_2 = research.promote_research(
+            self.repo, topic_ref="bom-retry", create_topic=True, date="2027-01-01",
+            from_paths=[bom_src], on_conflict="fail",
+        )
+        self.assertEqual(r_bom_2["items"][0]["status"], "unchanged")
+
+        fm_only_src = self.root / "fm_only_case/summary.md"
+        fm_only_src.parent.mkdir(parents=True, exist_ok=True)
+        fm_only_src.write_bytes(b"---\ntitle: Frontmatter Only Study\ntags: [formal, audit]\n---\n")
+        r_fmo_1 = research.promote_research(
+            self.repo, topic_ref="fm-only-retry", create_topic=True, date="2027-01-01",
+            from_paths=[fm_only_src], on_conflict="fail",
+        )
+        self.assertEqual(r_fmo_1["items"][0]["status"], "created")
+        r_fmo_2 = research.promote_research(
+            self.repo, topic_ref="fm-only-retry", create_topic=True, date="2027-01-01",
+            from_paths=[fm_only_src], on_conflict="fail",
+        )
+        self.assertEqual(r_fmo_2["items"][0]["status"], "unchanged")
+
+        # P1 #7: Closeout denied by UI gate must NOT write INDEX.md or emit research.indexed
+        wt_gate = self._branch_worktree("hf-gate-blocks-index")
+        self.write(
+            wt_gate / "docs/research/2027-01-01-gated/SUMMARY.md",
+            "---\ntopic_id: 2027-01-01-gated\ntitle: Gated Study\ndate: 2027-01-01\nstatus: active\n---\n# Gated\n",
+        )
+        self.git("add", "-f", "docs/research/2027-01-01-gated/SUMMARY.md", cwd=wt_gate)
+        self.git("commit", "-qm", "Add gated research doc", cwd=wt_gate)
+        index_on_wt = wt_gate / "docs/research/INDEX.md"
+        if index_on_wt.exists():
+            index_on_wt.unlink()
+        gate_run_id = self.record_run("run-gate-blocks-index")["run_id"]
+        gate_spec = ExecutionSpec(
+            self.spec.task_id, self.spec.project, str(self.repo), "Gate blocks index", "Check gate order",
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=False),
+            target_branch="main",
+        )
+        res_denied = run_closeout(
+            gate_spec,
+            repo_path=str(self.repo),
+            work_dir=str(wt_gate),
+            work_branch="hf-gate-blocks-index",
+            target_branch="main",
+            apply=True,
+            allowed_paths=["docs/research/2027-01-01-gated/SUMMARY.md"],
+            ui_gate={"state": "fail", "blocked": True, "reason": "ui gate blocked"},
+            run_id=gate_run_id,
+            ledger=self.ledger,
+        )
+        self.assertFalse(res_denied.ok)
+        self.assertFalse(index_on_wt.exists(), "Denied closeout must not leave generated INDEX.md on disk")
+        indexed_events = [
+            ev for ev in self.ledger.list_events(gate_run_id) if ev.type == "research.indexed"
+        ]
+        self.assertEqual(indexed_events, [])

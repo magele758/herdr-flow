@@ -651,13 +651,50 @@ def read_regular_contained(
 
 
 _REPO_LOCKS_GUARD = threading.Lock()
-_REPO_LOCKS: dict[str, threading.Lock] = {}
+_REPO_LOCKS: dict[tuple[int, int] | str, threading.Lock] = {}
+
+
+def _resolve_repo_lock_path(workspace_root: Path, eff_home: Path | None) -> Path:
+    """Resolve a TMPDIR-independent, APFS-alias-invariant lockfile path for ``workspace_root``."""
+    git_dir_res = _run_git(workspace_root, "rev-parse", "--absolute-git-dir")
+    if git_dir_res.returncode == 0 and git_dir_res.stdout.strip():
+        git_dir = Path(git_dir_res.stdout.strip())
+        if git_dir.is_dir() and not git_dir.is_symlink():
+            return git_dir / "hflow-research.lock"
+    try:
+        st = os.stat(workspace_root)
+        tag = f"{st.st_dev}-{st.st_ino}"
+    except OSError:
+        tag = hashlib.sha256(
+            str(workspace_root.expanduser().resolve()).casefold().encode("utf-8", errors="surrogateescape")
+        ).hexdigest()[:24]
+    base_dir = (Path(eff_home).expanduser().resolve() / "locks") if eff_home is not None else (
+        Path.home() / ".herdr" / "hflow" / "locks"
+    )
+    base_dir.mkdir(parents=True, exist_ok=True)
+    return base_dir / f"research-{tag}.lock"
 
 
 @contextmanager
-def _research_repo_lock(workspace_root: Path) -> Iterator[None]:
-    """Serialize concurrent research promotions on the same repo across threads and processes."""
-    key = str(workspace_root.expanduser().resolve())
+def _research_repo_lock(
+    workspace_root: Path,
+    *,
+    eff_home: Path | None = None,
+    acquire_file_lock: bool = True,
+) -> Iterator[None]:
+    """Serialize concurrent research promotions on the same repo across threads and processes.
+
+    Keys the in-process lock by canonical ``(st_dev, st_ino)`` so APFS case aliases
+    contend on the same lock, places the flock file inside the repository's Git dir
+    (independent of ``$TMPDIR``), and fails closed if ``acquire_file_lock=True`` and
+    the file lock cannot be acquired.
+    """
+    resolved_root = workspace_root.expanduser().resolve()
+    try:
+        st = os.stat(resolved_root)
+        key: tuple[int, int] | str = (st.st_dev, st.st_ino)
+    except OSError:
+        key = str(resolved_root).casefold()
     with _REPO_LOCKS_GUARD:
         tlock = _REPO_LOCKS.get(key)
         if tlock is None:
@@ -665,19 +702,18 @@ def _research_repo_lock(workspace_root: Path) -> Iterator[None]:
             _REPO_LOCKS[key] = tlock
     with tlock:
         lock_fd: int | None = None
-        if fcntl is not None:
-            digest = hashlib.sha256(key.encode("utf-8", errors="surrogateescape")).hexdigest()[:24]
-            lock_path = Path(tempfile.gettempdir()) / f"hflow-research-{digest}.lock"
+        if acquire_file_lock and fcntl is not None:
             try:
-                lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                lock_path = _resolve_repo_lock_path(resolved_root, eff_home)
+                lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
                 fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            except OSError:
+            except OSError as exc:
                 if lock_fd is not None:
                     try:
                         os.close(lock_fd)
                     except OSError:
                         pass
-                    lock_fd = None
+                raise ResearchError(f"Unable to acquire research promotion lock: {exc}") from exc
         try:
             yield
         finally:
@@ -785,6 +821,7 @@ def atomic_write_contained(
                         raise ResearchConflictError(
                             f"Destination file was created concurrently: {'/'.join(parts)}"
                         ) from fexc
+                    completed = False
                     try:
                         view = memoryview(payload)
                         written = 0
@@ -792,8 +829,14 @@ def atomic_write_contained(
                             written += os.write(excl_fd, view[written:])
                         os.fchmod(excl_fd, 0o644)
                         os.fsync(excl_fd)
+                        completed = True
                     finally:
                         os.close(excl_fd)
+                        if not completed:
+                            try:
+                                os.unlink(leaf, dir_fd=dir_fd)
+                            except OSError:
+                                pass
             else:
                 os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 tmp_name = None
@@ -3362,7 +3405,7 @@ def promote_research(
         )
 
     # Phase 2 & 3: Serialize planning, conflict checks, atomic writes, and index sync per repo
-    with _research_repo_lock(resolution.workspace_root):
+    with _research_repo_lock(resolution.workspace_root, eff_home=eff_home, acquire_file_lock=not dry_run):
         if not dry_run:
             # Refresh topic list under the repo lock so concurrent topic creations are visible.
             topics, _ = _scan_topics(resolution)
@@ -3480,7 +3523,7 @@ def _execute_promote_phases_2_and_3(
     })
 
     def _norm_summary_body(text: str) -> str:
-        return text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+        return text.replace("\r\n", "\n").replace("\r", "\n").strip("\n").lstrip("\ufeff").strip("\n")
 
     def _summary_matches_promoted_disk(existing_raw: bytes | None, cand_raw: bytes) -> bool:
         if existing_raw is None:
@@ -3492,11 +3535,29 @@ def _execute_promote_phases_2_and_3(
             return False
         disk_fm, disk_body = parse_frontmatter(disk_text)
         cand_fm, cand_body = parse_frontmatter(cand_text)
-        if not disk_fm or not cand_body.strip():
-            return False
-        if _norm_summary_body(disk_body) != _norm_summary_body(cand_body):
+        if not disk_fm:
             return False
         if set(disk_fm.keys()) - _auto_summary_fm_keys - set(cand_fm.keys()):
+            return False
+        cand_body_norm = _norm_summary_body(cand_body)
+        disk_body_norm = _norm_summary_body(disk_body)
+        if cand_body_norm:
+            if disk_body_norm != cand_body_norm:
+                return False
+        elif cand_fm:
+            expected_title = _clean_single_line(
+                title
+                or _scalar_str(cand_fm.get("title"))
+                or (existing_topic.title if existing_topic else topic_slug.replace("-", " ").title()),
+                max_len=160,
+            )
+            expected_stub = _norm_summary_body(
+                f"# {expected_title}\n\n"
+                "<!-- Summarize key findings, decisions, and references here. -->"
+            )
+            if disk_body_norm != expected_stub:
+                return False
+        else:
             return False
         if cand_fm:
             for key, val in cand_fm.items():
@@ -3679,7 +3740,8 @@ def _execute_promote_phases_2_and_3(
         )
         if meta_changed:
             updated_fm["updated_at"] = utc_now_iso()
-        summary_body = body.replace("\r\n", "\n").replace("\r", "\n").lstrip("\n") if body.strip() else (
+        cleaned_body = body.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").lstrip("\n")
+        summary_body = cleaned_body if cleaned_body.strip() else (
             f"# {topic_title_str}\n\n"
             "<!-- Summarize key findings, decisions, and references here. -->\n"
         )
@@ -4359,6 +4421,56 @@ def _resolve_ondisk_dir_casing_nofollow(root_resolved: Path, parts: tuple[str, .
     return tuple(actual)
 
 
+def _worktree_is_case_insensitive(wt: Path) -> bool:
+    """Return True when ``wt`` resides on a case-insensitive filesystem (e.g. APFS/HFS+)."""
+    cfg = _run_git(wt, "config", "--bool", "--get", "core.ignorecase")
+    if cfg.returncode == 0 and cfg.stdout.strip().lower() == "true":
+        return True
+    try:
+        wt_st = os.stat(wt)
+        for entry in os.scandir(wt):
+            flipped = entry.name.swapcase()
+            if flipped == entry.name:
+                continue
+            try:
+                est = os.lstat(entry.path)
+                fst = os.lstat(wt / flipped)
+                if (est.st_dev, est.st_ino) == (fst.st_dev, fst.st_ino):
+                    return True
+            except OSError:
+                continue
+            break
+    except OSError:
+        pass
+    return False
+
+
+def _dedupe_worktree_rel_paths(wt: Path, rel_paths: list[str], *, preferred_prefix: str = "") -> list[str]:
+    """Deduplicate paths pointing to the same physical inode on case-insensitive volumes."""
+    unique_sorted = sorted(set(rel_paths))
+    if len(unique_sorted) <= 1:
+        return unique_sorted
+    # Prefer canonical on-disk spelling first when two aliases refer to the same physical inode.
+    ordered = sorted(
+        unique_sorted,
+        key=lambda p: (0 if (preferred_prefix and p.startswith(preferred_prefix)) else 1, p),
+    )
+    out: list[str] = []
+    seen_inodes: set[tuple[int, int]] = set()
+    for rel in ordered:
+        try:
+            st = os.lstat(wt.joinpath(*rel.split("/")))
+            inode_key = (st.st_dev, st.st_ino)
+        except OSError:
+            out.append(rel)
+            continue
+        if inode_key in seen_inodes:
+            continue
+        seen_inodes.add(inode_key)
+        out.append(rel)
+    return sorted(out)
+
+
 def discover_worktree_research(
     worktree_path: str | Path,
     *,
@@ -4401,7 +4513,59 @@ def discover_worktree_research(
     verify_contained_dir_nofollow(wt, rel_dir_parts)
     ondisk_parts = _resolve_ondisk_dir_casing_nofollow(wt, rel_dir_parts)
     ondisk_rel_dir = "/".join(ondisk_parts)
-    query_dirs = list(dict.fromkeys([rel_dir, ondisk_rel_dir]))
+    ondisk_prefix = f"{ondisk_rel_dir}/"
+
+    # Resolve canonical inode of the on-disk research directory (when it exists) so we can
+    # match any third Git-tracked spelling (e.g. DOCS/RESEARCH vs Docs/Research vs docs/research)
+    # on case-insensitive volumes without ever aliasing distinct directories on case-sensitive FS.
+    ondisk_dir_inode: tuple[int, int] | None = None
+    try:
+        st_root = os.lstat(wt.joinpath(*ondisk_parts))
+        if stat.S_ISDIR(st_root.st_mode):
+            ondisk_dir_inode = (st_root.st_dev, st_root.st_ino)
+    except OSError:
+        ondisk_dir_inode = None
+
+    rel_dir_cf = rel_dir.casefold()
+    n_parts = len(rel_dir_parts)
+    ci_fs: bool | None = None
+
+    def _is_alias_dir_prefix(cand_dir: str) -> bool:
+        nonlocal ci_fs
+        if cand_dir == rel_dir or cand_dir == ondisk_rel_dir:
+            return True
+        if cand_dir.casefold() != rel_dir_cf:
+            return False
+        if ondisk_dir_inode is not None:
+            try:
+                cst = os.lstat(wt.joinpath(*cand_dir.split("/")))
+                return stat.S_ISDIR(cst.st_mode) and (cst.st_dev, cst.st_ino) == ondisk_dir_inode
+            except OSError:
+                return False
+        if ci_fs is None:
+            ci_fs = _worktree_is_case_insensitive(wt)
+        return ci_fs
+
+    query_dirs: list[str] = list(dict.fromkeys([ondisk_rel_dir, rel_dir]))
+
+    # Discover any distinct Git-tracked index spellings that alias the same research root inode.
+    ls_res = _run_git(wt, "ls-files", "-z")
+    if ls_res.returncode == 0 and ls_res.stdout:
+        seen_prefixes: set[str] = set(query_dirs)
+        for item in ls_res.stdout.split("\0"):
+            rel_item = item.lstrip("/")
+            if not rel_item:
+                continue
+            segs = rel_item.split("/")
+            if len(segs) <= n_parts:
+                continue
+            cand_dir = "/".join(segs[:n_parts])
+            if cand_dir in seen_prefixes:
+                continue
+            if _is_alias_dir_prefix(cand_dir):
+                seen_prefixes.add(cand_dir)
+                query_dirs.append(cand_dir)
+
     match_dirs = set(query_dirs)
     match_prefixes = tuple(f"{d}/" for d in query_dirs)
 
@@ -4427,6 +4591,7 @@ def discover_worktree_research(
         *query_dirs,
     )
     if status_res.returncode == 0:
+        walked_ondisk_root = False
         for entry in status_res.stdout.split("\0"):
             if len(entry) < 4:
                 continue
@@ -4444,16 +4609,16 @@ def discover_worktree_research(
                             pass
                     else:
                         # An ancestor directory of the research root is ignored (e.g. '/Docs/').
-                        # Walk only the research root itself rather than unrelated siblings.
+                        # Walk only the single canonical on-disk research root once so case aliases
+                        # never duplicate physical files.
                         anc_prefix = f"{stripped}/"
-                        for target_dir in query_dirs:
-                            if target_dir.startswith(anc_prefix):
-                                dir_parts = tuple(p for p in target_dir.split("/") if p)
-                                try:
-                                    for sub in _walk_contained_rel_files_nofollow(wt, dir_parts, skip_hidden=False):
-                                        ignored.append(f"{target_dir}/{sub}")
-                                except ResearchPathError:
-                                    pass
+                        if not walked_ondisk_root and any(d.startswith(anc_prefix) for d in query_dirs):
+                            walked_ondisk_root = True
+                            try:
+                                for sub in _walk_contained_rel_files_nofollow(wt, ondisk_parts, skip_hidden=False):
+                                    ignored.append(f"{ondisk_rel_dir}/{sub}")
+                            except ResearchPathError:
+                                pass
                 continue
             if not _under_research_root(rel):
                 continue
@@ -4469,28 +4634,38 @@ def discover_worktree_research(
 
     clean_base = base_sha.strip()
     if clean_base and not clean_base.startswith("-"):
+        # Query without pathspec filtering and match in Python against literal & inode-verified
+        # case-alias prefixes so committed files whose tracked spelling differs from both
+        # configured and on-disk spellings on APFS are never missed.
         diff_res = _run_git(
             wt,
-            "--literal-pathspecs",
             "diff",
             "--name-only",
             "-z",
             "--diff-filter=ACMR",
             f"{clean_base}..HEAD",
-            "--",
-            *query_dirs,
         )
         if diff_res.returncode == 0 and diff_res.stdout:
             for item in diff_res.stdout.split("\0"):
                 rel = item.lstrip("/")
-                if rel and any(rel.startswith(p) for p in match_prefixes):
+                if not rel:
+                    continue
+                if any(rel.startswith(p) for p in match_prefixes):
+                    committed_new.append(rel)
+                    continue
+                segs = rel.split("/")
+                if len(segs) > n_parts and _is_alias_dir_prefix("/".join(segs[:n_parts])):
                     committed_new.append(rel)
 
-    committed_new = sorted(set(committed_new))
-    dirty_tracked = sorted(set(dirty_tracked))
-    untracked = sorted(set(untracked))
-    ignored = sorted(set(ignored))
-    all_files = sorted(set(committed_new) | set(dirty_tracked) | set(untracked) | set(ignored))
+    committed_new = _dedupe_worktree_rel_paths(wt, committed_new, preferred_prefix=ondisk_prefix)
+    dirty_tracked = _dedupe_worktree_rel_paths(wt, dirty_tracked, preferred_prefix=ondisk_prefix)
+    untracked = _dedupe_worktree_rel_paths(wt, untracked, preferred_prefix=ondisk_prefix)
+    ignored = _dedupe_worktree_rel_paths(wt, ignored, preferred_prefix=ondisk_prefix)
+    all_files = _dedupe_worktree_rel_paths(
+        wt,
+        [*committed_new, *dirty_tracked, *untracked, *ignored],
+        preferred_prefix=ondisk_prefix,
+    )
 
     return {
         "worktree_path": str(wt),

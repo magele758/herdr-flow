@@ -184,6 +184,26 @@ class ReadmeSyncTests(unittest.TestCase):
                     implemented_flags,
                     f"{filename} set-research flags must match parser exactly",
                 )
+                research_rows = re.findall(
+                    r"^\|[^|\n]*\|\s*`hflow research`\s*\|([^|\n]+)\|$",
+                    ref_section,
+                    re.MULTILINE,
+                )
+                self.assertEqual(len(research_rows), 1, f"{filename} needs one Reference row for hflow research")
+                research_subparsers = self._cli_choices(self._cli_choices(cli.build_parser())["research"])
+                expected_research_flags = sorted({
+                    opt
+                    for subp in research_subparsers.values()
+                    for action in subp._actions
+                    for opt in action.option_strings
+                    if opt.startswith("--") and opt != "--help"
+                })
+                documented_research_flags = sorted(set(re.findall(r"`(--[a-z][a-z0-9-]*)`", research_rows[0])))
+                self.assertCountEqual(
+                    documented_research_flags,
+                    expected_research_flags,
+                    f"{filename} hflow research flags must match parser exactly",
+                )
                 env_section = self._details(filename, env_summary)
                 for variable in (contracts.ENV_HFLOW_RESEARCH_DIR, contracts.ENV_HFLOW_RESEARCH_CONTEXT):
                     self.assertRegex(
