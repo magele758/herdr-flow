@@ -4760,6 +4760,77 @@ class DeliveryQaVerdictReuseTests(unittest.TestCase):
                     f"Expected _gate_strictly_passed({gate_name!r}, {payload!r}) to be False",
                 )
 
+    def test_posix_backslash_hflow_filename_not_ignored_and_cr_lf_preserved(self) -> None:
+        # P0 #4: POSIX filename '.hflow\\notes.txt' must not be excluded as '.hflow/' in
+        # porcelain parsing, Release Judge diff context, or QA-verdict reuse checks.
+        bs_name = ".hflow\\notes.txt"
+        self.assertEqual(
+            delivery._parse_porcelain_v1(f"?? {bs_name}\0"),
+            {bs_name: "??"},
+        )
+        self.assertEqual(
+            delivery._parse_porcelain_v1('?? ".hflow\\\\notes.txt"\n'),
+            {bs_name: "??"},
+        )
+        self.assertEqual(delivery._parse_porcelain_v1("?? .hflow/internal.json\0"), {})
+
+        if os.sep == "/":
+            with tempfile.TemporaryDirectory() as tmp:
+                ctx = self._setup_clean_run(
+                    tmp,
+                    target="local_commit",
+                    attempts=[{"runner": "codex", "role": "worker", "model_family": "openai"}],
+                )
+                (ctx["work"] / bs_name).write_text("unreviewed backslash file\n", encoding="utf-8")
+
+                # Release Judge diff context must report the untracked POSIX backslash file.
+                _diff_stat, _excerpt, _full_diff, dirty_files = delivery._collect_diff_context(
+                    str(ctx["work"]), "main",
+                )
+                self.assertIn(bs_name, dirty_files)
+
+                # QA-verdict reuse must fail closed when '.hflow\\notes.txt' is dirty and invoke Release Judge.
+                emitter = EventEmitter()
+                judge_fn = mock.Mock(side_effect=lambda *_: _ship_json(confidence=0.95))
+                gates = {
+                    "verify": {"passed": True, "status": "pass"},
+                    "qa": {"passed": True},
+                    "ui_verify": {"state": "off", "blocked": False},
+                }
+                with mock.patch.dict(os.environ, self._isolated_env(ctx["home"])):
+                    res = delivery.deliver_run(
+                        ctx["spec"],
+                        repo_path=str(ctx["repo"]),
+                        work_dir=str(ctx["work"]),
+                        work_branch="hf-feat",
+                        target_branch="main",
+                        subject_sha=ctx["subject_sha"],
+                        gates=gates,
+                        primary_runner="codex",
+                        available_runners=["codex", "claude", "agy"],
+                        run_id=ctx["run_id"],
+                        ledger=ctx["ledger"],
+                        emitter=emitter,
+                        invoke_judge_fn=judge_fn,
+                    )
+                self.assertTrue(res.ok, res.summary)
+                self.assertEqual(judge_fn.call_count, 1)
+                judged = [ev for ev in emitter.history if ev["event"] == "delivery.judged"]
+                self.assertEqual(len(judged), 1)
+                self.assertFalse(bool(judged[0].get("reused_qa_verdict")))
+
+        # P1 #10: _call_run_cmd must preserve distinct CR and LF bytes without universal newlines.
+        import sys
+
+        proc = delivery._call_run_cmd(
+            None,
+            [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'?? a\\rb\\x00?? a\\nb\\x00')"],
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0)
+        parsed = delivery._parse_porcelain_v1(proc.stdout)
+        self.assertEqual(parsed, {"a\rb": "??", "a\nb": "??"})
+
 
 if __name__ == "__main__":
     unittest.main()

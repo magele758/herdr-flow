@@ -456,15 +456,12 @@ def _plan_managed_worktree(
         # caller explicitly requested discard_unmerged.
         try:
             from . import research
-            if spec_policy and not plan._research_dir:
+            if not plan._research_dir:
                 from .contracts import ResearchPolicy
-                try:
-                    plan._research_dir = research.resolve_research_root(
-                        path, spec_policy=ResearchPolicy.from_dict(spec_policy), strict_config=False,
-                    ).relative_dir
-                except research.ResearchError:
-                    # Leave discovery to use its normal fallback for invalid config.
-                    pass
+                policy_obj = ResearchPolicy.from_dict(spec_policy) if spec_policy else None
+                plan._research_dir = research.resolve_research_root(
+                    path, spec_policy=policy_obj, strict_config=True,
+                ).relative_dir
             discovered = research.discover_worktree_research(path, research_dir=plan._research_dir)
             research_paths = sorted(set(
                 str(item) for key in ("dirty_tracked", "untracked", "ignored")
@@ -472,6 +469,11 @@ def _plan_managed_worktree(
                 if str(item)
             ))
         except Exception:
+            if not plan.discard_unmerged:
+                plan.dirty = True
+                plan.action = "keep"
+                plan.reason = "unpromoted_research"
+                return
             research_paths = []
         plan._research_paths = research_paths
         if research_paths and not plan.discard_unmerged:

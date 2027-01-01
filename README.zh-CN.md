@@ -689,13 +689,13 @@ hflow ui --run "$RUN_ID"
 | 数据面 | `hflow verdict` | `submit` · `show` · `compare`（`compare` 仅主控，接收 `--audit` 与 `--against`） |
 | 数据面 | `hflow board` | `show` · `apply`（`apply` 仅主控） |
 | 数据面 | `hflow status` | 查看绑定 run、`--runs` 列表或 v1 `--batch`（动态展示 Cursor 槽位实际解析模型） |
-| 数据面 | `hflow research` | `init` · `list` · `show` · `index` · `promote` —— 项目级研究文档沉淀（`list` 与 `show` 允许 Worker 只读调用且固定绑定当前 run 仓库，跨仓 `--repo` 返回退出码 `3`；`init`、`index` 与 `promote` 仅限主控，Worker 调用返回退出码 `3`；支持 `--repo`、`--research-dir`、`--json`） |
+| 数据面 | `hflow research` | `init` · `list` · `show` · `index` · `promote` —— 项目级研究文档沉淀（`list` 与 `show` 允许 Worker 只读调用且固定绑定当前 run 仓库，跨仓 `--repo` 与 `--research-dir` 返回退出码 `3`；`init`、`index` 与 `promote` 仅限主控，Worker 调用返回退出码 `3`；主控支持 `--repo`、`--research-dir`、`--json`） |
 | 可视化观测 | `hflow graph` | 导出快照（`unicode`、`ascii`、`mermaid`、`json`、`html`） |
 | 可视化观测 | `hflow watch` | 交互式备用屏终端观察器 |
 | 可视化观测 | `hflow ui` | 本机回环 Web UI（`127.0.0.1`，SVG + SSE + `/config` + 视频检查器） |
 | 模型与规则 | `hflow models` | `show` · `refresh` · `list` · `pin` · `unpin` · `stats` · `doctor` · `diff` · `register`（`--discover` 或省略目标进入发现；注册支持 `CLI MODEL_ID` / `CLI:MODEL_ID`、`--slot`、`--tier` / `--extra-tier`、`--policy`，默认 `pin`；默认追加档位池，`--prepend` 改为前插，`--no-tier` 不加入；`--include-pattern` 可重复；发现可用 `--cli`、`--include-fast`、`--include-disabled`；`--discover` 不能与位置参数并用，直接注册会拒绝这些发现专用旗标，发现模式会拒绝 `--policy`、`--slot`、`--tier`、`--extra-tier`、`--prepend`、`--no-tier`、`--include-pattern`、`--overwrite`、`--force`、`--dry-run` 等注册专用旗标；`--refresh` 先刷新目录，`--dry-run` 只预览，`--overwrite` 覆盖同名槽位并去掉大小写或别名残留键，`--force` 忽略目录缺失或策略拦截；`--json` 输出 JSON） |
 | 模型与规则 | `hflow executors` | `list` · `show` · `probe`（默认 `--sandbox shadow`，支持 `--model`）· `events`（6-CLI 声明式清单、只读探针与漂移事件） |
-| 模型与规则 | `hflow config` | `ui`（默认可视化配置中心）· `show` · `set-executor` · `add-model` · `remove-model` · `set-slot` · `delete-slot` · `restore-slot` · `set-ui-verify` · `set-view` · `set-profile` · `set-delivery` · `set-compute` · `set-research` · `set-sre` · `set-sound` |
+| 模型与规则 | `hflow config` | `ui`（默认可视化配置中心）· `show` · `set-executor` · `add-model` · `remove-model` · `set-slot` · `delete-slot` · `restore-slot` · `set-ui-verify` · `set-view` · `set-profile` · `set-delivery` · `set-compute` · `set-research`（`--default-dir`、`--inject-directive`、`--inject-context`、`--max-context-topics`、`--max-context-chars`、`--auto-index`、`--preserve-race-losers`、`--privacy-check`）· `set-sre` · `set-sound` |
 | 模型与规则 | `hflow sound` | `play [--sound PRESET] [--file PATH] [--force] [--json]` — 显式播放完成提示音（适合多 Wave 终局兜底）；默认遵守 `HFLOW_SOUND=0`、`CI` 与 `enabled=false`，传 `--force` 强制播放 |
 | 模型与规则 | `hflow rules` | `list` · `match` · `show` · `check` · `init` · `init-delivery` |
 | 模型与规则 | `hflow cursor-models` | 列出 `cursor-agent` 本机可用模型 ID |
@@ -760,7 +760,7 @@ hflow ui --run "$RUN_ID"
 | `HFLOW_SOUND_FILE` | 自定义完成提示音文件路径，或内置预设名 `cow-mooing`。覆盖 `sound.custom_file` / `sound.sound` |
 | `HFLOW_SOUND_TRIGGERS` | 逗号分隔的自动提示音触发点（`deliver`、`closeout`、`run`、`audit`、`v1_batch` 或 `none`；默认：`deliver,closeout`）。覆盖 `sound.triggers` |
 | `HFLOW_RESEARCH_DIR` | 覆盖相对于仓库根的项目研究文档根目录（默认 `docs/research`；优先于 `.hflow/research.json` 与更低配置层，被 `ExecutionSpec.research.root_dir` 与 `--research-dir` 覆盖） |
-| `HFLOW_RESEARCH_CONTEXT` | 设为 `0`/`1`（`false`/`true`/`no`/`yes`/`off`/`on`）关闭或强制向 Worker 简报注入只读 `[项目已有研究索引摘要]`（源自 `INDEX.md`，覆盖 `research.inject_context`） |
+| `HFLOW_RESEARCH_CONTEXT` | 设为 `0`/`1`（`false`/`true`/`no`/`yes`/`off`/`on`）关闭或强制向 Worker 简报注入只读 `[项目已有研究索引摘要]`（由扫描 `<research_dir>` 下各主题 frontmatter/元数据生成，覆盖 `research.inject_context`） |
 | `HFLOW_STLA_BIN` | 指定 `scripts/formal_check.py` 使用的 `stla` 可执行文件路径或命令名（优先于 `PATH` 与 `~/.local/bin/stla`，被 `--stla-bin` 覆盖） |
 | `HFLOW_WORKSPACE_HYDRATION` | `auto`（默认）、`cow`、`symlink`、`copy` 或 `off`。`auto` 把被忽略的依赖和构建产物以写时复制水合进隔离 worktree 与验收克隆；非 CoW 文件系统上依赖用符号链接、产物做有界复制。`off` 关闭水合。可选 `.hflow/hydrate.json` 提供仓库默认（包含、排除与回退上限）；本变量覆盖文件中的模式 |
 | `HFLOW_UI_VERIFY` | 覆盖 `ui_verify.mode`（`off`、`auto` 或 `always`） |

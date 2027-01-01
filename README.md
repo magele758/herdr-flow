@@ -683,13 +683,13 @@ hflow ui --run "$RUN_ID"
 | Data plane | `hflow verdict` | `submit` · `show` · `compare` (`compare` is coordinator-only; takes `--audit` & `--against`) |
 | Data plane | `hflow board` | `show` · `apply` (`apply` is coordinator-only) |
 | Data plane | `hflow status` | Inspect bound run, `--runs`, or legacy v1 `--batch` (displays live resolved Cursor slot models) |
-| Data plane | `hflow research` | `init` · `list` · `show` · `index` · `promote` — project-scoped research persistence (`list` and `show` are Worker-allowed read-only, pinned to the bound run's repository with foreign `--repo` rejected exit `3`; `init`, `index`, and `promote` are coordinator-only, blocked for Workers with exit `3`; supports `--repo`, `--research-dir`, `--json`) |
+| Data plane | `hflow research` | `init` · `list` · `show` · `index` · `promote` — project-scoped research persistence (`list` and `show` are Worker-allowed read-only, pinned to the bound run's repository with foreign `--repo` and `--research-dir` rejected exit `3`; `init`, `index`, and `promote` are coordinator-only, blocked for Workers with exit `3`; coordinator supports `--repo`, `--research-dir`, `--json`) |
 | Observe | `hflow graph` | Render snapshot (`unicode`, `ascii`, `mermaid`, `json`, `html`) |
 | Observe | `hflow watch` | Interactive alternate-screen terminal observer |
 | Observe | `hflow ui` | Loopback web UI (`127.0.0.1`, SVG + SSE + `/config` + video inspector) |
 | Models & rules | `hflow models` | `show` · `refresh` · `list` · `pin` · `unpin` · `register` · `stats` · `doctor` · `diff` (`show` / `diff` auto-refresh entries past the 6 h TTL or with changed source mtimes; `register` discovers or adds model slots) |
 | Models & rules | `hflow executors` | `list` · `show` · `probe` · `events` |
-| Models & rules | `hflow config` | Visual Config Center (`ui` by default), `show`, `set-executor`, `add-model`, `remove-model`, `set-slot`, `delete-slot`, `restore-slot`, `set-ui-verify`, `set-view`, `set-profile`, `set-delivery`, `set-compute`, `set-research`, `set-sre`, `set-sound`, and model registration controls |
+| Models & rules | `hflow config` | Visual Config Center (`ui` by default), `show`, `set-executor`, `add-model`, `remove-model`, `set-slot`, `delete-slot`, `restore-slot`, `set-ui-verify`, `set-view`, `set-profile`, `set-delivery`, `set-compute`, `set-research` (`--default-dir`, `--inject-directive`, `--inject-context`, `--max-context-topics`, `--max-context-chars`, `--auto-index`, `--preserve-race-losers`, `--privacy-check`), `set-sre`, `set-sound`, and model registration controls |
 | Models & rules | `hflow sound` | `play [--sound PRESET] [--file PATH] [--force] [--json]` — play the completion sound explicitly (e.g., at the end of a multi-Wave workflow); respects `HFLOW_SOUND=0`, `CI`, and `enabled=false` unless `--force` |
 | Models & rules | `hflow rules` | `list` · `match` · `show` · `check` · `init` · `init-delivery` |
 | Models & rules | `hflow cursor-models` | List model IDs available to `cursor-agent` |
@@ -754,7 +754,7 @@ The global flag `-C <repo>` switches working directory before execution. Shared 
 | `HFLOW_SOUND_FILE` | Custom completion-sound file path, or the built-in preset name `cow-mooing`. Overrides `sound.custom_file` / `sound.sound` |
 | `HFLOW_SOUND_TRIGGERS` | Comma-separated automatic sound triggers (`deliver`, `closeout`, `run`, `audit`, `v1_batch`, or `none`; default: `deliver,closeout`). Overrides `sound.triggers` |
 | `HFLOW_RESEARCH_DIR` | Override project-scoped research root relative to repo root (default `docs/research`; overrides `.hflow/research.json` and lower config layers, overridden by `ExecutionSpec.research.root_dir` and `--research-dir`) |
-| `HFLOW_RESEARCH_CONTEXT` | Set to `0`/`1` (`false`/`true`/`no`/`yes`/`off`/`on`) to disable or force read-only `[项目已有研究索引摘要]` injection from `INDEX.md` into worker briefings (overrides `research.inject_context`) |
+| `HFLOW_RESEARCH_CONTEXT` | Set to `0`/`1` (`false`/`true`/`no`/`yes`/`off`/`on`) to disable or force read-only `[项目已有研究索引摘要]` injection derived from scanned topic frontmatter/metadata under `<research_dir>` into worker briefings (overrides `research.inject_context`) |
 | `HFLOW_STLA_BIN` | Explicit path or executable name for the `stla` binary used by `scripts/formal_check.py` (overrides `PATH` and `~/.local/bin/stla`; overridden by `--stla-bin`) |
 | `HFLOW_WORKSPACE_HYDRATION` | `auto` (default), `cow`, `symlink`, `copy`, or `off`. `auto` copy-on-writes gitignored dependencies and build artifacts into isolated worktrees and verification clones; non-CoW filesystems symlink dependencies and bounded-copy artifacts. `off` disables hydration. Optional `.hflow/hydrate.json` sets repository defaults (includes, excludes, fallback limits); this variable overrides the file's mode |
 | `HFLOW_UI_VERIFY` | Override `ui_verify.mode` (`off`, `auto`, or `always`) |

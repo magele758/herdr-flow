@@ -233,15 +233,19 @@ def _git_env() -> dict[str, str]:
 
 def _run_git(cwd: Path, *args: str, timeout: int = _GIT_TIMEOUT_SECS) -> subprocess.CompletedProcess[str]:
     try:
-        return subprocess.run(
+        proc = subprocess.run(
             ["git", "-C", str(cwd), *args],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            encoding="utf-8",
-            errors="replace",
             env=_git_env(),
             timeout=timeout,
             check=False,
+        )
+        return subprocess.CompletedProcess(
+            proc.args,
+            returncode=proc.returncode,
+            stdout=(proc.stdout or b"").decode("utf-8", errors="surrogateescape"),
+            stderr=(proc.stderr or b"").decode("utf-8", errors="surrogateescape"),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return subprocess.CompletedProcess(
@@ -317,31 +321,48 @@ def _resolve_canonical_repo_root_fast(workspace_root: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 
-def _validate_component(part: str, label: str = "path component") -> str:
+def _validate_component(
+    part: str,
+    label: str = "path component",
+    *,
+    allow_literal_backslash: bool = False,
+) -> str:
+    forbid_bs = not (allow_literal_backslash and os.sep == "/")
     if (
         not isinstance(part, str)
         or not part
         or part in (".", "..")
         or "\0" in part
         or "/" in part
-        or "\\" in part
+        or (forbid_bs and "\\" in part)
         or any(ord(ch) < 32 for ch in part)
     ):
         raise ResearchPathError(f"Invalid {label}: {part!r}")
     return part
 
 
-def _coerce_rel_parts(rel_parts: Sequence[str] | str | Path, *, allow_empty: bool = False) -> tuple[str, ...]:
+def _coerce_rel_parts(
+    rel_parts: Sequence[str] | str | Path,
+    *,
+    allow_empty: bool = False,
+    allow_literal_backslash: bool = False,
+) -> tuple[str, ...]:
+    posix_literal_bs = allow_literal_backslash and os.sep == "/"
     if isinstance(rel_parts, (str, Path)):
         text = str(rel_parts)
         if "\0" in text or any(ord(ch) < 32 for ch in text):
             raise ResearchPathError(f"Invalid control/NUL byte in path: {text!r}")
-        if text.startswith(("/", "\\")) or ntpath.splitdrive(text)[0]:
-            raise ResearchPathError(f"Absolute path is not allowed: {text!r}")
-        raw_parts = [p for p in text.replace("\\", "/").split("/") if p != ""]
+        if posix_literal_bs:
+            if text.startswith("/"):
+                raise ResearchPathError(f"Absolute path is not allowed: {text!r}")
+            raw_parts = [p for p in text.split("/") if p != ""]
+        else:
+            if text.startswith(("/", "\\")) or ntpath.splitdrive(text)[0]:
+                raise ResearchPathError(f"Absolute path is not allowed: {text!r}")
+            raw_parts = [p for p in text.replace("\\", "/").split("/") if p != ""]
     else:
         raw_parts = list(rel_parts)
-    parts = tuple(_validate_component(part) for part in raw_parts)
+    parts = tuple(_validate_component(part, allow_literal_backslash=allow_literal_backslash) for part in raw_parts)
     if not parts and not allow_empty:
         raise ResearchPathError("Relative path must not be empty")
     return parts
@@ -527,6 +548,8 @@ def mkdir_contained_nofollow(root: Path | str, rel_parts: Sequence[str] | str | 
 def open_regular_contained_nofollow(
     root: Path | str,
     rel_parts: Sequence[str] | str | Path,
+    *,
+    allow_literal_backslash: bool = False,
 ) -> tuple[int, os.stat_result]:
     """Open a regular file below ``root`` with component-wise ``O_NOFOLLOW``.
 
@@ -535,7 +558,9 @@ def open_regular_contained_nofollow(
     Caller owns the returned file descriptor.
     """
     root_resolved = Path(root).expanduser().resolve()
-    parts = _coerce_rel_parts(rel_parts, allow_empty=False)
+    parts = _coerce_rel_parts(
+        rel_parts, allow_empty=False, allow_literal_backslash=allow_literal_backslash,
+    )
     dir_fd = _open_dir_chain_nofollow(root_resolved, parts[:-1])
     try:
         leaf = parts[-1]
@@ -565,13 +590,17 @@ def read_regular_contained(
     rel_parts: Sequence[str] | str | Path,
     *,
     max_bytes: int = MAX_TEXT_READ_BYTES,
+    allow_literal_backslash: bool = False,
 ) -> bytes:
     """Read a contained regular file below ``root`` without following any symlinks."""
-    fd, info = open_regular_contained_nofollow(root, rel_parts)
+    fd, info = open_regular_contained_nofollow(
+        root, rel_parts, allow_literal_backslash=allow_literal_backslash,
+    )
     try:
         if info.st_size > max_bytes:
             raise ResearchPathError(
-                f"File exceeds {max_bytes} byte limit: {'/'.join(_coerce_rel_parts(rel_parts))}"
+                f"File exceeds {max_bytes} byte limit: "
+                f"{'/'.join(_coerce_rel_parts(rel_parts, allow_literal_backslash=allow_literal_backslash))}"
             )
         chunks: list[bytes] = []
         total = 0
@@ -1651,7 +1680,7 @@ def _find_topic(topics: Sequence[TopicRecord], topic_ref: str) -> TopicRecord:
 
 def _escape_md_cell(text: str) -> str:
     cleaned = _clean_single_line(text)
-    return cleaned.replace("|", "\\|")
+    return cleaned.replace("|", "\\|").replace("<!--", "&lt;!--").replace("-->", "--&gt;")
 
 
 def _escape_md_link_label(text: str) -> str:
@@ -1703,9 +1732,17 @@ def _inline_code_span_ranges(text: str) -> list[tuple[int, int]]:
     i = 0
     n = len(text)
     while i < n:
-        if text[i] == "\\" and i + 1 < n and text[i + 1] == "`":
-            # Backslash-escaped backtick outside a code span is literal text, never an opener.
-            i += 2
+        if text[i] == "\\":
+            bs_end = i
+            while bs_end < n and text[bs_end] == "\\":
+                bs_end += 1
+            bs_count = bs_end - i
+            if bs_count % 2 == 1 and bs_end < n and text[bs_end] == "`":
+                # Odd number of backslashes before backtick escapes that single backtick.
+                i = bs_end + 1
+            else:
+                # Even number of backslashes escape each other; following backtick stays active.
+                i = bs_end
             continue
         if text[i] == "`":
             j = i
@@ -1791,7 +1828,7 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
         line = raw_line.rstrip("\r\n")
         stripped = line.strip()
         if fence_char:
-            if re.match(rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
+            if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
                 fence_char = ""
                 fence_len = 0
             offset += len(raw_line)
@@ -1805,7 +1842,7 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
             in_indented_code = True
             offset += len(raw_line)
             continue
-        open_match = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})", line)
+        open_match = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
         if open_match:
             marker = open_match.group(1)
             rest = line[open_match.end():]
@@ -1816,6 +1853,14 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
                 offset += len(raw_line)
                 continue
         if not stripped:
+            _flush_paragraph()
+            offset += len(raw_line)
+            continue
+        if re.match(r"^ {0,3}#{1,6}(?:[ \t]|$)", line):
+            # CommonMark ATX heading is a leaf block; flush before and after so a following
+            # indented code block is not treated as paragraph continuation.
+            _flush_paragraph()
+            paragraph_lines.append((offset, raw_line, line))
             _flush_paragraph()
             offset += len(raw_line)
             continue
@@ -2724,7 +2769,7 @@ def _collect_from_worktree(
                     if len(entry) < 4:
                         continue
                     code = entry[:2]
-                    rel = entry[3:].replace("\\", "/").lstrip("/")
+                    rel = entry[3:].lstrip("/")
                     if rel.startswith(".hflow/") or is_root_index_rel(rel, research_dir):
                         continue
                     if rel.endswith("/"):
@@ -2755,9 +2800,11 @@ def _collect_from_worktree(
             raise ResearchPathError(f"Refusing to promote sensitive worktree path: {rel}")
         if len(candidates) >= MAX_PROMOTE_FILES:
             raise ResearchPathError(f"Promotion exceeds maximum file count ({MAX_PROMOTE_FILES})")
-        parts = tuple(p for p in rel.replace("\\", "/").split("/") if p)
+        parts = tuple(p for p in rel.split("/") if p)
         try:
-            data = read_regular_contained(wt, parts, max_bytes=MAX_RESEARCH_FILE_BYTES)
+            data = read_regular_contained(
+                wt, parts, max_bytes=MAX_RESEARCH_FILE_BYTES, allow_literal_backslash=True,
+            )
         except FileNotFoundError:
             warnings.append(f"Skipped missing worktree file: {rel}")
             continue
@@ -2780,11 +2827,15 @@ def _route_destination_rel(default_rel: str, *, target_name: str, assets_subdir:
     if target_name:
         parts = _validate_topic_subpath(target_name, allow_nested=True, forbid_summary=False)
         cleaned = "/".join(parts)
+        if cleaned.casefold() == SUMMARY_FILENAME.casefold():
+            return SUMMARY_FILENAME
         if assets_subdir and len(parts) == 1 and Path(cleaned).suffix.lower() in _ASSETS_MEDIA_EXTS:
             return f"assets/{cleaned}"
         return cleaned
     parts = _validate_topic_subpath(default_rel, allow_nested=True, forbid_summary=False)
     cleaned = "/".join(parts)
+    if cleaned.casefold() == SUMMARY_FILENAME.casefold():
+        return SUMMARY_FILENAME
     if (
         assets_subdir
         and parts[0].lower() != "assets"
@@ -2903,7 +2954,21 @@ def promote_research(
             topic_date = _validate_iso_date(date)
             topic_slug = normalize_slug(ref_clean, allow_hash_fallback=bool(title))
         topic_id = f"{topic_date}-{topic_slug}"
-        topic_created = True
+        existing_match = next(
+            (t for t in topics if t.topic_id.casefold() == topic_id.casefold()),
+            None,
+        )
+        if existing_match is not None:
+            existing_topic = existing_match
+            topic_id = existing_match.topic_id
+            topic_date = existing_match.date or topic_date
+            topic_slug = existing_match.slug or topic_slug
+            topic_created = False
+        else:
+            dir_exists, _ = _lstat_contained_exists(
+                resolution.workspace_root, (*tuple(resolution.relative_dir.split("/")), topic_id),
+            )
+            topic_created = not dir_exists
 
     research_parts = tuple(resolution.relative_dir.split("/"))
     topic_parts = (*research_parts, topic_id)
@@ -3039,6 +3104,7 @@ def promote_research(
                             wt_resolved,
                             tuple(p for p in rel.split("/") if p),
                             max_bytes=MAX_RESEARCH_FILE_BYTES,
+                            allow_literal_backslash=True,
                         )
                     except (FileNotFoundError, ResearchPathError) as exc:
                         warnings.append(f"Skipped attempt worktree file {rel}: {exc}")
@@ -3232,7 +3298,7 @@ def promote_research(
                 for prev_idx in active_by_dest.get(dest_key, ()):
                     planned_writes[prev_idx].status = "superseded"
                     planned_writes[prev_idx].superseded = True
-                if dest_key in existing_disk_cf:
+                if dest_key in existing_disk_cf and dest_key != SUMMARY_FILENAME.casefold():
                     # Reuse the existing on-disk casing so overwrite replaces one file on case-sensitive FS too.
                     dest_rel = existing_disk_cf[dest_key]
                 active_by_dest[dest_key] = [idx]
@@ -3286,7 +3352,10 @@ def promote_research(
             has_sum_on_disk = False
 
     promoted_summary_plan = next(
-        (plan for plan in reversed(planned_writes) if not plan.superseded and plan.dest_rel == SUMMARY_FILENAME),
+        (
+            plan for plan in reversed(planned_writes)
+            if not plan.superseded and plan.dest_rel.casefold() == SUMMARY_FILENAME.casefold()
+        ),
         None,
     )
     if promoted_summary_plan is not None:
@@ -3306,7 +3375,7 @@ def promote_research(
             plan.dest_rel
             for plan in planned_writes
             if not plan.superseded
-            and plan.dest_rel != SUMMARY_FILENAME
+            and plan.dest_rel.casefold() != SUMMARY_FILENAME.casefold()
             and not any(part.startswith(".") for part in plan.dest_rel.split("/"))
         }
     )
@@ -3522,10 +3591,13 @@ def promote_research(
             home=eff_home,
         )
 
+    will_write_summary = (has_sum or topic_created) and (meta_changed or not has_sum_on_disk)
     for plan in planned_writes:
         if plan.superseded or plan.status == "unchanged":
             continue
         dest_key = plan.dest_rel.casefold()
+        if will_write_summary and dest_key == SUMMARY_FILENAME.casefold():
+            continue
         if disk_shas.get(dest_key) == plan.cand.sha256:
             continue
         atomic_write_contained(
@@ -3534,7 +3606,7 @@ def promote_research(
             plan.cand.data,
         )
 
-    if (has_sum or topic_created) and (meta_changed or not has_sum_on_disk):
+    if will_write_summary:
         atomic_write_contained(resolution.workspace_root, summary_parts, prospective_summary)
 
     index_res = sync_index(
@@ -3623,21 +3695,30 @@ def _is_qa_fix_role(role: str | None) -> bool:
     return str(role or "").strip().lower() in ("qa_fix", "qa-fix")
 
 
+def _escape_glob_literal(path_str: str) -> str:
+    """Escape glob metacharacters so a literal directory path is matched literally by _ScopePattern."""
+    out: list[str] = []
+    for ch in path_str:
+        if ch in ("*", "?", "["):
+            out.append(f"[{ch}]")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _classify_research_write_scope(
     allowed_paths: Sequence[str],
     research_dir: str,
 ) -> tuple[str, list[str]]:
     """Classify worker write scope relative to ``research_dir``: ``'dir'``, ``'files'``, or ``'none'``.
 
-    Returns ``'dir'`` ONLY when ``allowed_paths`` permits writing anywhere under
-    ``research_dir`` (the full research root). Narrow globs, scoped subdirectories,
-    single files, and extensionless files beneath ``research_dir`` return ``'files'``
-    together with the exact overlapping allowlist patterns so worker directives never
-    suggest writing outside the authoritative scope matcher.
+    Uses exact NFA inclusion against the escaped literal ``research_dir`` so glob
+    metacharacters in custom research roots and meaningful whitespace in scopes are
+    never misinterpreted.
     """
     entries: list[tuple[str, bool]] = []
     for raw in allowed_paths:
-        text = str(raw or "").strip().replace("\\", "/")
+        text = str(raw or "")
         if not text:
             continue
         trailing_slash = text.endswith("/")
@@ -3649,12 +3730,19 @@ def _classify_research_write_scope(
         return "dir", []
 
     target = research_dir.strip("/")
+    escaped_target = _escape_glob_literal(target)
     try:
         from . import memory as memory_mod
     except Exception:
         memory_mod = None
 
     def _covers_full_research_root(pattern: str) -> bool:
+        if memory_mod is not None:
+            try:
+                # Exact NFA inclusion: True iff EVERY path under literal target/** matches pattern.
+                return not bool(memory_mod._scope_search([f"{escaped_target}/**"], [pattern], outside=True))
+            except Exception:
+                return False
         if pattern in ("*", "**"):
             return True
         target_has_glob = any(ch in target for ch in "*?[")
@@ -3662,21 +3750,14 @@ def _classify_research_write_scope(
             return True
         if target.startswith(f"{pattern}/") and not any(ch in pattern for ch in "*?["):
             return True
-        if pattern.endswith("/**"):
-            prefix = pattern[:-3].rstrip("/")
-            if not prefix:
-                return True
-            if not any(ch in prefix for ch in "*?["):
-                if target.startswith(f"{prefix}/") or (not target_has_glob and prefix == target):
-                    return True
         return False
 
     def _overlaps_target(pattern: str) -> bool:
         if memory_mod is not None:
             try:
-                return bool(memory_mod.paths_overlap([pattern], [target, f"{target}/**"]))
+                return bool(memory_mod.paths_overlap([pattern], [escaped_target, f"{escaped_target}/**"]))
             except Exception:
-                pass
+                return False
         return (
             pattern in ("*", "**")
             or pattern == target
@@ -4013,7 +4094,7 @@ def discover_worktree_research(
             if len(entry) < 4:
                 continue
             code = entry[:2]
-            rel = entry[3:].replace("\\", "/").lstrip("/")
+            rel = entry[3:].lstrip("/")
             if rel.endswith("/"):
                 stripped = rel.rstrip("/")
                 if code == "!!" and (stripped == rel_dir or stripped.startswith(prefix)):
@@ -4050,7 +4131,7 @@ def discover_worktree_research(
         )
         if diff_res.returncode == 0 and diff_res.stdout:
             for item in diff_res.stdout.split("\0"):
-                rel = item.strip().replace("\\", "/").lstrip("/")
+                rel = item.lstrip("/")
                 if rel and rel.startswith(prefix):
                     committed_new.append(rel)
 
@@ -4297,6 +4378,7 @@ def salvage_worktree_research(
         and attempt.get("work_dir")
         and Path(str(attempt["work_dir"])).expanduser().resolve() == wt
     )
+    direct_wt_publish = attempt_matches_wt and not any("\\" in r for r in rel_files)
 
     verified_rels: list[str] = []
     verified_payloads: list[tuple[str, bytes]] = []
@@ -4309,9 +4391,9 @@ def salvage_worktree_research(
             errors.append(f"{rel}: exceeds max salvage file count ({MAX_PROMOTE_FILES})")
             continue
         parts = tuple(p for p in rel.split("/") if p)
-        if attempt_matches_wt:
+        if direct_wt_publish:
             try:
-                fd, info = open_regular_contained_nofollow(wt, parts)
+                fd, info = open_regular_contained_nofollow(wt, parts, allow_literal_backslash=True)
                 os.close(fd)
             except (FileNotFoundError, ResearchPathError, OSError) as exc:
                 skipped.append(rel)
@@ -4329,7 +4411,9 @@ def salvage_worktree_research(
             verified_rels.append(rel)
         else:
             try:
-                data = read_regular_contained(wt, parts, max_bytes=MAX_RESEARCH_FILE_BYTES)
+                data = read_regular_contained(
+                    wt, parts, max_bytes=MAX_RESEARCH_FILE_BYTES, allow_literal_backslash=True,
+                )
             except (FileNotFoundError, ResearchPathError, OSError) as exc:
                 skipped.append(rel)
                 errors.append(f"{rel}: {exc}")
@@ -4371,14 +4455,14 @@ def salvage_worktree_research(
     staged_dir: Path | None = None
     try:
         publish_files: list[tuple[str, Path | str]] = []
-        if attempt_matches_wt:
+        if direct_wt_publish:
             for rel in verified_rels:
                 publish_files.append(("research_salvage", wt.joinpath(*rel.split("/"))))
         else:
             staged_dir = Path(tempfile.mkdtemp(prefix=".salvage-", dir=run_dir))
             used_names: set[str] = set()
             for rel, data in verified_payloads:
-                base_name = Path(rel).name
+                base_name = Path(rel).name.replace("\\", "_") or "salvaged"
                 name = base_name
                 counter = 2
                 while name in used_names:

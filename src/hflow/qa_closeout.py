@@ -1222,8 +1222,12 @@ def run_qa_loop(
 
 
 def _default_closeout_cmd(argv, *, cwd):
-    return subprocess.run(
-        argv, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="surrogateescape",
+    proc = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True)
+    return subprocess.CompletedProcess(
+        proc.args,
+        proc.returncode,
+        stdout=(proc.stdout or b"").decode("utf-8", errors="surrogateescape"),
+        stderr=(proc.stderr or b"").decode("utf-8", errors="surrogateescape"),
     )
 
 
@@ -1528,13 +1532,13 @@ def run_closeout(
                 f"Preserved primary worktree {work}: incomplete research salvage reported during cleanup"
             )
             return False
-        if work in salvaged_worktrees:
-            return True
         if research_root_err:
             record_research_note(
                 f"Preserved primary worktree {work}: unable to resolve research root ({research_root_err})"
             )
             return False
+        if work in salvaged_worktrees:
+            return True
         if not research_dir:
             return True
         try:

@@ -2797,7 +2797,9 @@ def _build_run_cleanup_fn(
     def salvage(worktree: Path, attempt: dict[str, Any], *, base_sha_override: str | None = None) -> str:
         if not worktree.is_dir():
             return ""
-        research_dir = research.resolve_research_root(worktree, spec_policy=research_policy).relative_dir
+        research_dir = research.resolve_research_root(
+            worktree, spec_policy=research_policy, strict_config=True,
+        ).relative_dir
         base_sha = str(run.get("base_sha") or "") if base_sha_override is None else base_sha_override
         discovered = research.discover_worktree_research(worktree, research_dir=research_dir, base_sha=base_sha)
         pending = set()

@@ -141,19 +141,48 @@ class ReadmeSyncTests(unittest.TestCase):
                 )
 
     def test_research_and_formal_verification_documented_in_both_readmes(self):
-        for filename, reference, env_summary in (
-            ("README.md", "## Reference", "Environment variables"),
-            ("README.zh-CN.md", "## 参考手册", "环境变量"),
+        set_research_flags = (
+            "--default-dir",
+            "--inject-directive",
+            "--inject-context",
+            "--max-context-topics",
+            "--max-context-chars",
+            "--auto-index",
+            "--preserve-race-losers",
+            "--privacy-check",
+        )
+        for filename, reference, env_summary, context_marker, research_dir_prohibition in (
+            (
+                "README.md",
+                "## Reference",
+                "Environment variables",
+                "frontmatter/metadata",
+                "foreign `--repo` and `--research-dir` rejected exit `3`",
+            ),
+            (
+                "README.zh-CN.md",
+                "## 参考手册",
+                "环境变量",
+                "frontmatter/元数据",
+                "跨仓 `--repo` 与 `--research-dir` 返回退出码 `3`",
+            ),
         ):
             with self.subTest(readme=filename):
+                ref_section = self._section(filename, reference)
                 self._assert_documented(
-                    f"{filename} {reference}", ("`hflow research`",), self._section(filename, reference),
+                    f"{filename} {reference}",
+                    ("`hflow research`", research_dir_prohibition, *set_research_flags),
+                    ref_section,
                 )
                 env_section = self._details(filename, env_summary)
                 for variable in (contracts.ENV_HFLOW_RESEARCH_DIR, contracts.ENV_HFLOW_RESEARCH_CONTEXT):
                     self.assertRegex(
                         env_section, rf"(?m)^\| `{variable}` \|", f"{filename} is missing the {variable} row",
                     )
+                ctx_row = re.search(rf"(?m)^\| `{contracts.ENV_HFLOW_RESEARCH_CONTEXT}` \|[^\n]+", env_section)
+                self.assertIsNotNone(ctx_row)
+                self.assertIn(context_marker, ctx_row.group())
+                self.assertNotIn("INDEX.md", ctx_row.group())
                 self._assert_documented(filename, ("`make test-formal`",), self.readmes[filename])
 
     def test_decompose_local_ceiling_and_parallel_defaults(self):

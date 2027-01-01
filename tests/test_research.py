@@ -1525,12 +1525,15 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         self.assertTrue(wt.is_dir())
         self.assertIn("unable to resolve research root", res.summary)
 
-        # P0 #7: Literal backslashes and malformed scopes fail closed in both qa_closeout and delivery
+        # P0 #7 + P2 #12: Literal backslashes and malformed scopes fail closed (unlike old fnmatchcase fallback)
         from hflow import delivery, qa_closeout
         self.assertFalse(qa_closeout._allowed_research_path("allowed\\file.txt", ["allowed/"]))
         self.assertFalse(delivery._path_in_allowed("allowed\\file.txt", ["allowed/"]))
         self.assertFalse(delivery._path_in_allowed("allowed/file.txt ", ["allowed/file.txt"]))
-        self.assertFalse(delivery._path_in_allowed("docs/a/b/c.md", ["../bad"]))
+        self.assertFalse(delivery._path_in_allowed("../bad", ["../bad"]))
+        self.assertFalse(delivery._path_in_allowed("docs/a/b/c.md", ["../bad", "docs/*"]))
+        self.assertFalse(qa_closeout._allowed_research_path("../bad", ["../bad"]))
+        self.assertFalse(qa_closeout._allowed_research_path("docs/a/b/c.md", ["../bad", "docs/*"]))
 
         # P0 #1: Concurrent atomic replacement during destination hashing fails verification
         dest_rel = "docs/research/2027-01-01-race/assets/fig.png"
@@ -1584,3 +1587,397 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             v1_driver.close_batch(str(self.repo), "batch-v1-test", s2, force=True)
             self.assertFalse(v1_wt.exists())
             self.assertTrue(s2.get("closed"))
+
+    def test_vrd_1198_malformed_config_cli_salvage_repair_and_production_qa_wiring(self):
+        # P0 #1 + P2 #12: CLI run cleanup, QA closeout, speculative repair cleanup,
+        # v1 close_batch, and production FormationOrchestrator._qa_closeout wiring must
+        # all fail closed when .hflow/research.json is malformed.
+        from hflow.contracts import DeliveryPolicy
+        from hflow.executor import HerdrFleetWorkerExecutor
+        from hflow.formations import FormationOrchestrator
+        from hflow import v1_driver
+        from types import SimpleNamespace
+
+        run = self.record_run("run-malformed-1198")
+        run_id = run["run_id"]
+        wt = self._branch_worktree("hf-malformed-1198")
+        self.write(wt / ".hflow/research.json", "{not valid json\n")
+        self.write(wt / "feature.txt", "work\n")
+        self.git("add", "feature.txt", cwd=wt)
+        self.git("commit", "-qm", "Feature work", cwd=wt)
+        self.ledger.register_attempt(
+            run_id, self.spec.task_id, "att-malformed-1198", runner="mock",
+            work_dir=str(wt), branch="hf-malformed-1198", status="completed",
+        )
+
+        # (a) CLI _build_run_cleanup_fn fails closed on malformed .hflow/research.json
+        notes: list[str] = []
+        cli_cleanup = cli._build_run_cleanup_fn(
+            self.ledger.list_attempts(run_id), repo_path=str(self.repo), main_work_dir=str(wt),
+            ledger=self.ledger, run=run, research_policy=ResearchPolicy(), notes=notes,
+        )
+        self.assertIsNotNone(cli_cleanup)
+        assert cli_cleanup is not None
+        cli_out = cli_cleanup()
+        self.assertFalse(cli_out["ok"])
+        self.assertIn(str(wt.resolve()), cli_out["preserved_worktrees"])
+        self.assertNotIn(str(wt.resolve()), cli_out["salvaged_worktrees"])
+
+        # (b) Even if a caller passes a custom callback claiming salvaged_worktrees,
+        # qa_closeout checks research_root_err BEFORE accepting salvaged_worktrees.
+        closeout_spec = ExecutionSpec(
+            self.spec.task_id, self.spec.project, str(self.repo), "Malformed QA", "Fail closed",
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=True),
+            target_branch="main",
+        )
+        res_bogus_cb = run_closeout(
+            closeout_spec, repo_path=str(self.repo), work_dir=str(wt),
+            work_branch="hf-malformed-1198", target_branch="main", apply=True,
+            cleanup_terminals_fn=lambda: {"ok": True, "salvaged_worktrees": [str(wt)]},
+            run_id=run_id, ledger=self.ledger,
+        )
+        self.assertTrue(res_bogus_cb.ok, res_bogus_cb.summary)
+        self.assertFalse(res_bogus_cb.cleaned_worktrees)
+        self.assertTrue(wt.is_dir())
+        self.assertIn("unable to resolve research root", res_bogus_cb.summary)
+
+        # (c) FormationOrchestrator._salvage_losing_worktree_research (used by race loser
+        # and speculative repair cleanup) fails closed on malformed .hflow/research.json.
+        repair_spec = ExecutionSpec(
+            "task-repair-badcfg", "proj", str(self.repo), "Repair bad cfg", "Fail closed",
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=True),
+            delivery=DeliveryPolicy(autonomy="manual"),
+            target_branch="main",
+        )
+        orch_repair = FormationOrchestrator(
+            repair_spec, HerdrFleetWorkerExecutor(repair_spec, ledger=self.ledger), ledger=self.ledger,
+        )
+        orch_repair.run_id = run_id
+        orch_repair.base_sha = self.base
+        salvage_res = orch_repair._salvage_losing_worktree_research(work_dir=str(wt))
+        self.assertFalse(orch_repair._salvage_allows_worktree_removal(salvage_res))
+        self.assertFalse(salvage_res.get("ok"))
+
+        # (d) Production FormationOrchestrator._qa_closeout wiring (WITHOUT manually passing
+        # skip_worktrees) preserves primary worktree even when preserveRaceLosers=False.
+        wt_prod = self._branch_worktree("hf-prod-wiring-1198")
+        self.write(wt_prod / ".hflow/research.json", "{broken json\n")
+        self.write(wt_prod / "prod.txt", "prod work\n")
+        self.git("add", "prod.txt", cwd=wt_prod)
+        self.git("commit", "-qm", "Prod wiring work", cwd=wt_prod)
+        prod_sha = self.git("rev-parse", "HEAD", cwd=wt_prod)
+        prod_spec = ExecutionSpec(
+            "task-prod-wiring", "proj", str(self.repo), "Prod wiring", "Fail closed",
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=True),
+            research=ResearchPolicy.from_dict({"preserveRaceLosers": False}),
+            delivery=DeliveryPolicy(autonomy="manual"),
+            target_branch="main",
+        )
+        prod_ex = HerdrFleetWorkerExecutor(prod_spec, ledger=self.ledger)
+        prod_ex._worktrees[str(wt_prod)] = str(self.repo)
+        orch_prod = FormationOrchestrator(prod_spec, prod_ex, ledger=self.ledger)
+        orch_prod.run_id = self.record_run("run-prod-wiring")["run_id"]
+        orch_prod.base_sha = self.base
+        active = SimpleNamespace(
+            task=SimpleNamespace(work_dir=str(wt_prod), branch="hf-prod-wiring-1198", runner="mock", paths=[]),
+            sha=prod_sha,
+            error="",
+            failover_count=0,
+        )
+        with (
+            patch("hflow.formations.run_qa_loop", return_value={"passed": True}),
+            patch.object(orch_prod, "_ui_verify_once", return_value=None),
+            patch.object(orch_prod, "_closeout_workspace", return_value=active),
+        ):
+            ctx = orch_prod._qa_closeout(active, [], context={"status": "running"})
+        self.assertTrue(ctx["ok"], ctx)
+        self.assertFalse(ctx["closeout"]["cleaned_worktrees"])
+        self.assertTrue(wt_prod.is_dir())
+        self.assertIn("unable to resolve research root", ctx["closeout"]["summary"])
+
+        # (e) v1 close_batch fails closed when .hflow/research.json is malformed
+        self.assertTrue(bool(v1_driver._worktree_unmerged_research_reason(wt, str(self.repo), "hf-malformed-1198", self.base)))
+
+    def test_vrd_1198_aborted_formation_gc_preserves_spec_only_ignored_research(self):
+        # P0 #2: FormationOrchestrator._cleanup_aborted_scratch forwards run={"spec": ...}
+        # to worktree_gc.plan_run_git_gc so ignored research under spec-only internal/findings
+        # produces keep/unpromoted_research and is not removed.
+        from hflow.executor import HerdrFleetWorkerExecutor
+        from hflow.formations import FormationOrchestrator
+        from hflow import worktree_gc
+
+        research_dir = "internal/findings"
+        self.write(self.repo / ".gitignore", f"/{research_dir}/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "Ignore internal findings")
+        base_sha = self.git("rev-parse", "HEAD")
+
+        wt = self._branch_worktree("hf-aborted-spec-root")
+        ignored_doc = self.write(wt / research_dir / "2027-01-01-study/findings.md", "# Ignored Study\n")
+
+        spec = ExecutionSpec(
+            "task-abort-spec", "proj", str(self.repo), "Aborted spec root", "Keep ignored research",
+            research=ResearchPolicy.from_dict({"rootDir": research_dir}),
+            target_branch="main",
+        )
+        run_id = self.record_run("run-abort-spec-root")["run_id"]
+        self.ledger.register_attempt(
+            run_id, spec.task_id, "att-abort-spec", runner="mock",
+            work_dir=str(wt), branch="hf-aborted-spec-root", status="running",
+        )
+        orch = FormationOrchestrator(spec, HerdrFleetWorkerExecutor(spec, ledger=self.ledger), ledger=self.ledger)
+        orch.run_id = run_id
+        orch.base_sha = base_sha
+
+        captured_plans = []
+        orig_plan = worktree_gc.plan_run_git_gc
+
+        def spy_plan(*args, **kwargs):
+            plans = orig_plan(*args, **kwargs)
+            captured_plans.extend(plans)
+            return plans
+
+        with patch.object(worktree_gc, "plan_run_git_gc", side_effect=spy_plan):
+            # Join synchronously via deterministic thread stub so the test never flakes
+            real_thread = __import__("threading").Thread
+
+            class _SyncThread(real_thread):
+                def start(self):
+                    self.run()
+
+                def join(self, timeout=None):
+                    return None
+
+            with patch("hflow.formations.Thread", _SyncThread):
+                orch._cleanup_aborted_scratch()
+
+        self.assertEqual(len(captured_plans), 1)
+        self.assertEqual(captured_plans[0].action, "keep")
+        self.assertEqual(captured_plans[0].reason, "unpromoted_research")
+        self.assertTrue(wt.is_dir())
+        self.assertTrue(ignored_doc.is_file())
+
+    def test_vrd_1198_literal_backslash_discovery_salvage_and_crlf_closeout_cmd(self):
+        # P0 #3: POSIX literal backslash filename under research dir is discovered verbatim
+        # and salvaged cleanly instead of being treated as deleted.
+        if os.sep == "/":
+            self.write(self.repo / ".gitignore", "/docs/research/\n")
+            self.git("add", ".gitignore")
+            self.git("commit", "-qm", "Ignore research dir for backslash test")
+            wt = self._branch_worktree("hf-backslash-doc")
+            rel_bs = "docs/research/2027-01-01-bs/a\\b.md"
+            bs_file = wt / "docs/research/2027-01-01-bs" / "a\\b.md"
+            bs_file.parent.mkdir(parents=True, exist_ok=True)
+            bs_file.write_text("# Literal Backslash Report\n", encoding="utf-8")
+
+            disc = research.discover_worktree_research(wt, research_dir="docs/research")
+            self.assertIn(rel_bs, disc["ignored"])
+            self.assertIn(rel_bs, disc["all_files"])
+            self.assertNotIn("docs/research/2027-01-01-bs/a/b.md", disc["all_files"])
+
+            run = self.record_run("run-backslash-salvage")
+            self.ledger.register_attempt(
+                run["run_id"], self.spec.task_id, "att-bs", runner="mock",
+                work_dir=str(wt), branch="hf-backslash-doc", status="completed",
+            )
+            notes: list[str] = []
+            cleanup_fn = cli._build_run_cleanup_fn(
+                self.ledger.list_attempts(run["run_id"]),
+                repo_path=str(self.repo),
+                main_work_dir=str(wt),
+                ledger=self.ledger,
+                run=run,
+                research_policy=ResearchPolicy(),
+                notes=notes,
+            )
+            self.assertIsNotNone(cleanup_fn)
+            assert cleanup_fn is not None
+            outcome = cleanup_fn()
+            self.assertTrue(outcome["ok"], outcome["errors"])
+            self.assertTrue(any("已归档 1 个研究文件" in line for line in notes))
+            manifests = self.ledger.list_manifests(run["run_id"])
+            salvaged_entries = [
+                entry for m in manifests for entry in m.entries if entry.kind == "research_salvage"
+            ]
+            self.assertEqual(len(salvaged_entries), 1)
+            self.assertEqual(
+                Path(salvaged_entries[0].uri).read_text(encoding="utf-8"),
+                "# Literal Backslash Report\n",
+            )
+
+        # P1 #10: qa_closeout._default_closeout_cmd preserves distinct CR and LF bytes
+        from hflow import qa_closeout
+        proc = qa_closeout._default_closeout_cmd(
+            [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'?? a\\rb\\x00?? a\\nb\\x00')"],
+            cwd=str(self.repo),
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(qa_closeout._closeout_dirty_paths(proc.stdout), {"a\rb": "??", "a\nb": "??"})
+
+    def test_vrd_1198_sentinels_even_backslashes_atx_heading_and_comment_escaping(self):
+        # P0 #5: Even backslashes before multiline inline code span preserve example body,
+        # and an unpaired sentinel between two valid inline spans preceded by \\ fails closed.
+        index_path = self.repo / "docs/research/INDEX.md"
+        even_bs_doc = (
+            "# Maintainer Guide\n\n"
+            f"Prefix \\\\`example\n{research.INDEX_START_MARKER}\nkept even-bs body\n{research.INDEX_END_MARKER}\nend` tail.\n"
+        )
+        self.write(index_path, even_bs_doc)
+        research.sync_index(self.repo)
+        synced = index_path.read_text(encoding="utf-8")
+        self.assertIn("kept even-bs body", synced)
+
+        unpaired_between_spans = (
+            f"Prefix \\\\`a` {research.INDEX_START_MARKER} `b`\n"
+        )
+        self.write(index_path, unpaired_between_spans)
+        with self.assertRaisesRegex(research.ResearchError, "Malformed research index sentinel"):
+            research.sync_index(self.repo)
+
+        # P1 #8: Indented sentinel examples immediately following an ATX heading are ignored
+        # as an indented code block rather than failing as paragraph continuation.
+        heading_then_indented = (
+            "# Maintainer Heading\n"
+            f"    {research.INDEX_START_MARKER}\n"
+            "    indented immediately after heading\n"
+            f"    {research.INDEX_END_MARKER}\n"
+        )
+        self.write(index_path, heading_then_indented)
+        research.sync_index(self.repo)
+        synced_heading = index_path.read_text(encoding="utf-8")
+        self.assertIn("indented immediately after heading", synced_heading)
+
+        # P1 #8: Topic title/summary containing literal sentinel comment renders escaped so
+        # subsequent sync_index succeeds without failing sentinel validation.
+        self.write(
+            self.repo / "docs/research/2027-01-01-sentinel-title/SUMMARY.md",
+            (
+                "---\n"
+                "topic_id: 2027-01-01-sentinel-title\n"
+                f'title: "Notes about {research.INDEX_START_MARKER} marker"\n'
+                "date: 2027-01-01\n"
+                "status: active\n"
+                f'summary: "Uses {research.INDEX_END_MARKER} safely"\n'
+                "---\n# Sentinel Title\n"
+            ),
+        )
+        first_sync = research.sync_index(self.repo)
+        self.assertTrue(first_sync["ok"])
+        rendered = index_path.read_text(encoding="utf-8")
+        self.assertIn("&lt;!-- hflow-research-index:start --&gt;", rendered)
+        self.assertIn("&lt;!-- hflow-research-index:end --&gt;", rendered)
+        second_sync = research.sync_index(self.repo)
+        self.assertTrue(second_sync["ok"])
+
+    def test_vrd_1198_create_mixed_case_preserves_summary_and_lowercase_summary_no_clobber(self):
+        # P0 #6: promote_research(..., create_topic=True) with mixed-case date-prefixed
+        # topic_ref matching an existing topic preserves the existing SUMMARY.md intact.
+        topic_id = "2027-01-01-existing-study"
+        summary_path = self.repo / "docs/research" / topic_id / "SUMMARY.md"
+        long_body = "# Existing Deep Study\n\n" + ("Detailed evidence paragraph.\n" * 60)
+        self.write(
+            summary_path,
+            f"---\nschema_version: 1\ntopic_id: {topic_id}\ntitle: Existing Deep Study\ndate: 2027-01-01\nstatus: active\n---\n\n{long_body}",
+        )
+        addendum = self.write(self.root / "02-addendum.md", "# Addendum\n\nExtra findings.\n")
+        res = research.promote_research(
+            self.repo,
+            topic_ref="2027-01-01-Existing-Study",
+            create_topic=True,
+            from_paths=[addendum],
+        )
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["topic_created"])
+        self.assertEqual(res["topic_id"], topic_id)
+        updated_summary = summary_path.read_text(encoding="utf-8")
+        self.assertIn("Detailed evidence paragraph.", updated_summary)
+        self.assertGreater(len(updated_summary), len(long_body))
+        self.assertTrue((self.repo / "docs/research" / topic_id / "02-addendum.md").is_file())
+
+        # P0 #7: Promoting a lowercase summary.md (or --as summary.md) into a new topic writes
+        # only canonical SUMMARY.md preserving the promoted payload without stub clobbering.
+        lower_src = self.write(self.root / "summary.md", "# Promoted Lowercase Summary\n\nKey conclusions here.\n")
+        res_lower = research.promote_research(
+            self.repo,
+            topic_ref="lower-summary-topic",
+            create_topic=True,
+            date="2027-01-01",
+            from_paths=[lower_src],
+        )
+        self.assertTrue(res_lower["ok"])
+        self.assertTrue(res_lower["topic_created"])
+        self.assertEqual(
+            [item["dest"] for item in res_lower["items"]],
+            ["docs/research/2027-01-01-lower-summary-topic/SUMMARY.md"],
+        )
+        new_topic_dir = self.repo / "docs/research/2027-01-01-lower-summary-topic"
+        actual_names = sorted(p.name for p in new_topic_dir.iterdir())
+        self.assertEqual(actual_names, ["SUMMARY.md"])
+        written_summary = (new_topic_dir / "SUMMARY.md").read_text(encoding="utf-8")
+        self.assertIn("# Promoted Lowercase Summary", written_summary)
+        self.assertIn("Key conclusions here.", written_summary)
+        self.assertNotIn("Summarize key findings, decisions, and references here.", written_summary)
+
+        # Also test --as summary.md on an arbitrarily named source file
+        other_src = self.write(self.root / "draft.md", "# Draft As Summary\n\nFinal verdict body.\n")
+        res_as = research.promote_research(
+            self.repo,
+            topic_ref="as-summary-topic",
+            create_topic=True,
+            date="2027-01-01",
+            from_paths=[other_src],
+            target_name="summary.md",
+        )
+        self.assertEqual(
+            [item["dest"] for item in res_as["items"]],
+            ["docs/research/2027-01-01-as-summary-topic/SUMMARY.md"],
+        )
+        as_dir = self.repo / "docs/research/2027-01-01-as-summary-topic"
+        self.assertEqual(sorted(p.name for p in as_dir.iterdir()), ["SUMMARY.md"])
+        self.assertIn("Final verdict body.", (as_dir / "SUMMARY.md").read_text(encoding="utf-8"))
+
+    def test_vrd_1198_scope_classification_glob_root_and_whitespace(self):
+        # P1 #9 + P2 #12: Literal research roots with glob metacharacters and whitespace scopes
+        # use exact NFA inclusion/overlap against the escaped literal root.
+        self.assertEqual(
+            research._classify_research_write_scope(["docs/notesv/report.md"], "docs/notes[v1]"),
+            ("none", []),
+        )
+        self.assertEqual(
+            research._classify_research_write_scope(["docs/notes[[]v1]/**"], "docs/notes[v1]"),
+            ("dir", ["docs/notes[[]v1]/**"]),
+        )
+        self.assertEqual(
+            research._classify_research_write_scope(["docs/notes[v1]"], "docs/notes[v1]"),
+            ("none", []),
+        )
+        self.assertEqual(
+            research._classify_research_write_scope(["docs/notes[[]v1]/2027-01-01-study/report.md"], "docs/notes[v1]"),
+            ("files", ["docs/notes[[]v1]/2027-01-01-study/report.md"]),
+        )
+        self.assertEqual(
+            research._classify_research_write_scope(["docs/notes[[]v1]/"], "docs/notes[v1]"),
+            ("dir", ["docs/notes[[]v1]"]),
+        )
+        self.assertEqual(
+            research._classify_research_write_scope(["docs "], "docs/research"),
+            ("none", []),
+        )
+        self.assertEqual(
+            research._classify_research_write_scope(["docs/"], "docs/notes[v1]"),
+            ("dir", ["docs"]),
+        )
+        directive_escaped = research.build_worker_research_persistence_directive(
+            research_dir="docs/notes[v1]", runner="codex", allowed_paths=["docs/notes[[]v1]/**"],
+        )
+        self.assertIn("docs/notes[v1]/<YYYY-MM-DD>-<slug>/", directive_escaped)
+        directive_unrelated = research.build_worker_research_persistence_directive(
+            research_dir="docs/notes[v1]", runner="codex", allowed_paths=["docs/notesv/report.md"],
+        )
+        self.assertIn("不要越界直接写入 `docs/notes[v1]/`", directive_unrelated)
+        self.assertNotIn("docs/notes[v1]/<YYYY-MM-DD>-<slug>/", directive_unrelated)
+        directive_ws = research.build_worker_research_persistence_directive(
+            research_dir="docs/research", runner="codex", allowed_paths=["docs "],
+        )
+        self.assertIn("不要越界直接写入 `docs/research/`", directive_ws)
+        self.assertNotIn("docs/research/<YYYY-MM-DD>-<slug>/", directive_ws)

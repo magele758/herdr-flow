@@ -198,25 +198,39 @@ def _call_run_cmd(
     if run_cmd is None:
         try:
             io_kwargs: dict[str, Any] = (
-                {"input": input_text} if input_text is not None else {"stdin": subprocess.DEVNULL}
+                {"input": input_text.encode("utf-8", errors="surrogateescape")}
+                if input_text is not None
+                else {"stdin": subprocess.DEVNULL}
             )
             proc = subprocess.run(
                 argv,
                 cwd=cwd,
                 capture_output=True,
-                text=True,
-                errors="replace",
                 timeout=timeout,
                 env=env,
                 check=False,
                 **io_kwargs,
             )
-            return _normalize_proc(proc)
+            return SimpleNamespace(
+                returncode=proc.returncode,
+                stdout=(proc.stdout or b"").decode("utf-8", errors="surrogateescape"),
+                stderr=(proc.stderr or b"").decode("utf-8", errors="surrogateescape"),
+            )
         except subprocess.TimeoutExpired as exc:
+            out_raw = exc.stdout
+            err_raw = exc.stderr
             return SimpleNamespace(
                 returncode=124,
-                stdout=str(exc.stdout or ""),
-                stderr=str(exc.stderr or f"Command timed out after {timeout}s"),
+                stdout=(
+                    out_raw.decode("utf-8", errors="surrogateescape")
+                    if isinstance(out_raw, bytes)
+                    else str(out_raw or "")
+                ),
+                stderr=(
+                    err_raw.decode("utf-8", errors="surrogateescape")
+                    if isinstance(err_raw, bytes)
+                    else str(err_raw or f"Command timed out after {timeout}s")
+                ),
             )
         except OSError as exc:
             return SimpleNamespace(returncode=127, stdout="", stderr=str(exc))
@@ -284,19 +298,49 @@ def _is_github_remote_url(remote_url: str) -> bool:
     return bool(_GITHUB_SCP_RE.match(url))
 
 
+def _unescape_git_c_quoted(raw: str) -> str:
+    """Decode Git C-quoted porcelain path without translating literal backslashes into slashes."""
+    if not (len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"'):
+        return raw
+    inner = raw[1:-1]
+    out = bytearray()
+    i = 0
+    n = len(inner)
+    simple = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+    while i < n:
+        ch = inner[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = inner[i + 1]
+            if nxt in simple:
+                out.append(simple[nxt])
+                i += 2
+                continue
+            if i + 3 < n and all(c in "01234567" for c in inner[i + 1 : i + 4]):
+                out.append(int(inner[i + 1 : i + 4], 8) & 0xFF)
+                i += 4
+                continue
+        out.extend(ch.encode("utf-8", errors="surrogateescape"))
+        i += 1
+    return out.decode("utf-8", errors="surrogateescape")
+
+
 def _parse_porcelain_v1(output: str) -> dict[str, str]:
-    """Parse `git status --porcelain=v1` lines into `{path: xy}` excluding `.hflow/`."""
+    """Parse `git status --porcelain=v1` (NUL-separated `-z` or legacy line output) excluding `.hflow/`."""
+    if not output:
+        return {}
+    if "\0" in output:
+        return qa_closeout._closeout_dirty_paths(output)
     dirty: dict[str, str] = {}
-    for line in (output or "").splitlines():
+    for line in output.splitlines():
         if len(line) < 4:
             continue
         xy = line[:2]
-        raw_path = line[3:].strip()
-        if " -> " in raw_path:
-            raw_path = raw_path.split(" -> ", 1)[1].strip()
-        if len(raw_path) >= 2 and raw_path[0] == '"' and raw_path[-1] == '"':
-            raw_path = raw_path[1:-1]
-        norm = raw_path.replace("\\", "/")
+        raw_path = line[3:]
+        if " -> " in raw_path and not raw_path.startswith('"'):
+            raw_path = raw_path.split(" -> ", 1)[1]
+        elif '" -> "' in raw_path:
+            raw_path = '"' + raw_path.split('" -> "', 1)[1]
+        norm = _unescape_git_c_quoted(raw_path)
         while norm.startswith("./"):
             norm = norm[2:]
         norm = norm.lstrip("/")
@@ -1559,7 +1603,10 @@ def _collect_diff_context(
     """Collect `(diff_stat, bounded_diff_excerpt, full_diff_text, dirty_files)` read-only."""
     status_proc = _call_run_cmd(
         run_cmd,
-        ["git", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"],
+        [
+            "git", "status", "--porcelain=v1", "-z", "--no-renames",
+            "--untracked-files=all", "--ignore-submodules=none",
+        ],
         cwd=work_dir,
         timeout=15,
     )
@@ -2805,6 +2852,8 @@ class DeliveryEngine:
             work,
             "status",
             "--porcelain=v1",
+            "-z",
+            "--no-renames",
             "--untracked-files=all",
             "--ignore-submodules=none",
             timeout=15,
@@ -3083,6 +3132,8 @@ class DeliveryEngine:
             work,
             "status",
             "--porcelain=v1",
+            "-z",
+            "--no-renames",
             "--untracked-files=all",
             "--ignore-submodules=none",
             timeout=15,

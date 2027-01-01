@@ -2944,8 +2944,9 @@ def _worktree_unmerged_research_reason(wt: Path, repo_root: str, branch: str | N
     if getattr(head_res, "returncode", 1) == 0:
         repo_head = str(getattr(head_res, "stdout", "") or "").strip()
     try:
+        resolved_dir = research_mod.resolve_research_root(wt, strict_config=True).relative_dir
         discovered = research_mod.discover_worktree_research(
-            wt, base_sha=repo_head or str(base_sha or ""),
+            wt, research_dir=resolved_dir, base_sha=repo_head or str(base_sha or ""),
         )
     except Exception:
         return "unreadable research files"

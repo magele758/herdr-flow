@@ -1939,7 +1939,7 @@ class FormationOrchestrator:
             resolution = research.resolve_research_root(
                 resolved,
                 spec_policy=getattr(self.spec, "research", None),
-                strict_config=False,
+                strict_config=True,
             )
             result = research.salvage_worktree_research(
                 resolved,
@@ -2057,7 +2057,7 @@ class FormationOrchestrator:
                 plans = worktree_gc.plan_run_git_gc(
                     self.repo, self.ledger.list_attempts(self.run_id), run_id=self.run_id,
                     target_branch=self.spec.target_branch or "HEAD", base_sha=self.base_sha,
-                    discard_unmerged=False,
+                    discard_unmerged=False, run={"spec": self.spec.to_dict()},
                 )
                 worktree_gc.apply_run_git_gc(plans)
             except Exception:
