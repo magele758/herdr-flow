@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import inspect
 import math
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -1372,15 +1373,21 @@ def _allowed_research_path(rel_path: str, allowed_paths: list[str]) -> bool:
     literal_patterns: list[str] = []
     glob_patterns: list[str] = []
     for raw_pat in allowed_paths:
-        pat = str(raw_pat or "")
-        if not pat:
-            continue
-        if "\0" in pat or pat.startswith("/") or ".." in Path(pat).parts:
+        if not isinstance(raw_pat, str) or not raw_pat.strip():
+            return False
+        pat = raw_pat
+        if "\0" in pat or pat.startswith("/") or ntpath.splitdrive(pat)[0] or ".." in Path(pat).parts:
             return False
         if "\\" in pat or not any(ch in pat for ch in "*?"):
             literal_patterns.append(pat)
         else:
             glob_patterns.append(pat)
+    from . import memory
+    if glob_patterns:
+        try:
+            memory._normalize_paths(glob_patterns)
+        except Exception:
+            return False
     for pat in literal_patterns:
         # Literal POSIX path (including Next.js/SvelteKit routes like 'web/[id].tsx'
         # and backslash filenames like 'a\\b.md'): match strictly via Path.is_relative_to.
@@ -1391,7 +1398,6 @@ def _allowed_research_path(rel_path: str, allowed_paths: list[str]) -> bool:
             pass
     if not glob_patterns:
         return False
-    from . import memory
     try:
         return bool(memory.path_matches_scope(normalized, glob_patterns))
     except Exception:
@@ -1460,9 +1466,21 @@ def _sync_research_index(
         if not has_dirty_research:
             if not base:
                 return None
-            disc = research.discover_worktree_research(work_res, research_dir=research_dir, base_sha=base)
-            committed = disc.get("committed_new") or ()
-            if not any(in_scope(path) for path in committed):
+            # Include all committed changes (adds, edits, type changes, AND deletions) without
+            # Git pathspec filtering so APFS case aliases, literal-magic roots, and committed
+            # deletions all trigger index refresh cleanly.
+            diff = git("git", "diff", "--name-only", "-z", "--no-renames", f"{base}..HEAD")
+            if diff.returncode:
+                return None
+            found_committed = False
+            for raw_p in diff.stdout.split("\0"):
+                if not raw_p:
+                    continue
+                rest = _strip_alias_prefix(raw_p)
+                if rest is not None and (in_scope(raw_p) or in_scope(prefix + rest)):
+                    found_committed = True
+                    break
+            if not found_committed:
                 return None
         ls_proc = git("git", "ls-files", "-z")
         if ls_proc.returncode:
@@ -1798,16 +1816,17 @@ def run_closeout(
                 emit_event=False,
             )
             if generated:
+                written_inode, written_sha256 = research._snapshot_index_identity(work, research_dir)
+
                 def _rollback_generated_index() -> None:
-                    try:
-                        if had_index_before and prior_index_bytes is not None:
-                            research.atomic_write_contained(work, index_parts, prior_index_bytes)
-                        else:
-                            idx_file = work.joinpath(*generated.split("/"))
-                            if idx_file.exists() and not idx_file.is_symlink():
-                                idx_file.unlink()
-                    except Exception:
-                        pass
+                    research._rollback_index_if_unchanged(
+                        work,
+                        research_dir,
+                        written_inode=written_inode,
+                        written_sha256=written_sha256,
+                        had_before=had_index_before,
+                        prior_bytes=prior_index_bytes,
+                    )
 
                 # Re-evaluate repository rules with the generated INDEX.md present on disk so a
                 # rule that rejects INDEX.md cannot be bypassed; roll back cleanly on denial.

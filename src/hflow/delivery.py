@@ -23,6 +23,7 @@ import hashlib
 import inspect
 import json
 import math
+import ntpath
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -366,15 +367,21 @@ def _path_in_allowed(rel_path: str, allowed_paths: list[str]) -> bool:
     literal_patterns: list[str] = []
     glob_patterns: list[str] = []
     for raw_pat in allowed_paths:
-        pat = str(raw_pat or "")
-        if not pat:
-            continue
-        if "\0" in pat or pat.startswith("/") or ".." in Path(pat).parts:
+        if not isinstance(raw_pat, str) or not raw_pat.strip():
+            return False
+        pat = raw_pat
+        if "\0" in pat or pat.startswith("/") or ntpath.splitdrive(pat)[0] or ".." in Path(pat).parts:
             return False
         if "\\" in pat or not any(ch in pat for ch in "*?"):
             literal_patterns.append(pat)
         else:
             glob_patterns.append(pat)
+    from . import memory
+    if glob_patterns:
+        try:
+            memory._normalize_paths(glob_patterns)
+        except Exception:
+            return False
     for pat in literal_patterns:
         try:
             if Path(norm_path).is_relative_to(Path(pat)):
@@ -383,7 +390,6 @@ def _path_in_allowed(rel_path: str, allowed_paths: list[str]) -> bool:
             pass
     if not glob_patterns:
         return False
-    from . import memory
     try:
         return bool(memory.path_matches_scope(norm_path, glob_patterns))
     except Exception:
@@ -2477,6 +2483,7 @@ class DeliveryEngine:
         result: DeliveryResult,
         *,
         selective: bool = False,
+        rule_stages: Sequence[str] = ("closeout", "release"),
     ) -> tuple[bool, str]:
         """Commit dirty files (excluding `.hflow/`) on the current work branch without merging."""
         status_args = ["git", "status", "--porcelain=v1", "-z", "--no-renames",
@@ -2535,35 +2542,38 @@ class DeliveryEngine:
                 emit_event=False,
             )
             if generated:
+                written_inode, written_sha256 = research._snapshot_index_identity(work_path, research_dir)
+
                 def _rollback_delivery_index() -> None:
-                    try:
-                        if had_index_before and prior_index_bytes is not None:
-                            research.atomic_write_contained(work_path, index_parts, prior_index_bytes)
-                        else:
-                            idx_file = work_path.joinpath(*generated.split("/"))
-                            if idx_file.exists() and not idx_file.is_symlink():
-                                idx_file.unlink()
-                    except Exception:
-                        pass
+                    research._rollback_index_if_unchanged(
+                        work_path,
+                        research_dir,
+                        written_inode=written_inode,
+                        written_sha256=written_sha256,
+                        had_before=had_index_before,
+                        prior_bytes=prior_index_bytes,
+                    )
 
                 repo_target = Path(result.repo_path or work)
-                try:
-                    post_rules = repo_rules.evaluate_repo_rules(
-                        repo_target,
-                        stage="release",
-                        work_dir=work_path,
-                        target_sha=head_sha,
-                        base_sha=target_sha or diff_base,
-                        apply=True,
-                        run_id=result.run_id,
-                        repo_hint=repo_target,
-                    )
-                except ValueError as exc:
-                    _rollback_delivery_index()
-                    return False, f"Repository rules: {exc}"
-                if post_rules.blocked or not post_rules.passed:
-                    _rollback_delivery_index()
-                    return False, post_rules.summary or "Blocked by repository rules"
+                stages_to_check = tuple(dict.fromkeys(str(s) for s in (rule_stages or ("closeout",)) if str(s))) or ("closeout",)
+                for stage_name in stages_to_check:
+                    try:
+                        post_rules = repo_rules.evaluate_repo_rules(
+                            repo_target,
+                            stage=stage_name,
+                            work_dir=work_path,
+                            target_sha=head_sha,
+                            base_sha=target_sha or diff_base,
+                            apply=True,
+                            run_id=result.run_id,
+                            repo_hint=repo_target,
+                        )
+                    except ValueError as exc:
+                        _rollback_delivery_index()
+                        return False, f"Repository rules: {exc}"
+                    if post_rules.blocked or not post_rules.passed:
+                        _rollback_delivery_index()
+                        return False, post_rules.summary or "Blocked by repository rules"
                 if result.run_id:
                     try:
                         research._emit_research_event(
@@ -3582,7 +3592,9 @@ class DeliveryEngine:
             result.status = "closing_out"
             self._persist(result)
             if "closeout_commit" not in result.completed_steps:
-                ok, err = self._commit_worktree(spec, work, result, selective=selective_staging)
+                ok, err = self._commit_worktree(
+                    spec, work, result, selective=selective_staging, rule_stages=stages_to_eval,
+                )
                 if not ok:
                     return self._escalate(
                         result, policy, status="failed", decision=None,
@@ -3707,7 +3719,9 @@ class DeliveryEngine:
                 result.status = "closing_out"
                 self._persist(result)
                 if "closeout_commit" not in result.completed_steps:
-                    ok, err = self._commit_worktree(spec, work, result, selective=selective_staging)
+                    ok, err = self._commit_worktree(
+                    spec, work, result, selective=selective_staging, rule_stages=stages_to_eval,
+                )
                     if not ok:
                         return self._escalate(
                             result, policy, status="failed", decision=None,
@@ -3739,7 +3753,9 @@ class DeliveryEngine:
                 result.status = "closing_out"
                 self._persist(result)
                 if "closeout_commit" not in result.completed_steps:
-                    ok, err = self._commit_worktree(spec, work, result, selective=selective_staging)
+                    ok, err = self._commit_worktree(
+                    spec, work, result, selective=selective_staging, rule_stages=stages_to_eval,
+                )
                     if not ok:
                         return self._escalate(
                             result, policy, status="failed", decision=None,
@@ -3770,7 +3786,9 @@ class DeliveryEngine:
                     self._mark_step(result, "pr_branch", {"branch": new_branch})
 
                 if "closeout_commit" not in result.completed_steps:
-                    ok, err = self._commit_worktree(spec, work, result, selective=selective_staging)
+                    ok, err = self._commit_worktree(
+                    spec, work, result, selective=selective_staging, rule_stages=stages_to_eval,
+                )
                     if not ok:
                         return self._escalate(
                             result, policy, status="failed", decision=None,

@@ -2449,31 +2449,16 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                     from_paths=[lock_src], on_conflict="fail",
                 )
 
-        # P0 #3: Exclusive-write O_EXCL fallback must unlink partial file on ENOSPC so retries succeed cleanly
+        # P0 #3: Exclusive write fails closed via kernel os.link without publishing a partial file
         research.init_topic(self.repo, slug="enospc-topic", date="2027-01-01", title="ENOSPC Topic")
         enospc_src = self.write(self.root / "enospc/payload.md", "# Full Payload\n" + ("x" * 200) + "\n")
-        real_write = os.write
-        write_calls = {"n": 0}
-
-        def enospc_on_second_write(fd, buf):
-            # First write goes to staging temp file; fault-inject on fallback O_EXCL write
-            write_calls["n"] += 1
-            if write_calls["n"] == 2:
-                partial = bytes(buf)[:10]
-                real_write(fd, partial)
-                raise OSError(_errno.ENOSPC, "No space left on device")
-            return real_write(fd, buf)
-
-        with (
-            patch.object(os, "link", side_effect=OSError(_errno.EPERM, "hard links unsupported")),
-            patch.object(os, "write", side_effect=enospc_on_second_write),
-        ):
-            with self.assertRaises(OSError):
+        with patch.object(os, "link", side_effect=OSError(_errno.EPERM, "hard links unsupported")):
+            with self.assertRaises(research.ResearchPathError):
                 research.promote_research(
                     self.repo, topic_ref="enospc-topic", from_paths=[enospc_src], on_conflict="fail",
                 )
         dest_after_enospc = self.repo / "docs/research/2027-01-01-enospc-topic/payload.md"
-        self.assertFalse(dest_after_enospc.exists(), "Truncated destination must be unlinked on ENOSPC")
+        self.assertFalse(dest_after_enospc.exists(), "Exclusive failure must never create partial destination")
         retry_after_enospc = research.promote_research(
             self.repo, topic_ref="enospc-topic", from_paths=[enospc_src], on_conflict="fail",
         )
@@ -2586,32 +2571,20 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         with self.assertRaisesRegex(research.ResearchError, "Malformed .git"):
             research._resolve_repo_lock_path(broken_git_dir, self.home)
 
-        # P0 #3: Exclusive O_EXCL fallback must (a) preserve a concurrent replacement file (different inode)
-        # and (b) still unlink its own partial file if os.close raises OSError.
+        # P0 #3: Exclusive atomic_write_contained uses kernel os.link only: concurrent replacement
+        # raises ResearchConflictError and os.link failure never deletes or leaves partial destination.
         research.init_topic(self.repo, slug="excl-safety", date="2027-01-01", title="Exclusive Safety")
         excl_topic_dir = self.repo / "docs/research/2027-01-01-excl-safety"
-        real_write = os.write
-        real_close = os.close
+        real_link = os.link
 
-        # (a) Concurrent writer replaces leaf before cleanup runs -> replacement must NOT be deleted
-        replaced = {"done": False}
-        write_count = {"n": 0}
+        def replace_before_link(src, dst, **kwargs):
+            tmp_rep = excl_topic_dir / ".rep-tmp"
+            tmp_rep.write_bytes(b"# Replacement Winner\n")
+            os.replace(tmp_rep, excl_topic_dir / "race-rep.md")
+            return real_link(src, dst, **kwargs)
 
-        def replace_and_fail(fd, buf):
-            write_count["n"] += 1
-            if write_count["n"] == 2 and not replaced["done"]:
-                replaced["done"] = True
-                tmp_rep = excl_topic_dir / ".rep-tmp"
-                tmp_rep.write_bytes(b"# Replacement Winner\n")
-                os.replace(tmp_rep, excl_topic_dir / "race-rep.md")
-                raise OSError(_errno.ENOSPC, "disk full")
-            return real_write(fd, buf)
-
-        with (
-            patch.object(os, "link", side_effect=OSError(_errno.EPERM, "no hard links")),
-            patch.object(os, "write", side_effect=replace_and_fail),
-        ):
-            with self.assertRaises(OSError):
+        with patch.object(os, "link", side_effect=replace_before_link):
+            with self.assertRaises(research.ResearchConflictError):
                 research.atomic_write_contained(
                     self.repo,
                     ("docs", "research", "2027-01-01-excl-safety", "race-rep.md"),
@@ -2619,37 +2592,7 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                     exclusive=True,
                 )
         self.assertEqual((excl_topic_dir / "race-rep.md").read_bytes(), b"# Replacement Winner\n")
-
-        # (b) os.close error after write must still clean up our own file
-        close_failed = {"done": False}
-        seen_excl_fd = {"fd": None}
-        real_open = os.open
-
-        def track_excl_open(path, flags, *args, **kwargs):
-            fd = real_open(path, flags, *args, **kwargs)
-            if path == "close-err.md" and (flags & os.O_EXCL):
-                seen_excl_fd["fd"] = fd
-            return fd
-
-        def fail_excl_close(fd):
-            real_close(fd)
-            if fd == seen_excl_fd["fd"] and not close_failed["done"]:
-                close_failed["done"] = True
-                raise OSError(_errno.EIO, "delayed close I/O error")
-
-        with (
-            patch.object(os, "link", side_effect=OSError(_errno.EPERM, "no hard links")),
-            patch.object(os, "open", side_effect=track_excl_open),
-            patch.object(os, "close", side_effect=fail_excl_close),
-        ):
-            with self.assertRaises(OSError):
-                research.atomic_write_contained(
-                    self.repo,
-                    ("docs", "research", "2027-01-01-excl-safety", "close-err.md"),
-                    b"# Partial Close Err\n",
-                    exclusive=True,
-                )
-        self.assertFalse((excl_topic_dir / "close-err.md").exists())
+        self.assertFalse(any(p.name.startswith(".hflow-research-") for p in excl_topic_dir.iterdir()))
 
         # P0 #4: Committed Git type-change (tracked symlink -> regular Markdown file) discovered
         if os.sep == "/":
@@ -2815,3 +2758,193 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         )
         self.assertIn("docs/research/<YYYY-MM-DD>-<slug>/", direct_bad)
         self.assertNotIn("../other-notes", direct_bad)
+
+    def test_vrd_a639_all_nine_defects(self):
+        from types import SimpleNamespace
+        from hflow import delivery, qa_closeout, repo_rules, v1_driver
+        from hflow.executor import HerdrFleetWorkerExecutor
+
+        # P0 #1: Malformed entry (C:/* or empty string) anywhere in allowed_paths fails closed
+        # even when an earlier literal entry (web/[id].tsx) would otherwise match.
+        for bad_scope in (["web/[id].tsx", "C:/*"], ["web/[id].tsx", ""], ["web/[id].tsx", "   "]):
+            self.assertFalse(qa_closeout._allowed_research_path("web/[id].tsx", bad_scope), bad_scope)
+            self.assertFalse(delivery._path_in_allowed("web/[id].tsx", bad_scope), bad_scope)
+
+        # P0 #2: Lock resolution rejects ordinary non-Git gitdir targets, embedded NUL pointers
+        # (raising ResearchError, never raw ValueError), and unreachable GIT_DIR even when .git exists.
+        plain_dir = self.root / "plain-not-git"
+        plain_dir.mkdir()
+        fake_wt = self.root / "fake-wt-plain"
+        fake_wt.mkdir()
+        (fake_wt / ".git").write_text(f"gitdir: {plain_dir}\n", encoding="utf-8")
+        with self.assertRaisesRegex(research.ResearchError, "not a valid Git directory"):
+            research._resolve_repo_lock_path(fake_wt, self.home)
+
+        nul_wt = self.root / "fake-wt-nul"
+        nul_wt.mkdir()
+        (nul_wt / ".git").write_bytes(b"gitdir: /tmp/bad\x00path\n")
+        with self.assertRaisesRegex(research.ResearchError, "NUL"):
+            research._resolve_repo_lock_path(nul_wt, self.home)
+
+        with patch.dict(os.environ, {"GIT_DIR": str(self.root / "missing-git-dir")}):
+            with self.assertRaisesRegex(research.ResearchError, "GIT_DIR"):
+                research._resolve_repo_lock_path(self.repo, self.home)
+
+        # P0 #4: Delivery _commit_worktree rechecks closeout rules after generating INDEX.md,
+        # rolls back INDEX.md on denial, and does NOT emit research.indexed.
+        wt_dlv = self._branch_worktree("hf-dlv-closeout-rule")
+        self.write(
+            wt_dlv / "docs/research/2027-01-01-dlvrule/SUMMARY.md",
+            "---\ntopic_id: 2027-01-01-dlvrule\ntitle: Delivery Rule\ndate: 2027-01-01\nstatus: active\n---\n# Dlv\n",
+        )
+        self.git("add", "-f", "docs/research/2027-01-01-dlvrule/SUMMARY.md", cwd=wt_dlv)
+        self.git("commit", "-qm", "Commit dlv research", cwd=wt_dlv)
+        dlv_idx = wt_dlv / "docs/research/INDEX.md"
+        if dlv_idx.exists():
+            dlv_idx.unlink()
+        dlv_run_id = self.record_run("run-dlv-closeout-rule")["run_id"]
+        engine = delivery.DeliveryEngine(ledger=self.ledger)
+        dlv_res = delivery.DeliveryResult(
+            delivery_id="dlv-closeout-rule",
+            run_id=dlv_run_id,
+            repo_path=str(self.repo),
+            branch="hf-dlv-closeout-rule",
+            target_branch="main",
+            target="local_commit",
+        )
+        seen_stages: list[str] = []
+
+        def reject_closeout_on_index(_repo, **kwargs):
+            stage = kwargs.get("stage", "")
+            seen_stages.append(stage)
+            if stage == "closeout" and (Path(kwargs["work_dir"]) / "docs/research/INDEX.md").exists():
+                return SimpleNamespace(
+                    stage=stage, passed=False, blocked=True,
+                    summary="closeout rule forbids INDEX.md", matched_packs=[], results=[],
+                )
+            return SimpleNamespace(stage=stage, passed=True, blocked=False, summary="ok", matched_packs=[], results=[])
+
+        with patch.object(repo_rules, "evaluate_repo_rules", side_effect=reject_closeout_on_index):
+            ok_c, err_c = engine._commit_worktree(
+                self.spec, str(wt_dlv), dlv_res, rule_stages=("closeout",),
+            )
+        self.assertFalse(ok_c)
+        self.assertIn("closeout rule forbids INDEX.md", err_c)
+        self.assertIn("closeout", seen_stages)
+        self.assertFalse(dlv_idx.exists())
+        self.assertEqual([ev for ev in self.ledger.list_events(dlv_run_id) if ev.type == "research.indexed"], [])
+
+        # P0 #5: Denial rollback preserves concurrently modified INDEX.md and never follows symlinked parent
+        rb_dir = self.repo / "docs/research"
+        rb_dir.mkdir(parents=True, exist_ok=True)
+        rb_idx = rb_dir / "INDEX.md"
+        rb_idx.write_bytes(b"# Generated V1\n")
+        w_inode, w_sha = research._snapshot_index_identity(self.repo, "docs/research")
+        # Concurrent writer saves a different INDEX.md before rollback runs -> rollback must NOT overwrite/delete it
+        tmp_conc = rb_dir / ".conc-idx"
+        tmp_conc.write_bytes(b"# Concurrently Saved Index\n")
+        os.replace(tmp_conc, rb_idx)
+        self.assertFalse(
+            research._rollback_index_if_unchanged(
+                self.repo, "docs/research",
+                written_inode=w_inode, written_sha256=w_sha, had_before=False, prior_bytes=None,
+            )
+        )
+        self.assertEqual(rb_idx.read_bytes(), b"# Concurrently Saved Index\n")
+
+        # Symlinked parent directory cannot redirect rollback unlink outside worktree
+        outside_dir = self.root / "outside-target"
+        outside_dir.mkdir()
+        outside_victim = outside_dir / "INDEX.md"
+        outside_victim.write_bytes(b"# Outside Victim\n")
+        v_st = os.lstat(outside_victim)
+        v_sha = hashlib.sha256(b"# Outside Victim\n").hexdigest()
+        sym_parent = self.repo / "sym_research"
+        os.symlink(outside_dir, sym_parent)
+        try:
+            self.assertFalse(
+                research._rollback_index_if_unchanged(
+                    self.repo, "sym_research",
+                    written_inode=(v_st.st_dev, v_st.st_ino), written_sha256=v_sha,
+                    had_before=False, prior_bytes=None,
+                )
+            )
+            self.assertTrue(outside_victim.exists())
+        finally:
+            sym_parent.unlink()
+
+        # P0 #6: APFS alias auto-index works with a REAL allowlist (docs/research/**)
+        wt_apfs_scope = self._branch_worktree("hf-apfs-real-scope")
+        self.write(
+            wt_apfs_scope / "DOCS/RESEARCH/2027-01-01-apfsscope/SUMMARY.md",
+            "---\ntopic_id: 2027-01-01-apfsscope\ntitle: APFS Scoped\ndate: 2027-01-01\nstatus: active\n---\n# Scoped\n",
+        )
+        if (wt_apfs_scope / "docs/research/2027-01-01-apfsscope/SUMMARY.md").exists():
+            sc_base = self.git("rev-parse", "HEAD", cwd=wt_apfs_scope)
+            self.git("add", "-f", "DOCS/RESEARCH/2027-01-01-apfsscope/SUMMARY.md", cwd=wt_apfs_scope)
+            self.git("commit", "-qm", "Commit APFS scoped research", cwd=wt_apfs_scope)
+            sc_notes: list[str] = []
+            gen_sc = qa_closeout._sync_research_index(
+                wt_apfs_scope, self.spec, "docs/research", {},
+                base=sc_base,
+                in_scope=lambda p: qa_closeout._allowed_research_path(p, ["docs/research/**"]),
+                git=lambda *args: qa_closeout._default_closeout_cmd(list(args), cwd=str(wt_apfs_scope)),
+                note=sc_notes.append, run_id="",
+            )
+            self.assertIsNotNone(gen_sc, sc_notes)
+            self.assertIn("APFS Scoped", (wt_apfs_scope / "docs/research/INDEX.md").read_text(encoding="utf-8"))
+
+        # P0 #7: Committed deletion of the ONLY research change still triggers index refresh
+        wt_del = self._branch_worktree("hf-committed-del-idx")
+        self.write(
+            wt_del / "docs/research/2027-01-01-todelete/SUMMARY.md",
+            "---\ntopic_id: 2027-01-01-todelete\ntitle: Delete Me\ndate: 2027-01-01\nstatus: active\n---\n# Del\n",
+        )
+        research.sync_index(wt_del)
+        self.git("add", "-f", "docs/research/2027-01-01-todelete/SUMMARY.md", "docs/research/INDEX.md", cwd=wt_del)
+        self.git("commit", "-qm", "Add topic and index", cwd=wt_del)
+        del_base = self.git("rev-parse", "HEAD", cwd=wt_del)
+        self.git("rm", "-q", "docs/research/2027-01-01-todelete/SUMMARY.md", cwd=wt_del)
+        self.git("commit", "-qm", "Delete research topic only", cwd=wt_del)
+        del_notes: list[str] = []
+        gen_del = qa_closeout._sync_research_index(
+            wt_del, self.spec, "docs/research", {},
+            base=del_base, in_scope=lambda _p: True,
+            git=lambda *args: qa_closeout._default_closeout_cmd(list(args), cwd=str(wt_del)),
+            note=del_notes.append, run_id="",
+        )
+        self.assertIsNotNone(gen_del, del_notes)
+        self.assertNotIn("Delete Me", (wt_del / "docs/research/INDEX.md").read_text(encoding="utf-8"))
+
+        # P0 #9: Backtick-prefixed traversal slug '`..' is rejected strictly and never renders docs/research/../
+        tick_slug = "`.."
+        with self.assertRaises(research.ResearchPathError):
+            research.validate_topic_slug_hint(tick_slug)
+        tick_policy = ResearchPolicy.from_dict({"topicSlug": tick_slug})
+        with self.assertRaises(research.ResearchConfigError):
+            research.resolve_research_root(self.repo, spec_policy=tick_policy, strict_config=True)
+        tick_spec = ExecutionSpec("task-tick-slug", "proj", str(self.repo), "Tick slug", "Reject", research=tick_policy)
+        ex_tick = HerdrFleetWorkerExecutor(tick_spec, ledger=self.ledger)
+        d_ex = ex_tick._research_persistence_directive(
+            "", runner="codex", role="worker", readonly=False,
+            allowed_paths=["docs/research/**"], work_dir=str(self.repo),
+        )
+        self.assertIn("docs/research/<YYYY-MM-DD>-<slug>/", d_ex)
+        self.assertNotIn("docs/research/../", d_ex)
+        d_direct = research.build_worker_research_persistence_directive(
+            research_dir="docs/research", runner="codex",
+            allowed_paths=["docs/research/**"], topic_dir="docs/research/`../",
+        )
+        self.assertIn("docs/research/<YYYY-MM-DD>-<slug>/", d_direct)
+        self.assertNotIn("docs/research/../", d_direct)
+        # Also verify v1_driver path
+        self.write(self.repo / ".hflow/research.json", json.dumps({"topicSlug": tick_slug}) + "\n")
+        try:
+            d_v1 = v1_driver._build_launch_research_directive(
+                "", runner="codex", role="worker", readonly=False,
+                allowed_paths=["docs/research/**"], work_dir=str(self.repo), extra_env={},
+            )
+            self.assertIn("docs/research/<YYYY-MM-DD>-<slug>/", d_v1)
+            self.assertNotIn("docs/research/../", d_v1)
+        finally:
+            (self.repo / ".hflow/research.json").unlink(missing_ok=True)

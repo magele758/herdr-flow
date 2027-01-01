@@ -654,15 +654,44 @@ _REPO_LOCKS_GUARD = threading.Lock()
 _REPO_LOCKS: dict[tuple[int, int] | str, threading.Lock] = {}
 
 
+def _is_valid_git_dir(path: Path) -> bool:
+    """Return True iff ``path`` is a real non-symlink Git metadata directory (contains HEAD)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    try:
+        head_st = os.lstat(path / "HEAD")
+    except OSError:
+        return False
+    return stat.S_ISREG(head_st.st_mode)
+
+
 def _resolve_repo_lock_path(workspace_root: Path, eff_home: Path | None) -> Path:
     """Resolve a TMPDIR-independent, APFS-alias-invariant lockfile path for ``workspace_root``.
 
-    Resolves ``.git`` directly via filesystem traversal without spawning a subprocess so a
-    Git command timeout can never silently fall back to a split-brain lock in ``HFLOW_HOME``.
-    Fails closed (raises ``ResearchError``) whenever a ``.git`` entry or ``GIT_DIR`` exists
-    but cannot be resolved to a real directory.
+    Honors ``GIT_DIR`` first (matching Git's precedence), then resolves ``.git`` directly
+    via filesystem traversal without spawning a subprocess so a Git timeout can never fall
+    back to a split-brain lock. Fails closed (raises ``ResearchError``) on any unreachable
+    ``GIT_DIR``, malformed/NUL-containing/symlink ``.git``, or non-Git target directory.
     """
     resolved = workspace_root.expanduser().resolve()
+
+    env_git_dir = str(os.environ.get("GIT_DIR") or "").strip()
+    if env_git_dir:
+        if "\0" in env_git_dir:
+            raise ResearchError("Invalid NUL byte in GIT_DIR")
+        git_dir = Path(env_git_dir).expanduser()
+        if not git_dir.is_absolute():
+            git_dir = (resolved / git_dir).resolve()
+        else:
+            git_dir = git_dir.resolve()
+        if not _is_valid_git_dir(git_dir):
+            raise ResearchError(f"Unreachable or invalid GIT_DIR: {git_dir}")
+        return git_dir / "hflow-research.lock"
+
     cur = resolved
     while True:
         dotgit = cur / ".git"
@@ -678,46 +707,34 @@ def _resolve_repo_lock_path(workspace_root: Path, eff_home: Path | None) -> Path
             raise ResearchError(f"Unable to inspect .git metadata at {dotgit}: {exc}") from exc
 
         if stat.S_ISDIR(st.st_mode):
+            if not _is_valid_git_dir(dotgit):
+                raise ResearchError(f"Invalid .git directory (missing HEAD): {dotgit}")
             return dotgit / "hflow-research.lock"
         if stat.S_ISREG(st.st_mode):
             try:
                 raw_ptr = dotgit.read_text(encoding="utf-8", errors="surrogateescape")
             except OSError as exc:
                 raise ResearchError(f"Unable to read .git pointer file {dotgit}: {exc}") from exc
+            if "\0" in raw_ptr:
+                raise ResearchError(f"Malformed .git pointer file (contains NUL byte): {dotgit}")
             first_line = raw_ptr.splitlines()[0].strip() if raw_ptr.splitlines() else ""
             if not first_line.startswith("gitdir:"):
                 raise ResearchError(f"Malformed .git pointer file: {dotgit}")
             target_str = first_line[len("gitdir:") :].strip()
-            if not target_str:
-                raise ResearchError(f"Empty gitdir target in {dotgit}")
-            target_path = Path(target_str)
-            if not target_path.is_absolute():
-                target_path = (cur / target_path).resolve()
-            else:
-                target_path = target_path.resolve()
+            if not target_str or "\0" in target_str:
+                raise ResearchError(f"Invalid gitdir target in {dotgit}")
             try:
-                tst = os.lstat(target_path)
-            except OSError as exc:
-                raise ResearchError(f"Unreachable gitdir {target_path} referenced by {dotgit}: {exc}") from exc
-            if not stat.S_ISDIR(tst.st_mode):
-                raise ResearchError(f"gitdir target is not a directory: {target_path}")
+                target_path = Path(target_str)
+                if not target_path.is_absolute():
+                    target_path = (cur / target_path).resolve()
+                else:
+                    target_path = target_path.resolve()
+            except (OSError, ValueError) as exc:
+                raise ResearchError(f"Invalid gitdir target in {dotgit}: {exc}") from exc
+            if not _is_valid_git_dir(target_path):
+                raise ResearchError(f"gitdir target is not a valid Git directory: {target_path}")
             return target_path / "hflow-research.lock"
         raise ResearchError(f"Unsupported .git entry type (symlink/special) at {dotgit}")
-
-    env_git_dir = str(os.environ.get("GIT_DIR") or "").strip()
-    if env_git_dir:
-        git_dir = Path(env_git_dir).expanduser()
-        if not git_dir.is_absolute():
-            git_dir = (resolved / git_dir).resolve()
-        else:
-            git_dir = git_dir.resolve()
-        try:
-            gst = os.lstat(git_dir)
-        except OSError as exc:
-            raise ResearchError(f"Unreachable GIT_DIR {git_dir}: {exc}") from exc
-        if not stat.S_ISDIR(gst.st_mode):
-            raise ResearchError(f"GIT_DIR is not a directory: {git_dir}")
-        return git_dir / "hflow-research.lock"
 
     try:
         st = os.stat(resolved)
@@ -857,6 +874,8 @@ def atomic_write_contained(
 
             _assert_leaf_safe()
             if exclusive:
+                # Publish atomically via kernel os.link of the already-fsynced staging file.
+                # Never publish an incomplete file or unlink the destination by name on failure.
                 try:
                     os.link(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 except FileExistsError as exc:
@@ -864,55 +883,9 @@ def atomic_write_contained(
                         f"Destination file was created concurrently: {'/'.join(parts)}"
                     ) from exc
                 except OSError as exc:
-                    if exc.errno not in (errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP):
-                        raise ResearchPathError(f"Cannot create target {'/'.join(parts)}: {exc}") from exc
-                    try:
-                        excl_fd = os.open(
-                            leaf,
-                            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                            0o644,
-                            dir_fd=dir_fd,
-                        )
-                    except FileExistsError as fexc:
-                        raise ResearchConflictError(
-                            f"Destination file was created concurrently: {'/'.join(parts)}"
-                        ) from fexc
-                    completed = False
-                    excl_inode: tuple[int, int] | None = None
-                    try:
-                        fst = os.fstat(excl_fd)
-                        excl_inode = (fst.st_dev, fst.st_ino)
-                        view = memoryview(payload)
-                        written = 0
-                        while written < len(view):
-                            written += os.write(excl_fd, view[written:])
-                        os.fchmod(excl_fd, 0o644)
-                        os.fsync(excl_fd)
-                        completed = True
-                    finally:
-                        close_err: OSError | None = None
-                        try:
-                            if not completed and excl_inode is not None:
-                                try:
-                                    cur_st = os.lstat(leaf, dir_fd=dir_fd)
-                                    if (cur_st.st_dev, cur_st.st_ino) == excl_inode:
-                                        os.unlink(leaf, dir_fd=dir_fd)
-                                except OSError:
-                                    pass
-                        finally:
-                            try:
-                                os.close(excl_fd)
-                            except OSError as cexc:
-                                close_err = cexc
-                        if close_err is not None and completed:
-                            if excl_inode is not None:
-                                try:
-                                    cur_st = os.lstat(leaf, dir_fd=dir_fd)
-                                    if (cur_st.st_dev, cur_st.st_ino) == excl_inode:
-                                        os.unlink(leaf, dir_fd=dir_fd)
-                                except OSError:
-                                    pass
-                            raise close_err
+                    raise ResearchPathError(
+                        f"Cannot atomically create exclusive target {'/'.join(parts)}: {exc}"
+                    ) from exc
             else:
                 os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 tmp_name = None
@@ -1135,6 +1108,9 @@ def _apply_policy_layer(
     return found_dir
 
 
+_SAFE_TOPIC_SLUG_HINT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
 def validate_topic_slug_hint(raw: str) -> str:
     """Validate an optional ``research.topic_slug`` hint as a single contained directory segment."""
     if not isinstance(raw, str):
@@ -1143,17 +1119,127 @@ def validate_topic_slug_hint(raw: str) -> str:
     if not text:
         return ""
     if (
-        text in (".", "..")
-        or text.startswith(".")
-        or "/" in text
-        or "\\" in text
-        or "\0" in text
-        or any(ord(ch) < 32 for ch in text)
-        or ntpath.splitdrive(text)[0]
+        not _SAFE_TOPIC_SLUG_HINT_RE.fullmatch(text)
+        or ".." in text
         or text.lower() in FORBIDDEN_RESEARCH_ROOTS
     ):
         raise ResearchPathError(f"Invalid topic_slug (must be a single safe directory name): {raw!r}")
     return text
+
+
+def _snapshot_index_identity(
+    workspace_root: Path | str,
+    research_dir: str,
+) -> tuple[tuple[int, int] | None, str]:
+    """Capture ``((st_dev, st_ino), sha256)`` of ``<research_dir>/INDEX.md`` via ``O_NOFOLLOW``."""
+    parts = (*tuple(research_dir.strip("/").split("/")), INDEX_FILENAME)
+    try:
+        fd, info = open_regular_contained_nofollow(workspace_root, parts)
+    except (FileNotFoundError, ResearchPathError, OSError):
+        return None, ""
+    try:
+        digest = hashlib.sha256()
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            for chunk in iter(lambda: stream.read(65536), b""):
+                digest.update(chunk)
+        return (info.st_dev, info.st_ino), digest.hexdigest()
+    except OSError:
+        return None, ""
+    finally:
+        os.close(fd)
+
+
+def _rollback_index_if_unchanged(
+    workspace_root: Path | str,
+    research_dir: str,
+    *,
+    written_inode: tuple[int, int] | None,
+    written_sha256: str,
+    had_before: bool,
+    prior_bytes: bytes | None,
+) -> bool:
+    """Roll back a generated ``INDEX.md`` via ``O_NOFOLLOW`` ``dir_fd`` only if unchanged since write.
+
+    Protects against both symlinked parent directory redirects and concurrent ``INDEX.md``
+    updates saved while repository rules were executing.
+    """
+    if written_inode is None or not written_sha256:
+        return False
+    root_resolved = Path(workspace_root).expanduser().resolve()
+    parent_parts = tuple(research_dir.strip("/").split("/"))
+    try:
+        dir_fd = _open_dir_chain_nofollow(root_resolved, parent_parts)
+    except (FileNotFoundError, ResearchPathError, OSError):
+        return False
+    try:
+        try:
+            cur_fd = os.open(INDEX_FILENAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        except OSError:
+            return False
+        try:
+            cur_st = os.fstat(cur_fd)
+            if not stat.S_ISREG(cur_st.st_mode) or (cur_st.st_dev, cur_st.st_ino) != written_inode:
+                return False
+            digest = hashlib.sha256()
+            with os.fdopen(cur_fd, "rb", closefd=False) as stream:
+                for chunk in iter(lambda: stream.read(65536), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != written_sha256:
+                return False
+
+            if had_before and prior_bytes is not None:
+                tmp_name: str | None = None
+                tmp_fd: int | None = None
+                try:
+                    for _ in range(16):
+                        cand = f".hflow-rollback-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+                        try:
+                            tmp_fd = os.open(
+                                cand, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd,
+                            )
+                            tmp_name = cand
+                            break
+                        except FileExistsError:
+                            continue
+                    if tmp_fd is None or tmp_name is None:
+                        return False
+                    try:
+                        view = memoryview(prior_bytes)
+                        written = 0
+                        while written < len(view):
+                            written += os.write(tmp_fd, view[written:])
+                        os.fchmod(tmp_fd, 0o644)
+                        os.fsync(tmp_fd)
+                    finally:
+                        os.close(tmp_fd)
+                        tmp_fd = None
+                    # Re-check directory entry inode right before atomic replace.
+                    now_st = os.lstat(INDEX_FILENAME, dir_fd=dir_fd)
+                    if (now_st.st_dev, now_st.st_ino) != written_inode:
+                        return False
+                    os.replace(tmp_name, INDEX_FILENAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    tmp_name = None
+                    return True
+                finally:
+                    if tmp_fd is not None:
+                        os.close(tmp_fd)
+                    if tmp_name is not None:
+                        try:
+                            os.unlink(tmp_name, dir_fd=dir_fd)
+                        except OSError:
+                            pass
+            else:
+                now_st = os.lstat(INDEX_FILENAME, dir_fd=dir_fd)
+                if (now_st.st_dev, now_st.st_ino) != written_inode:
+                    return False
+                os.unlink(INDEX_FILENAME, dir_fd=dir_fd)
+                return True
+        except OSError:
+            return False
+        finally:
+            os.close(cur_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def resolve_research_root(
@@ -4274,7 +4360,7 @@ def build_worker_research_persistence_directive(
     if scope_mode == "dir":
         safe_topic_dir = ""
         raw_td = str(topic_dir or "").strip()
-        if raw_td and "\\" not in raw_td and "\0" not in raw_td and not any(ord(c) < 32 for c in raw_td):
+        if raw_td and "`" not in raw_td and "\\" not in raw_td and "\0" not in raw_td and not any(ord(c) < 32 for c in raw_td):
             cleaned_td = raw_td.strip("/")
             prefix_td = f"{norm_dir}/"
             if cleaned_td.startswith(prefix_td):
@@ -4283,13 +4369,13 @@ def build_worker_research_persistence_directive(
                 if (
                     rest_segs
                     and all(
-                        s not in (".", "..")
-                        and not s.startswith(".")
+                        _SAFE_TOPIC_SLUG_HINT_RE.fullmatch(s)
+                        and ".." not in s
                         and s.lower() not in FORBIDDEN_RESEARCH_ROOTS
                         for s in rest_segs
                     )
                 ):
-                    safe_topic_dir = _clean_single_line(f"{norm_dir}/{'/'.join(rest_segs)}/", max_len=200).replace("`", "")
+                    safe_topic_dir = f"{norm_dir}/{'/'.join(rest_segs)}/"[:200]
         dest_hint = safe_topic_dir or f"{norm_dir}/<YYYY-MM-DD>-<slug>/"
         return (
             f"{WORKER_RESEARCH_PERSISTENCE_HEADER}\n"
