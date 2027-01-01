@@ -1860,9 +1860,13 @@ class DeliveryResult:
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
     schema_version: int = SCHEMA_VERSION
+    notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if not self.notes:
+            data.pop("notes", None)
+        return data
 
 
 @dataclass
@@ -2322,9 +2326,15 @@ class ResearchPolicy:
         if not isinstance(raw, dict) or not raw:
             return cls()
         data = dict(raw)
-        explicit: set[str] = set()
-        if isinstance(data.get("_explicit_fields"), (list, tuple, set, frozenset)):
-            explicit.update(str(item) for item in data["_explicit_fields"] if str(item))
+        has_explicit_list = (
+            "_explicit_fields" in data
+            and isinstance(data.get("_explicit_fields"), (list, tuple, set, frozenset))
+        )
+        explicit: set[str] = (
+            {str(item) for item in data["_explicit_fields"] if str(item)}
+            if has_explicit_list
+            else set()
+        )
 
         def _present(*keys: str) -> bool:
             return any(key in data and data[key] is not None for key in keys)
@@ -2340,27 +2350,31 @@ class ResearchPolicy:
             raw_root = _first("rootDir", "root_dir", "researchDir", "research_dir", "defaultDir", "default_dir")
             if isinstance(raw_root, str):
                 root_dir = normalize_research_root_dir(raw_root) or raw_root.strip()
-            explicit.add("root_dir")
+            if not has_explicit_list:
+                explicit.add("root_dir")
 
         topic_slug = ""
         if _present("topicSlug", "topic_slug"):
             raw_slug = _first("topicSlug", "topic_slug")
             topic_slug = str(raw_slug).strip() if isinstance(raw_slug, str) else ""
-            explicit.add("topic_slug")
+            if not has_explicit_list:
+                explicit.add("topic_slug")
 
         inject_directive: bool | None = None
         if _present("injectDirective", "inject_directive"):
             raw_directive = _first("injectDirective", "inject_directive")
             if isinstance(raw_directive, bool):
                 inject_directive = raw_directive
-                explicit.add("inject_directive")
+                if not has_explicit_list:
+                    explicit.add("inject_directive")
 
         inject_context: bool | None = None
         if _present("injectContext", "inject_context"):
             raw_context = _first("injectContext", "inject_context")
             if isinstance(raw_context, bool):
                 inject_context = raw_context
-                explicit.add("inject_context")
+                if not has_explicit_list:
+                    explicit.add("inject_context")
 
         max_context_topics: int | None = None
         if _present("maxContextTopics", "max_context_topics"):
@@ -2369,7 +2383,8 @@ class ResearchPolicy:
                 max_context_topics = _clamp_int(
                     raw_topics, low=0, high=50, fallback=DEFAULT_RESEARCH_MAX_CONTEXT_TOPICS,
                 )
-                explicit.add("max_context_topics")
+                if not has_explicit_list:
+                    explicit.add("max_context_topics")
 
         max_context_chars: int | None = None
         if _present("maxContextChars", "max_context_chars"):
@@ -2378,14 +2393,16 @@ class ResearchPolicy:
                 max_context_chars = _clamp_int(
                     raw_chars, low=0, high=8000, fallback=DEFAULT_RESEARCH_MAX_CONTEXT_CHARS,
                 )
-                explicit.add("max_context_chars")
+                if not has_explicit_list:
+                    explicit.add("max_context_chars")
 
         auto_index_on_closeout: bool | None = None
         if _present("autoIndexOnCloseout", "auto_index_on_closeout"):
             raw_auto = _first("autoIndexOnCloseout", "auto_index_on_closeout")
             if isinstance(raw_auto, bool):
                 auto_index_on_closeout = raw_auto
-                explicit.add("auto_index_on_closeout")
+                if not has_explicit_list:
+                    explicit.add("auto_index_on_closeout")
 
         privacy_check = ""
         if _present("privacyCheck", "privacy_check"):
@@ -2393,14 +2410,16 @@ class ResearchPolicy:
             if isinstance(raw_privacy, str):
                 candidate = raw_privacy.strip().lower()
                 privacy_check = candidate if candidate in RESEARCH_PRIVACY_MODES else ""
-            explicit.add("privacy_check")
+            if not has_explicit_list:
+                explicit.add("privacy_check")
 
         preserve_race_losers: bool | None = None
         if _present("preserveRaceLosers", "preserve_race_losers"):
             raw_preserve = _first("preserveRaceLosers", "preserve_race_losers")
             if isinstance(raw_preserve, bool):
                 preserve_race_losers = raw_preserve
-                explicit.add("preserve_race_losers")
+                if not has_explicit_list:
+                    explicit.add("preserve_race_losers")
 
         source_pack = str(data.get("sourcePack", data.get("source_pack", "")) or "").strip()
         return cls(
