@@ -240,8 +240,8 @@
       "cfg": "formal/DagSpeculativePipeline.cfg",
       "view": "formal/views/DagSpeculativePipeline.view.mjs",
       "summary": "Models decompose DAG scheduling across worktree streaming unlock and shared-workspace wave barriers, serialized shard integration, quality-gated vs best-of-all speculative repair, and bounded quota failover.",
-      "promise": "Dependent shards only start after prerequisites are accepted and merged, worktree merges stay serialized, shared-mode write claims never overlap, speculative repairs run across distinct runner families above the quality floor, and every run settles.",
-      "harm": "Without these guarantees, downstream shards could branch from unmerged parents, concurrent merges or overlapping shared edits could corrupt integration, low-quality repairs could win or cancel themselves, or quota retries could loop or collapse heterogeneity.",
+      "promise": "Dependent shards only start after prerequisites are accepted and merged, each serialized worktree merge completes for the shard that began it, shared-mode write claims never overlap, speculative repairs use distinct runner families and cancel all losing siblings when a winner meets the quality gate, and every run settles.",
+      "harm": "Without these guarantees, downstream shards could branch from unmerged parents, concurrent merges or overlapping shared edits could corrupt integration, the wrong shard could be accepted, low-quality repairs could win, losing repairs could escape cancellation, or quota retries could loop or collapse runner diversity.",
       "covered_files": [
         {
           "path": "src/hflow/formations.py",
@@ -390,6 +390,28 @@
           "expected_rc": 12,
           "expected_property": "WinnerPassedMinScore",
           "description": "Dropping the 0.70 minimum score gate lets a 0.65 repair candidate win selection."
+        },
+        {
+          "id": "drop_sibling_cancel",
+          "constants": {
+            "Isolation": "\"worktree\"",
+            "RepairMode": "\"quality_gated\"",
+            "Mutation": "\"drop_sibling_cancel\""
+          },
+          "expected_rc": 12,
+          "expected_property": "EarlyWinCancels",
+          "description": "Selecting a winner without recording cancellations leaves losing repair candidates uncancelled."
+        },
+        {
+          "id": "wrong_merge_finish",
+          "constants": {
+            "Isolation": "\"worktree\"",
+            "RepairMode": "\"quality_gated\"",
+            "Mutation": "\"wrong_merge_finish\""
+          },
+          "expected_rc": 12,
+          "expected_property": "MergeTargetMatches",
+          "description": "Finishing the active merge for a different ready shard accepts a shard whose merge never began."
         }
       ],
       "known_findings": [

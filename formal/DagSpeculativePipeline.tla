@@ -12,7 +12,8 @@ EXTENDS Naturals, FiniteSets, TLC
 CONSTANTS Isolation, RepairMode, Mutation
 ASSUME Isolation \in {"worktree", "shared"}
 ASSUME RepairMode \in {"quality_gated", "best_of_all"}
-ASSUME Mutation \in {"none", "unlock_on_ready", "no_claim_check", "skip_merge", "drop_min_score"}
+ASSUME Mutation \in {"none", "unlock_on_ready", "no_claim_check", "skip_merge",
+                     "drop_min_score", "drop_sibling_cancel", "wrong_merge_finish"}
 
 Tasks == {"A", "B", "C", "D"}
 Deps == [A |-> {}, B |-> {}, C |-> {"A", "B"}, D |-> {"A"}]
@@ -30,19 +31,20 @@ EarlyWin == 85
 MinScore == 70
 MaxFailovers == 1
 NoneR == "none"
+NoneT == "none"
 \* Zero represents an absent audit score.
 ScoreChoices == IF Mutation = "drop_min_score" THEN {0, 65, 78, 90} ELSE {0, 78, 90}
 
 VARIABLES
-    status, assigned, claims, merging, merged,
+    status, assigned, claims, mergingTask, merged,
     retried, repairLive, repairDone, repairPass, repairScore, repairDef,
     winner, cancelled, exhaustedR, exhaustedB, failoverN, auditorOf,
-    quotaUsed, pc
+    quotaUsed, pc, mergeStarted, repairCandidates
 
-vars == << status, assigned, claims, merging, merged,
+vars == << status, assigned, claims, mergingTask, merged,
            retried, repairLive, repairDone, repairPass, repairScore, repairDef,
            winner, cancelled, exhaustedR, exhaustedB, failoverN, auditorOf,
-           quotaUsed, pc >>
+           quotaUsed, pc, mergeStarted, repairCandidates >>
 
 Accepted == { t \in Tasks : status[t] = "accepted" }
 Ready == { t \in Tasks : status[t] = "ready" }
@@ -72,9 +74,11 @@ Init ==
     /\ status = [t \in Tasks |-> "queued"]
     /\ assigned = [t \in Tasks |-> NoneR]
     /\ claims = {}
-    /\ merging = FALSE
+    /\ mergingTask = NoneT
+    /\ mergeStarted = {}
     /\ merged = {}
     /\ retried = {}
+    /\ repairCandidates = [t \in Tasks |-> {}]
     /\ repairLive = [t \in Tasks |-> {}]
     /\ repairDone = [t \in Tasks |-> {}]
     /\ repairPass = [t \in Tasks |-> {}]
@@ -91,7 +95,7 @@ Init ==
 
 Start(t, r) ==
     /\ pc = "run"
-    /\ ~merging
+    /\ mergingTask = NoneT
     /\ t \in Runnable
     /\ r \in Healthy
     /\ Cardinality(Running) < MaxConcurrent
@@ -99,9 +103,10 @@ Start(t, r) ==
     /\ status' = [status EXCEPT ![t] = "running"]
     /\ assigned' = [assigned EXCEPT ![t] = r]
     /\ claims' = IF Isolation = "shared" THEN claims \cup {t} ELSE claims
-    /\ UNCHANGED << merging, merged, retried, repairLive, repairDone, repairPass,
+    /\ UNCHANGED << mergingTask, merged, retried, repairLive, repairDone, repairPass,
                     repairScore, repairDef, winner, cancelled, exhaustedR,
-                    exhaustedB, failoverN, auditorOf, quotaUsed, pc >>
+                    exhaustedB, failoverN, auditorOf, quotaUsed, pc,
+                    mergeStarted, repairCandidates >>
 
 QuotaPrimary(t) ==
     /\ pc = "run"
@@ -124,9 +129,9 @@ QuotaPrimary(t) ==
                 ELSE /\ status' = [status EXCEPT ![t] = "failed"]
                      /\ claims' = claims \ {t}
                      /\ UNCHANGED << assigned, failoverN >>
-          /\ UNCHANGED << merging, merged, retried, repairLive, repairDone,
+          /\ UNCHANGED << mergingTask, merged, retried, repairLive, repairDone,
                           repairPass, repairScore, repairDef, winner, cancelled,
-                          auditorOf, pc >>
+                          auditorOf, pc, mergeStarted, repairCandidates >>
 
 Succeed(t) ==
     /\ pc = "run"
@@ -136,9 +141,10 @@ Succeed(t) ==
     /\ claims' = claims \ {t}
     /\ status' = [status EXCEPT ![t] =
                     IF Mutation = "skip_merge" THEN "accepted" ELSE "ready"]
-    /\ UNCHANGED << assigned, merging, merged, retried, repairLive, repairDone,
+    /\ UNCHANGED << assigned, mergingTask, merged, retried, repairLive, repairDone,
                     repairPass, repairScore, repairDef, winner, cancelled,
-                    exhaustedR, exhaustedB, failoverN, auditorOf, quotaUsed, pc >>
+                    exhaustedR, exhaustedB, failoverN, auditorOf, quotaUsed, pc,
+                    mergeStarted, repairCandidates >>
 
 FailPrimary(t) ==
     /\ pc = "run"
@@ -152,11 +158,12 @@ FailPrimary(t) ==
     /\ \E S \in SUBSET AltFamilies(assigned[t]) :
          /\ Cardinality(S) = RepairK
          /\ retried' = retried \cup {t}
+         /\ repairCandidates' = [repairCandidates EXCEPT ![t] = S]
          /\ repairLive' = [repairLive EXCEPT ![t] = S]
          /\ claims' = claims \ {t}
-         /\ UNCHANGED << status, assigned, merging, merged, repairDone, repairPass,
+         /\ UNCHANGED << status, assigned, mergingTask, merged, repairDone, repairPass,
                          repairScore, repairDef, winner, cancelled, exhaustedR,
-                         exhaustedB, failoverN, auditorOf, quotaUsed, pc >>
+                         exhaustedB, failoverN, auditorOf, quotaUsed, pc, mergeStarted >>
 
 FailHard(t) ==
     /\ pc = "run"
@@ -169,19 +176,20 @@ FailHard(t) ==
        \/ Cardinality(AltFamilies(assigned[t])) < RepairK
     /\ status' = [status EXCEPT ![t] = "failed"]
     /\ claims' = claims \ {t}
-    /\ UNCHANGED << assigned, merging, merged, retried, repairLive, repairDone,
+    /\ UNCHANGED << assigned, mergingTask, merged, retried, repairLive, repairDone,
                     repairPass, repairScore, repairDef, winner, cancelled,
-                    exhaustedR, exhaustedB, failoverN, auditorOf, quotaUsed, pc >>
+                    exhaustedR, exhaustedB, failoverN, auditorOf, quotaUsed, pc,
+                    mergeStarted, repairCandidates >>
 
 NoHealthyRunner(t) ==
     /\ pc = "run"
     /\ t \in Runnable
     /\ Healthy = {}
     /\ status' = [status EXCEPT ![t] = "failed"]
-    /\ UNCHANGED << assigned, claims, merging, merged, retried, repairLive,
+    /\ UNCHANGED << assigned, claims, mergingTask, merged, retried, repairLive,
                     repairDone, repairPass, repairScore, repairDef, winner,
                     cancelled, exhaustedR, exhaustedB, failoverN, auditorOf,
-                    quotaUsed, pc >>
+                    quotaUsed, pc, mergeStarted, repairCandidates >>
 
 RepairFinish(t, r, score, defects, passed) ==
     /\ pc = "run"
@@ -202,9 +210,9 @@ RepairFinish(t, r, score, defects, passed) ==
                                IF ok THEN @ \cup {r} ELSE @]
           /\ auditorOf' = [auditorOf EXCEPT ![t] =
                                IF audited THEN CHOOSE a \in auds : TRUE ELSE NoneR]
-          /\ UNCHANGED << status, assigned, claims, merging, merged, retried,
+          /\ UNCHANGED << status, assigned, claims, mergingTask, merged, retried,
                           winner, cancelled, exhaustedR, exhaustedB, failoverN,
-                          quotaUsed, pc >>
+                          quotaUsed, pc, mergeStarted, repairCandidates >>
 
 EarlyEligible(t, r) ==
     /\ r \in repairPass[t]
@@ -250,37 +258,44 @@ SelectRepair(t) ==
                      /\ repairLive' = repairLive
                 ELSE /\ status' = [status EXCEPT ![t] = "ready"]
                      /\ winner' = [winner EXCEPT ![t] = pick]
-                     /\ cancelled' = [cancelled EXCEPT ![t] =
-                           ((repairDone[t] \cup repairLive[t]) \ {pick})]
+                     /\ cancelled' =
+                           IF Mutation = "drop_sibling_cancel" THEN cancelled
+                           ELSE [cancelled EXCEPT ![t] =
+                                   (repairDone[t] \cup repairLive[t]) \ {pick}]
                      /\ repairLive' = [repairLive EXCEPT ![t] = {}]
-          /\ UNCHANGED << assigned, claims, merging, merged, retried, repairDone,
+          /\ UNCHANGED << assigned, claims, mergingTask, merged, retried, repairDone,
                           repairPass, repairScore, repairDef, exhaustedR,
-                          exhaustedB, failoverN, auditorOf, quotaUsed, pc >>
+                          exhaustedB, failoverN, auditorOf, quotaUsed, pc,
+                          mergeStarted, repairCandidates >>
 
 BeginMerge(t) ==
     /\ Isolation = "worktree"
     /\ pc = "run"
-    /\ ~merging
+    /\ mergingTask = NoneT
     /\ t \in Ready
-    /\ merging' = TRUE
+    /\ mergingTask' = t
+    /\ mergeStarted' = mergeStarted \cup {t}
     /\ pc' = "merge"
     /\ assigned' = [assigned EXCEPT ![t] =
                        IF winner[t] = NoneR THEN assigned[t] ELSE winner[t]]
     /\ UNCHANGED << status, claims, merged, retried, repairLive, repairDone,
                     repairPass, repairScore, repairDef, winner, cancelled,
-                    exhaustedR, exhaustedB, failoverN, auditorOf, quotaUsed >>
+                    exhaustedR, exhaustedB, failoverN, auditorOf, quotaUsed,
+                    repairCandidates >>
 
 FinishMerge(t) ==
     /\ pc = "merge"
-    /\ merging
+    /\ mergingTask # NoneT
+    /\ (mergingTask = t \/ Mutation = "wrong_merge_finish")
     /\ status[t] = "ready"
     /\ merged' = merged \cup {t}
     /\ status' = [status EXCEPT ![t] = "accepted"]
-    /\ merging' = FALSE
+    /\ mergingTask' = NoneT
     /\ pc' = "run"
     /\ UNCHANGED << assigned, claims, retried, repairLive, repairDone, repairPass,
                     repairScore, repairDef, winner, cancelled, exhaustedR,
-                    exhaustedB, failoverN, auditorOf, quotaUsed >>
+                    exhaustedB, failoverN, auditorOf, quotaUsed, mergeStarted,
+                    repairCandidates >>
 
 AcceptWave ==
     /\ Isolation = "shared"
@@ -290,9 +305,10 @@ AcceptWave ==
     /\ status' = [t \in Tasks |->
                     IF status[t] = "ready" THEN "accepted" ELSE status[t]]
     /\ merged' = merged \cup Ready
-    /\ UNCHANGED << assigned, claims, merging, retried, repairLive, repairDone,
+    /\ UNCHANGED << assigned, claims, mergingTask, retried, repairLive, repairDone,
                     repairPass, repairScore, repairDef, winner, cancelled,
-                    exhaustedR, exhaustedB, failoverN, auditorOf, quotaUsed, pc >>
+                    exhaustedR, exhaustedB, failoverN, auditorOf, quotaUsed, pc,
+                    mergeStarted, repairCandidates >>
 
 BlockStuck ==
     /\ pc = "run"
@@ -304,10 +320,10 @@ BlockStuck ==
                     IF (status[t] = "queued") /\ ~DepsOK(t)
                        THEN "blocked"
                        ELSE status[t]]
-    /\ UNCHANGED << assigned, claims, merging, merged, retried, repairLive,
+    /\ UNCHANGED << assigned, claims, mergingTask, merged, retried, repairLive,
                     repairDone, repairPass, repairScore, repairDef, winner,
                     cancelled, exhaustedR, exhaustedB, failoverN, auditorOf,
-                    quotaUsed, pc >>
+                    quotaUsed, pc, mergeStarted, repairCandidates >>
 
 Settled ==
     /\ Running = {}
@@ -349,7 +365,9 @@ TypeOK ==
     /\ status \in [Tasks -> {"queued", "running", "ready", "accepted", "failed", "blocked"}]
     /\ assigned \in [Tasks -> (Runners \cup {NoneR})]
     /\ claims \subseteq Tasks
-    /\ merging \in BOOLEAN
+    /\ mergingTask \in (Tasks \cup {NoneT})
+    /\ mergeStarted \subseteq Tasks
+    /\ repairCandidates \in [Tasks -> SUBSET Runners]
     /\ merged \subseteq Tasks
     /\ pc \in {"run", "merge"}
 
@@ -357,7 +375,14 @@ StartRespectsDeps ==
     \A t \in Tasks :
         (status[t] \in {"running", "ready", "accepted"}) => (Deps[t] \subseteq Accepted)
 
-MergeSerialized == merging <=> (pc = "merge")
+MergeSerialized ==
+    /\ (mergingTask # NoneT) <=> (pc = "merge")
+    /\ (mergingTask # NoneT) => (status[mergingTask] = "ready")
+
+\* A worktree merge can only account for the task recorded by BeginMerge.
+MergeTargetMatches ==
+    (Isolation = "worktree") =>
+        (mergeStarted = merged \cup ({mergingTask} \ {NoneT}))
 
 AcceptedWasMerged == \A t \in Accepted : t \in merged
 
@@ -370,9 +395,14 @@ RepairFamiliesDistinct ==
         \A r, q \in (repairLive[t] \cup repairDone[t]) :
             (r # q) => (FamilyOf[r] # FamilyOf[q])
 
+\* Keep the launched candidates visible after SelectRepair clears repairLive.
 EarlyWinCancels ==
     \A t \in Tasks :
-        ((winner[t] # NoneR) /\ (cancelled[t] # {})) => (winner[t] \notin cancelled[t])
+        (winner[t] # NoneR) =>
+            /\ ((repairCandidates[t] \cup repairDone[t] \cup repairLive[t]) \ {winner[t]})
+                    \subseteq cancelled[t]
+            /\ winner[t] \notin cancelled[t]
+            /\ repairLive[t] = {}
 
 QuotaBound == \A t \in Tasks : failoverN[t] <= MaxFailovers
 

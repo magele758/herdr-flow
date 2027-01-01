@@ -12,7 +12,11 @@ const phaseLabels = {
 };
 
 export function state(v) {
-  const regions = { Integration: v.merging ? "Merge in progress" : "Ready for the next merge" };
+  const regions = {
+    Integration: shards.includes(v.mergingTask)
+      ? `Merging shard ${v.mergingTask}`
+      : "Ready for the next merge",
+  };
   for (const shard of shards) {
     let label = phaseLabels[v.status?.[shard]] ?? "Status unavailable";
     if (v.winner?.[shard] && v.winner[shard] !== "none") {
@@ -32,7 +36,9 @@ export function state(v) {
 export function step(action, from, to) {
   if (action === "Init") return "Queue all shards";
   if (!from || !to) return "Advance the pipeline";
-  if (!from.merging && to.merging) return "Enter the merge step";
+  if (!shards.includes(from.mergingTask) && shards.includes(to.mergingTask)) {
+    return `Begin merging shard ${to.mergingTask}`;
+  }
   const changed = shards.filter((shard) => from.status?.[shard] !== to.status?.[shard]);
   const shard = changed[0];
   if (shard) {
@@ -54,7 +60,10 @@ export function step(action, from, to) {
           : `Choose a repair for shard ${shard}`;
       }
       case "accepted":
-        if (from.merging) return `Finish merging shard ${shard} and accept it`;
+        if (from.mergingTask === shard) return `Finish merging shard ${shard} and accept it`;
+        if (shards.includes(from.mergingTask)) {
+          return `Accept shard ${shard} during the merge for shard ${from.mergingTask}`;
+        }
         if (to.merged?.includes(shard)) return `Accept the shared wave of shards ${names}`;
         return `Accept shard ${shard} before integrating its changes`;
       case "failed":
