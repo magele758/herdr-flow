@@ -26,7 +26,7 @@ _RESOLVED_CLI_ENTRY = (
 )
 
 from . import config_ui, delivery, executor_manifest, graph, model_stack, repo_rules, retro, evolve_loop, notify_sound, selftest, sre_bridge, ui_verify, v1_driver, viz_tui, viz_web
-from . import adapt_hooks, agy_switch, koto_driver, prune, shadow_sandbox, worktree_gc
+from . import adapt_hooks, agy_switch, koto_driver, prune, research, shadow_sandbox, worktree_gc
 from .comms import EventComms
 from .contracts import (
     AuditVerdict, BoardTask, COMPUTE_POOL_MODES, CONTROL_PLANE_COMMANDS, ComputeRunResult, DEFAULT_DELIVERY_JUDGE_TIMEOUT_SECS,
@@ -36,9 +36,9 @@ from .contracts import (
     DEFAULT_MIN_QUALITY_RELIABILITY, DEFAULT_MIN_RACE_QUALITY_SCORE,
     DEFAULT_SPECULATIVE_REPAIR_MIN_SCORE, DEFAULT_SPECULATIVE_REPAIR_MODE, SPECULATIVE_REPAIR_MODES,
     EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK, EXIT_TIMEOUT,
-    FORMATION_MODES, HFLOW_VERSION, MAX_CONCURRENT_JOBS, MAX_QUOTA_FAILOVERS, NextCheckpoint, RISK_TIERS, SHORTCUT_MODES, SOUND_PRESETS, SOUND_TRIGGERS, TaskBoard,
+    FORMATION_MODES, HFLOW_VERSION, MAX_CONCURRENT_JOBS, MAX_QUOTA_FAILOVERS, NextCheckpoint, RESEARCH_PRIVACY_MODES, RISK_TIERS, ResearchPolicy, SHORTCUT_MODES, SOUND_PRESETS, SOUND_TRIGGERS, TaskBoard,
     KOTO_CONFIRM_POLICIES, UI_VERIFY_BLOCK_ON, UI_VERIFY_DRIVERS, UI_VERIFY_MODES, UI_VERIFY_REVIEW_MODES, UiVerifyPolicy,
-    VERDICT_DECISIONS, VERDICT_KINDS, VerifyResult, WORKER_DATA_PLANE_COMMANDS, WORKER_VIEW_MODES,
+    VERDICT_DECISIONS, VERDICT_KINDS, VerifyResult, WORKER_BLOCKED_SUBCOMMANDS, WORKER_DATA_PLANE_COMMANDS, WORKER_VIEW_MODES,
     WORKER_VIEW_OPTIONS, WorkerIdentity, RunnerTelemetryStats,
     compute_pool_config, default_ledger_path, delivery_config, execution_profile_config, hflow_home, load_user_config,
     new_id, parse_strict_bool, sound_config, sre_webhook_config,
@@ -82,7 +82,7 @@ def check_worker_guard(
     if not ident.is_worker:
         return True, ""
     action = getattr(args, "action", None)
-    if command in CONTROL_PLANE_COMMANDS or (command, action) in {("board", "apply"), ("verdict", "compare")}:
+    if command in CONTROL_PLANE_COMMANDS or (command, action) in WORKER_BLOCKED_SUBCOMMANDS:
         name = f"{command} {action}" if action else command
         return False, f"HFLOW_WORKER=1 严禁执行控制面命令 `{name}`（仅外层主控允许调度和收尾）。"
     if command == "wait" and (getattr(args, "batch", None) is not None or not getattr(args, "for_event", None)):
@@ -105,6 +105,33 @@ def _command_tokens(argv: list[str]) -> list[str]:
     return argv[index:]
 
 
+_SPLIT_COMMAND_VALUE_OPTIONS = {
+    "board": {"--run", "--file", "--expected-revision"},
+    "verdict": {"--run", "--file", "--id", "--audit", "--against"},
+    "research": {
+        "--repo", "--research-dir", "--title", "--date", "--tags", "--status", "--summary", "--run",
+        "--doc", "--tag", "--since", "--limit", "--topic", "--from-run", "--artifact", "--task", "--kind",
+        "--from-worktree", "--path", "--from", "--as", "--privacy-check",
+    },
+}
+
+
+def _extract_subcommand_action(name: str, tail: list[str]) -> str | None:
+    value_options = _SPLIT_COMMAND_VALUE_OPTIONS.get(name)
+    if value_options is None:
+        return None
+    tokens = iter(tail)
+    expects_value = False
+    for token in tokens:
+        if token == "--":
+            return next(tokens, None)
+        if not token.startswith("-"):
+            if not expects_value:
+                return token
+        expects_value = token in value_options
+    return None
+
+
 def _json_option(parser: argparse.ArgumentParser, *, events: bool = False) -> None:
     parser.add_argument("--json", action="store_true", help="输出 JSON")
     if events:
@@ -120,6 +147,7 @@ def _run_options(parser: argparse.ArgumentParser, mode: str | None) -> None:
         "git-hub-host", "runner", "from-next", "subtasks-file", "target-sha", "mainline-verdict",
     ):
         parser.add_argument(f"--{option}")
+    parser.add_argument("--research-dir", help="本次 run 的仓库相对研究目录")
     parser.add_argument("--complexity", choices=("simple", "medium", "complex"))
     parser.add_argument("--risk-tier", choices=RISK_TIERS)
     parser.add_argument("--isolation", choices=("auto", "shared", "worktree"))
@@ -230,6 +258,66 @@ def _data_subparsers(sub) -> None:
                 parser.add_argument("--against", required=True)
             elif (group, action) == ("verdict", "show"):
                 parser.add_argument("--id")
+
+
+def _research_subparser(sub) -> None:
+    group = sub.add_parser("research", help="管理项目内的研究文档", allow_abbrev=False)
+    actions = group.add_subparsers(dest="action", required=True)
+    init = actions.add_parser("init", help="初始化研究主题", allow_abbrev=False)
+    init.add_argument("slug")
+    init.add_argument("--title", default="")
+    init.add_argument("--date", default="", metavar="YYYY-MM-DD")
+    init.add_argument("--tags", action="append", help="逗号分隔的标签，可重复")
+    init.add_argument("--status", choices=research.VALID_TOPIC_STATUSES, default="")
+    init.add_argument("--summary", default="")
+    init.add_argument("--run", dest="research_run", default="", metavar="ID")
+    init.add_argument("--doc", action="append", default=[], metavar="FILE")
+    init.add_argument("--reuse", action="store_true")
+
+    listing = actions.add_parser("list", help="列出研究主题", allow_abbrev=False)
+    listing.add_argument("--status", choices=research.VALID_TOPIC_STATUSES, default="")
+    listing.add_argument("--tag", default="")
+    listing.add_argument("--run", dest="research_run", default="", metavar="ID")
+    listing.add_argument("--since", default="", metavar="YYYY-MM-DD")
+    listing.add_argument("--limit", type=int)
+
+    show = actions.add_parser("show", help="查看主题或文档", allow_abbrev=False)
+    show.add_argument("topic")
+    show.add_argument("--full", action="store_true")
+    show.add_argument("--doc", default="", metavar="FILE")
+
+    index = actions.add_parser("index", help="重建或检查研究索引", allow_abbrev=False)
+    index.add_argument("--check", action="store_true", help="只检查索引是否需要更新")
+
+    promote = actions.add_parser("promote", help="将已有材料收录到研究主题", allow_abbrev=False)
+    promote.add_argument("--topic", required=True, metavar="ID|SLUG")
+    promote.add_argument("--create", action="store_true")
+    promote.add_argument("--title", default="")
+    promote.add_argument("--date", default="", metavar="YYYY-MM-DD")
+    promote.add_argument("--from-run", default="", metavar="ID")
+    promote.add_argument("--artifact", default="", metavar="ID")
+    promote.add_argument("--task", default="", metavar="ID")
+    promote.add_argument("--kind", default="")
+    promote.add_argument("--include-notes", action="store_true")
+    promote.add_argument("--from-worktree", metavar="PATH")
+    promote.add_argument("--path", action="append", default=[], metavar="REL_PATH")
+    promote.add_argument("--include-ignored", action="store_true")
+    promote.add_argument("--from", dest="from_paths", action="append", default=[], metavar="PATH")
+    promote.add_argument("--as", dest="target_name", default="", metavar="NAME")
+    promote.add_argument("--assets-subdir", action=argparse.BooleanOptionalAction, default=True)
+    conflict = promote.add_mutually_exclusive_group()
+    conflict.add_argument("--overwrite", dest="on_conflict", action="store_const", const="overwrite")
+    conflict.add_argument("--rename-on-conflict", dest="on_conflict", action="store_const", const="rename")
+    promote.set_defaults(on_conflict="fail")
+    promote.add_argument("--privacy-check", choices=RESEARCH_PRIVACY_MODES, default="")
+
+    for parser in (init, index, promote):
+        parser.add_argument("--dry-run", action="store_true", help="预览变更")
+    for parser in (init, listing, show, index, promote):
+        parser.add_argument("--repo", metavar="PATH")
+        parser.add_argument("--research-dir", metavar="REL_PATH")
+        _json_option(parser)
+        parser.set_defaults(func=cmd_research)
 
 
 def _viz_subparsers(sub) -> None:
@@ -599,6 +687,14 @@ def _rules_and_config_subparsers(sub) -> None:
     delivered_note = c_delivery.add_mutually_exclusive_group()
     delivered_note.add_argument("--notify-delivered", dest="notify_on_delivered", action="store_const", const=True)
     delivered_note.add_argument("--no-notify-delivered", dest="notify_on_delivered", action="store_const", const=False)
+    c_research = csub.add_parser("set-research", help="设置本机项目研究默认策略", allow_abbrev=False)
+    c_research.add_argument("--default-dir", metavar="REL_PATH")
+    c_research.add_argument("--inject-context", choices=("true", "false"))
+    c_research.add_argument("--max-context-topics", type=int, help="上下文主题数上限，0–50")
+    c_research.add_argument("--max-context-chars", type=int, help="上下文字数上限，0–8000")
+    c_research.add_argument("--auto-index", dest="auto_index_on_closeout", choices=("true", "false"))
+    c_research.add_argument("--privacy-check", choices=RESEARCH_PRIVACY_MODES)
+    c_research.add_argument("--reset", action="store_true", help="删除本机研究策略覆盖")
     c_sre = csub.add_parser("set-sre", help="设置可选 SRE 告警 Webhook（令牌不写入 config.json）", allow_abbrev=False)
     sre_switch = c_sre.add_mutually_exclusive_group()
     sre_switch.add_argument("--enable", action="store_true", help="启用 SRE Webhook")
@@ -637,7 +733,7 @@ def _rules_and_config_subparsers(sub) -> None:
     c_sound.set_defaults(enabled=None, on_failure=None)
     for parser in (
         c_show, c_exec, c_add, c_remove, c_slot, c_del_slot, c_res_slot, c_ui_verify, c_profile, c_delivery,
-        c_compute, c_sre, c_sound,
+        c_compute, c_research, c_sre, c_sound,
     ):
         _json_option(parser)
     c_ui.set_defaults(json=False)
@@ -978,6 +1074,7 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--batch")
     status.set_defaults(func=cmd_status)
     _data_subparsers(sub)
+    _research_subparser(sub)
     _viz_subparsers(sub)
     _models_subparsers(sub)
     _executors_subparsers(sub)
@@ -1723,8 +1820,12 @@ def _run_spec(args: argparse.Namespace) -> ExecutionSpec:
     _apply_run_ui_flags(raw, args)
     if getattr(args, "view", None) is not None:
         raw["view"] = args.view
-
     repo = Path(raw.get("repoPath", raw.get("repo_path", "."))).expanduser().resolve()
+    if getattr(args, "research_dir", None) is not None:
+        workspace = research._resolve_workspace_root(repo)
+        relative_dir = research._resolve_cli_research_dir(args.research_dir, workspace, allow_absolute=True)
+        research.verify_contained_dir_nofollow(workspace, relative_dir)
+        raw["researchDir"] = relative_dir
     raw["repoPath"] = str(repo)
     if not args.spec_file:
         raw.setdefault("project", repo.name)
@@ -2075,9 +2176,9 @@ def cmd_ui_verify(args: argparse.Namespace) -> int:
     return _cmd_ui_verify_run(args)
 
 
-def _run_context(args: argparse.Namespace) -> tuple[Ledger, dict, WorkerIdentity]:
+def _run_context(args: argparse.Namespace, *, read_only: bool = False) -> tuple[Ledger, dict, WorkerIdentity]:
     identity = args.identity
-    ledger = Ledger()
+    ledger = Ledger(read_only=True) if read_only else Ledger()
     run_id = identity.run_id if identity.is_worker else args.run or identity.run_id
     if not run_id and not args.required_run:
         runs = ledger.list_runs(repo_path=str(Path.cwd()), limit=1)
@@ -2093,6 +2194,109 @@ def _run_context(args: argparse.Namespace) -> tuple[Ledger, dict, WorkerIdentity
         if attempt is not None and (attempt["run_id"], attempt["task_id"]) != (run_id, identity.task_id):
             raise WorkerForbidden("Worker 的 attempt 不属于当前 run 和任务")
     return ledger, run, identity
+
+
+def _worker_research_scope(args: argparse.Namespace) -> tuple[Path, ResearchPolicy]:
+    if args.research_dir is not None:
+        raise WorkerForbidden("HFLOW_WORKER=1 禁止覆盖 --research-dir")
+    try:
+        ledger, run, identity = _run_context(args, read_only=True)
+        attempt = ledger.get_attempt(identity.attempt_id)
+    except (ValueError, LedgerError, sqlite3.Error) as exc:
+        raise WorkerForbidden("无法验证 Worker 绑定的 run") from exc
+    attempt = ledger.get_attempt(identity.attempt_id)
+    if attempt is None:
+        raise WorkerForbidden("找不到 Worker 绑定的 attempt")
+
+    roots = [Path(raw).expanduser() for raw in (attempt.get("work_dir"), run.get("repo_path")) if raw]
+    if not roots or any(not root.is_absolute() for root in roots):
+        raise WorkerForbidden("Worker 缺少有效的绑定工作目录")
+    try:
+        if roots[0].is_symlink():
+            raise WorkerForbidden("Worker 的绑定工作目录不能是符号链接")
+        roots = [root.resolve() for root in roots]
+        if args.repo is not None:
+            requested = Path(args.repo).expanduser().resolve()
+            if not any(requested.is_relative_to(root) for root in roots):
+                raise WorkerForbidden("Worker 的 --repo 必须位于绑定的工作目录或仓库内")
+        bound_root = roots[0]
+        if not bound_root.is_dir() or research._resolve_workspace_root(bound_root) != bound_root:
+            raise WorkerForbidden("Worker 的绑定工作目录必须是有效的项目根目录")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise WorkerForbidden("无法解析 Worker 绑定的研究目录") from exc
+    return bound_root, ExecutionSpec.from_dict(run["spec"]).research
+
+
+def _format_research_result(action: str, result: dict[str, Any]) -> str:
+    if action == "list":
+        lines = [f"{result['research_dir']} · {len(result['topics'])}/{result['total']} 个主题"]
+        lines.extend(f"{topic['topic_id']}  [{topic['status']}]  {topic['title']}" for topic in result["topics"])
+    elif action == "show":
+        if "doc_content" in result:
+            return result["doc_content"]
+        topic = result["topic"]
+        lines = [f"{topic['title']}  [{topic['status']}]  {topic['relative_path']}"]
+        if result["summary_markdown"]:
+            lines.append(result["summary_markdown"].rstrip())
+        lines.extend(f"  {name}" for name in topic["documents"])
+        for name, content in result.get("documents_content", {}).items():
+            lines.extend((f"\n--- {name} ---", content.rstrip()))
+    elif action == "index":
+        state = "已更新" if result["updated"] else "待更新" if result["stale"] else "已同步"
+        lines = [f"{result['index_path']} · {state} · {result['topic_count']} 个主题"]
+    else:
+        preview = "预览 · " if result["dry_run"] else ""
+        lines = [f"{preview}{result['topic_path']}"]
+        if action == "promote":
+            lines.extend(f"  {item['status']}  {item['dest']}" for item in result["items"])
+    lines.extend(f"警告：{warning}" for warning in result.get("warnings", ()))
+    return "\n".join(lines)
+
+
+def cmd_research(args: argparse.Namespace) -> int:
+    action = args.action
+    repo: str | Path = args.repo or "."
+    options: dict[str, Any] = {"cli_research_dir": args.research_dir}
+    if args.identity.is_worker:
+        repo, options["spec_policy"] = _worker_research_scope(args)
+
+    try:
+        if action == "init":
+            result = research.init_topic(
+                repo, args.slug, title=args.title, date=args.date, tags=_csv(args.tags), status=args.status,
+                summary=args.summary, run_id=args.research_run, docs=args.doc, reuse=args.reuse,
+                dry_run=args.dry_run, ledger=Ledger(read_only=True) if args.research_run else None, **options,
+            )
+        elif action == "list":
+            result = research.list_topics(
+                repo, status=args.status, tag=args.tag, run_id=args.research_run,
+                since=args.since, limit=args.limit, **options,
+            )
+        elif action == "show":
+            result = research.show_topic(repo, args.topic, full=args.full, doc=args.doc, **options)
+        elif action == "index":
+            result = research.sync_index(repo, check_only=args.check, dry_run=args.dry_run, **options)
+        else:  # promote
+            ledger = Ledger(read_only=True) if args.from_run.strip() else None
+            if ledger is not None and not ledger.db_path.is_file():
+                raise research.ResearchNotFoundError("找不到 --from-run 对应的 run 数据库")
+            result = research.promote_research(
+                repo, topic_ref=args.topic, create_topic=args.create, title=args.title, date=args.date,
+                from_run=args.from_run, artifact_id=args.artifact, task_id=args.task, kind=args.kind,
+                include_notes=args.include_notes, from_worktree=args.from_worktree, worktree_paths=args.path,
+                include_ignored=args.include_ignored, from_paths=args.from_paths, target_name=args.target_name,
+                assets_subdir=args.assets_subdir, on_conflict=args.on_conflict, privacy_check=args.privacy_check,
+                dry_run=args.dry_run, ledger=ledger, **options,
+            )
+    except research.ResearchNotFoundError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return EXIT_FAILED
+    except (research.ResearchConflictError, research.ResearchPrivacyError) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return EXIT_CONFLICT
+
+    _output(args, result, None if args.json else _format_research_result(action, result))
+    return EXIT_OK if result["ok"] else EXIT_FAILED
 
 
 def cmd_wait(args: argparse.Namespace) -> int:
@@ -2561,26 +2765,61 @@ def _build_run_cleanup_fn(
     *,
     repo_path: str,
     main_work_dir: str | None,
+    ledger: Ledger,
+    run: dict[str, Any],
+    research_policy: ResearchPolicy,
+    notes: list[str] | None = None,
 ):
     repo = Path(repo_path).expanduser().resolve()
     main_work = Path(main_work_dir).expanduser().resolve() if main_work_dir else repo
     terminal_ids: list[str] = []
-    extra_worktrees: list[Path] = []
+    extra_worktrees: dict[Path, dict[str, Any]] = {}
     for attempt in attempts:
         tid = str(attempt.get("terminal_id") or "").strip()
         if tid and tid not in terminal_ids:
             terminal_ids.append(tid)
         raw_dir = str(attempt.get("work_dir") or "").strip()
         if raw_dir:
-            candidate = Path(raw_dir).expanduser().resolve()
-            if candidate != repo and candidate != main_work and candidate not in extra_worktrees:
-                extra_worktrees.append(candidate)
+            candidate = Path(raw_dir).expanduser()
+            if candidate.is_symlink():
+                continue
+            candidate = candidate.resolve()
+            if candidate != repo and candidate != main_work:
+                extra_worktrees.setdefault(candidate, attempt)
 
     if not terminal_ids and not extra_worktrees:
         return None
 
+    def salvage(worktree: Path, attempt: dict[str, Any]) -> str:
+        if not worktree.is_dir():
+            return ""
+        research_dir = research.resolve_research_root(worktree, spec_policy=research_policy).relative_dir
+        base_sha = str(run.get("base_sha") or "")
+        discovered = research.discover_worktree_research(worktree, research_dir=research_dir, base_sha=base_sha)
+        pending = set()
+        for rel in discovered["all_files"]:
+            if Path(rel).name == research.INDEX_FILENAME:
+                continue
+            try:
+                (worktree / rel).lstat()
+            except FileNotFoundError:
+                continue  # A tracked deletion has no file to archive.
+            pending.add(rel)
+        if not pending:
+            return ""
+
+        outcome = research.salvage_worktree_research(
+            worktree, ledger=ledger, run_id=run["run_id"], task_id=attempt["task_id"],
+            attempt_id=attempt["attempt_id"], research_dir=research_dir, base_sha=base_sha,
+        )
+        remaining = pending.difference(outcome["files"])
+        if remaining:
+            raise research.ResearchError(f"{len(remaining)} 个研究文件未能归档，已保留工作树")
+        return f"已归档 {outcome['count']} 个研究文件。恢复命令 {outcome['promote_hint']}"
+
     def cleanup() -> dict[str, Any]:
         errors: list[str] = []
+        research_notes: list[str] = []
         for tid in terminal_ids:
             try:
                 v1_driver.close_terminal_by_id(tid)
@@ -2593,8 +2832,17 @@ def _build_run_cleanup_fn(
             )
             registered = set(listed.stdout.split("\0")) if listed.returncode == 0 else set()
             removed_any = False
-            for worktree in extra_worktrees:
+            for worktree, attempt in extra_worktrees.items():
                 if f"worktree {worktree}" in registered:
+                    try:
+                        message = salvage(worktree, attempt)
+                    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                        message = f"工作树 {worktree} 的研究文件归档失败：{exc}"
+                        errors.append(message)
+                        research_notes.append(message)
+                        continue
+                    if message:
+                        research_notes.append(message)
                     res = subprocess.run(
                         ["git", "-C", str(repo), "worktree", "remove", "--force", "--", str(worktree)],
                         stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
@@ -2604,9 +2852,9 @@ def _build_run_cleanup_fn(
                     else:
                         removed_any = True
                         parent = worktree.parent
-                        if parent.name.startswith("hflow-") and parent.is_dir():
+                        if parent.name.startswith("hflow-"):
                             try:
-                                shutil.rmtree(parent)
+                                parent.rmdir()
                             except OSError:
                                 pass
             if removed_any:
@@ -2614,7 +2862,9 @@ def _build_run_cleanup_fn(
                     ["git", "-C", str(repo), "worktree", "prune"],
                     stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
                 )
-        return {"ok": not errors, "errors": errors}
+        if notes is not None:
+            notes.extend(research_notes)
+        return {"ok": not errors, "errors": errors, "research_notes": research_notes}
 
     return cleanup
 
@@ -2708,6 +2958,7 @@ def cmd_closeout(args: argparse.Namespace) -> int:
     emitter = EventEmitter(json_mode=args.json_events, run_id=args.run or "")
     work_dir, branch, target = args.work_dir, args.branch, args.target
     options: dict[str, Any] = {}
+    research_notes: list[str] = []
     ledger: Ledger | None = None
     run: dict | None = None
     if args.run:
@@ -2726,6 +2977,7 @@ def cmd_closeout(args: argparse.Namespace) -> int:
                              if attempt["branch"] == branch and attempt["work_dir"]), None)
         cleanup_fn = _build_run_cleanup_fn(
             attempts, repo_path=args.repo or spec.repo_path, main_work_dir=work_dir,
+            ledger=ledger, run=run, research_policy=spec.research, notes=research_notes,
         )
         options.update(
             apply=args.apply, run_id=args.run, comms=EventComms(ledger, emitter),
@@ -2751,6 +3003,8 @@ def cmd_closeout(args: argparse.Namespace) -> int:
         spec, repo_path=args.repo or spec.repo_path, work_dir=work_dir, work_branch=branch,
         target_branch=target, emitter=emitter, ui_gate=ui_gate, **options,
     )
+    if research_notes:
+        result.summary = "\n".join(filter(None, (result.summary, *research_notes)))
     if (
         args.apply
         and result.ok
@@ -2982,6 +3236,7 @@ def cmd_deliver(args: argparse.Namespace) -> int:
                              if attempt["branch"] == branch and attempt["work_dir"]), None)
         cleanup_fn = _build_run_cleanup_fn(
             attempts, repo_path=args.repo or spec.repo_path, main_work_dir=work_dir,
+            ledger=ledger, run=run, research_policy=spec.research,
         )
         if cleanup_fn is not None:
             options["cleanup_terminals_fn"] = cleanup_fn
@@ -4821,6 +5076,23 @@ def cmd_config(args: argparse.Namespace) -> int:
         reply = _save_compute_settings(_compute_settings_payload(args))
         _output(args, reply, "Saved set_compute_pool")
         return EXIT_OK
+    elif action == "set-research":
+        provided = {
+            field: getattr(args, field) for field in (
+                "default_dir", "inject_context", "max_context_topics", "max_context_chars",
+                "auto_index_on_closeout", "privacy_check",
+            ) if getattr(args, field) is not None
+        }
+        if args.reset and provided:
+            raise ValueError("--reset 不能与其它研究选项同时使用")
+        if not args.reset and not provided:
+            raise ValueError("请指定要修改的研究选项或 --reset")
+        for field in ("inject_context", "auto_index_on_closeout"):
+            if field in provided:
+                provided[field] = provided[field] == "true"
+        mutation = "reset_research" if args.reset else "set_research"
+        _output(args, config_ui.apply_config_mutation(mutation, provided), f"Saved {mutation}")
+        return EXIT_OK
     elif action == "set-sre":
         return _cmd_config_set_sre(args)
     elif action == "set-sound":
@@ -5197,9 +5469,9 @@ def main(argv: list[str] | None = None) -> int:
         command = _command_tokens(argv)
         if command:
             name, *tail = command
-            action = tail[0] if tail else None
-            if name in CONTROL_PLANE_COMMANDS or (name, action) in {("board", "apply"), ("verdict", "compare")}:
-                _, message = check_worker_guard(name, argparse.Namespace(action=action if name in ("board", "verdict") else None), identity)
+            action = _extract_subcommand_action(name, tail)
+            if name in CONTROL_PLANE_COMMANDS or (name, action) in WORKER_BLOCKED_SUBCOMMANDS:
+                _, message = check_worker_guard(name, argparse.Namespace(action=action), identity)
                 print(f"错误：{message}", file=sys.stderr)
                 return EXIT_FORBIDDEN
     try:
