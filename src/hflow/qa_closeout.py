@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 try:
     from . import repo_rules, research
@@ -1387,6 +1387,43 @@ def _research_root_and_policy(work: Path, spec: ExecutionSpec) -> tuple[str, boo
         resolution.effective_policy.get("auto_index_on_closeout", True)
     )
 
+
+def _sync_research_index(
+    work: Path, spec: ExecutionSpec, research_dir: str, dirty: Mapping[str, str],
+    *, base: str, in_scope: Callable[[str], bool], git: Callable[..., Any],
+    note: Callable[[str], None], run_id: str, ledger: Any = None,
+) -> str | None:
+    """Return only an index actually written by this sync. Dirty paths are already scoped."""
+    prefix = research_dir + "/"
+    try:
+        if not any(path.startswith(prefix) for path in dirty):
+            if not base:
+                return None
+            diff = git("git", "diff", "--name-only", "-z", "--no-renames", f"{base}..HEAD",
+                       "--", f":(top,literal){research_dir}")
+            if diff.returncode or not any(
+                path.startswith(prefix) and in_scope(path) for path in diff.stdout.split("\0")
+            ):
+                return None
+        synced = research.sync_index(
+            work, cli_research_dir=research_dir, spec_policy=getattr(spec, "research", None),
+            run_id=run_id, ledger=ledger,
+        )
+        for warning in synced.get("warnings") or []:
+            note(f"Research index: {warning}")
+        if synced.get("ok") is True and synced.get("updated") is True:
+            return prefix + "INDEX.md"
+    except Exception as exc:
+        note(f"Research index: {exc}")
+    return None
+
+
+def _closeout_dirty_paths(status: str) -> dict[str, str]:
+    """Parse NUL-separated porcelain with rename detection disabled to expose both endpoints."""
+    return {entry[3:]: entry[:2] for entry in status.split("\0") if entry
+            if not entry[3:].startswith(".hflow/")}
+
+
 def run_closeout(
     spec: ExecutionSpec, *, repo_path: str, work_dir: str | None = None,
     work_branch: str | None = None, target_branch: str | None = None,
@@ -1395,6 +1432,7 @@ def run_closeout(
     apply: bool = True, allowed_paths: list[str] | None = None,
     expected_verified_sha: str | None = None, comms: Any = None, run_id: str = "",
     included_tasks: list[str] | None = None, ui_gate: Any = None,
+    research_note: Callable[[str], None] | None = None,
 ) -> CloseoutResult:
     """Plan or apply closeout, optionally restricting changes to declared paths."""
     emitter = emitter if emitter is not None else EventEmitter()
@@ -1412,6 +1450,11 @@ def run_closeout(
     announcement_run_id = run_id or spec.run_id or getattr(emitter, "run_id", "")
     notes = []
     emitter.emit("closeout_started", task_id=spec.task_id, policy=result.policy)
+
+    def record_research_note(text: str) -> None:
+        notes.append(text)
+        if research_note is not None:
+            research_note(text)
 
     def command(*args, cwd=repo):
         return run_cmd(list(args), cwd=str(cwd))
@@ -1510,27 +1553,39 @@ def run_closeout(
             "git", "--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames",
             "--untracked-files=all", "--ignore-submodules=none", cwd=work, strip=False,
         )
-        # NUL separates literal paths, and disabling rename detection exposes both endpoints.
-        dirty = {entry[3:]: entry[:2] for entry in status.split("\0") if entry
-                 if not entry[3:].startswith(".hflow/")}
+        dirty = _closeout_dirty_paths(status)
         research_dir, auto_index = _research_root_and_policy(work, spec)
-        research_changed = bool(research_dir and any(
-            path == research_dir or path.startswith(research_dir + "/") for path in dirty
-        ))
-        if apply and auto_index and research_changed:
-            try:
-                research.sync_index(
-                    work, cli_research_dir=research_dir, spec_policy=getattr(spec, "research", None),
-                    run_id=announcement_run_id,
-                )
+        normalized_allowed: list[str] | None = None
+        if allowed_paths is not None:
+            normalized_allowed = []
+            for declared in allowed_paths:
+                path = Path(declared)
+                if path.is_absolute() and path.is_relative_to(work):
+                    path = path.relative_to(work)
+                if not declared or path.is_absolute() or ".." in path.parts:
+                    raise RuntimeError(f"Invalid allowed path {declared!r}")
+                normalized_allowed.append(path.as_posix())
+            outside = [path for path in dirty if not _allowed_research_path(path, normalized_allowed)]
+            if outside:
+                raise RuntimeError("Uncommitted changes outside allowed_paths: " + ", ".join(map(repr, outside)))
+
+        if apply and auto_index and research_dir:
+            generated = _sync_research_index(
+                work, spec, research_dir, dirty, base=target_sha if target_sha != head else "",
+                in_scope=lambda p: normalized_allowed is None or _allowed_research_path(p, normalized_allowed),
+                git=lambda *args: command(*args, cwd=work), note=record_research_note, run_id=announcement_run_id,
+            )
+            if generated:
+                # Refresh only the generated path, never widen the validated snapshot.
                 status = require(
                     "git", "--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames",
-                    "--untracked-files=all", "--ignore-submodules=none", cwd=work, strip=False,
+                    "--untracked-files=all", "--ignore-submodules=none", "--", f":(top,literal){generated}",
+                    cwd=work, strip=False,
                 )
-                dirty = {entry[3:]: entry[:2] for entry in status.split("\0") if entry
-                         if not entry[3:].startswith(".hflow/")}
-            except Exception as exc:
-                notes.append(f"Research index: {exc}")
+                dirty.pop(generated, None)
+                for entry in status.split("\0"):
+                    if entry[3:] == generated:
+                        dirty[generated] = entry[:2]
         try:
             research_audit = research.audit_run_research(
                 repo, ledger=getattr(spec, "ledger", None), run_id=announcement_run_id, work_dir=work,
@@ -1540,25 +1595,7 @@ def run_closeout(
             if research_audit.get("has_activity"):
                 result.research_summary = research_audit
         except Exception as exc:
-            notes.append(f"Research audit: {exc}")
-        if allowed_paths is not None:
-            normalized_allowed: list[str] = []
-            for declared in allowed_paths:
-                path = Path(declared)
-                if path.is_absolute() and path.is_relative_to(work):
-                    path = path.relative_to(work)
-                if not declared or path.is_absolute() or ".." in path.parts:
-                    raise RuntimeError(f"Invalid allowed path {declared!r}")
-                normalized_allowed.append(path.as_posix())
-            outside = []
-            for path in dirty:
-                if _allowed_research_path(path, normalized_allowed):
-                    continue
-                if research_dir and path == f"{research_dir}/INDEX.md" and auto_index:
-                    continue
-                outside.append(path)
-            if outside:
-                raise RuntimeError("Uncommitted changes outside allowed_paths: " + ", ".join(map(repr, outside)))
+            record_research_note(f"Research audit: {exc}")
 
         try:
             rule_report = repo_rules.evaluate_repo_rules(

@@ -2812,7 +2812,12 @@ def _build_run_cleanup_fn(
             worktree, ledger=ledger, run_id=run["run_id"], task_id=attempt["task_id"],
             attempt_id=attempt["attempt_id"], research_dir=research_dir, base_sha=base_sha,
         )
-        remaining = pending.difference(outcome["files"])
+        # The research publisher reports success as `salvaged` when `ok` is absent.
+        if not outcome.get("ok", outcome.get("salvaged")) or not outcome.get("complete", True):
+            detail = "; ".join(outcome.get("errors") or []) or outcome.get("error")
+            suffix = f"：{detail}" if detail else ""
+            raise research.ResearchError(f"研究文件归档未完成，已保留工作树{suffix}")
+        remaining = pending.difference(outcome.get("files") or [])
         if remaining:
             raise research.ResearchError(f"{len(remaining)} 个研究文件未能归档，已保留工作树")
         return f"已归档 {outcome['count']} 个研究文件。恢复命令 {outcome['promote_hint']}"
@@ -3041,12 +3046,14 @@ def cmd_closeout(args: argparse.Namespace) -> int:
 
 def _format_delivery_result(result: Any) -> str:
     if result.status in ("needs_human", "aborted", "failed"):
-        return delivery.format_escalation_report(result)
-    lines = [f"DELIVERY [{result.status}] {result.summary}"]
-    if result.pr_url:
-        lines.append(result.pr_url)
-    if result.rule_onboarding_hint:
-        lines.append(result.rule_onboarding_hint)
+        lines = [delivery.format_escalation_report(result)]
+    else:
+        lines = [f"DELIVERY [{result.status}] {result.summary}"]
+        if result.pr_url:
+            lines.append(result.pr_url)
+        if result.rule_onboarding_hint:
+            lines.append(result.rule_onboarding_hint)
+    lines.extend(f"  note: {note}" for note in result.notes)
     return "\n".join(lines)
 
 
@@ -3314,7 +3321,7 @@ def cmd_deliver(args: argparse.Namespace) -> int:
             origin="deliver",
         )
     if not args.json_events:
-        _output(args, result.to_dict(), _format_delivery_result(result))
+        _output(args, result.to_dict(), None if args.json else _format_delivery_result(result))
     elif args.json:
         emitter.emit("result", **result.to_dict())
     return EXIT_OK if result.ok else EXIT_FAILED

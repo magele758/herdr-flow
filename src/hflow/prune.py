@@ -33,6 +33,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -98,21 +99,28 @@ PROTECTED_JSON_NAMES: frozenset[str] = frozenset({
 ACTIVE_RUN_STATUSES: frozenset[str] = frozenset({"planned", "running", "paused", "awaiting_closeout", "blocked"})
 
 _RESEARCH_MANIFEST_MAX_BYTES = 4 * 1024 * 1024
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+# None marks a known manifest whose ownership could not be decoded.
+_ManifestEntries = dict[str, tuple[str, str]]
+_ManifestIndex = dict[str, _ManifestEntries | None]
 
 
 def _read_json_nofollow(path: Path, *, max_bytes: int = _RESEARCH_MANIFEST_MAX_BYTES) -> dict[str, Any] | None:
     """Read a regular JSON file without following a symlink, bounded in size."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = -1
     try:
         fd = os.open(path, flags)
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
             return None
-        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+        with os.fdopen(fd, "rb") as stream:
             fd = -1
-            data = json.load(stream)
-    except (OSError, ValueError, TypeError):
+            raw = stream.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                return None
+            data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, TypeError, RecursionError):
         return None
     finally:
         if fd >= 0:
@@ -120,18 +128,97 @@ def _read_json_nofollow(path: Path, *, max_bytes: int = _RESEARCH_MANIFEST_MAX_B
     return data if isinstance(data, dict) else None
 
 
-def _research_manifest_entries(artifact_dir: Path) -> dict[str, tuple[str, str]]:
-    manifest = _read_json_nofollow(artifact_dir.with_suffix(".json"))
-    if not manifest:
-        return {}
-    entries: dict[str, tuple[str, str]] = {}
-    for entry in manifest.get("entries") or ():
+def _manifest_entries(data: Any, run_id: str, manifest_id: str) -> _ManifestEntries | None:
+    """Decode both ledger and sidecar entries. Never let a duplicate hide a research entry."""
+    if not isinstance(data, dict) or data.get("run_id", run_id) != run_id:
+        return None
+    if data.get("manifest_id", manifest_id) != manifest_id:
+        return None
+    rows = data.get("entries")
+    if not isinstance(rows, list) or not rows:
+        return None
+    entries: _ManifestEntries = {}
+    for entry in rows:
         if not isinstance(entry, dict):
-            continue
-        uri = str(entry.get("uri") or "")
-        if uri:
-            entries[Path(uri).name] = (str(entry.get("kind") or ""), str(entry.get("sha256") or ""))
+            return None
+        uri, kind, sha = entry.get("uri"), entry.get("kind"), entry.get("sha256")
+        if not isinstance(uri, str) or not uri.strip() or "\x00" in uri:
+            return None
+        if not isinstance(kind, str) or not kind.strip() or kind != kind.strip():
+            return None
+        if not isinstance(sha, str) or not _SHA256.fullmatch(sha):
+            return None
+        name = Path(uri).name
+        if not name or name in entries:
+            return None
+        entries[name] = (kind, sha)
     return entries
+
+
+def _research_manifest_entries(
+    artifact_dir: Path, run_id: str, manifests: _ManifestIndex,
+) -> _ManifestEntries | None:
+    """None protects the bundle; an empty mapping is ordinary loose UI media."""
+    manifest_id = artifact_dir.name
+    path = artifact_dir.parent / f"{manifest_id}.json"
+    sidecar = _manifest_entries(_read_json_nofollow(path), run_id, manifest_id)
+    if manifest_id in manifests:
+        recorded = manifests[manifest_id]
+        # A broken sidecar can be recovered from SQLite, but a conflicting
+        # sidecar or an undecodable ledger row cannot authorize deletion.
+        if sidecar is not None and sidecar != recorded:
+            return None
+        return recorded
+    if sidecar is not None:
+        return sidecar
+    # Generated artifact IDs are always ledger-backed. A missing, malformed,
+    # or unreadable sidecar therefore protects the whole bundle. Older test/UI
+    # bundles without a manifest remain ordinary media when no ledger record
+    # can associate them with research.
+    if manifest_id.startswith("artifact-"):
+        return None
+    return {}
+
+
+def _promotion_digests(payload: Any) -> list[str]:
+    """Only the producer's surviving SHA list is evidence, never a source URI."""
+    if not isinstance(payload, dict) or payload.get("truncated"):
+        return []
+    values = payload.get("sha256s")
+    if not isinstance(values, list) or not all(isinstance(v, str) and _SHA256.fullmatch(v) for v in values):
+        return []
+    # Legacy events may contain just sha256s. When destinations are present,
+    # a repeated destination is ambiguous (an overwrite, not two survivors).
+    if "promoted_files" in payload:
+        files = payload["promoted_files"]
+        if not isinstance(files, list) or len(files) != len(values):
+            return []
+        if not all(isinstance(f, str) and f for f in files) or len(set(files)) != len(files):
+            return []
+    return values
+
+
+def _research_kinds() -> frozenset[str]:
+    try:
+        from .research import RESEARCH_ARTIFACT_KINDS
+    except ImportError:
+        return frozenset()
+    return frozenset(str(kind) for kind in RESEARCH_ARTIFACT_KINDS)
+
+
+def _matches_research_digest(path: Path, expected: str) -> bool:
+    """A promoted manifest digest must still identify the actual file."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            digest = hashlib.sha256()
+            while chunk := stream.read(256 * 1024):
+                digest.update(chunk)
+            return digest.hexdigest() == expected
+    except OSError:
+        return False
 
 
 @dataclass
@@ -2026,9 +2113,13 @@ class _LedgerView:
         runs: list[dict[str, Any]],
         attempts: dict[str, list[dict[str, Any]]],
         sources: tuple[str, ...] = (),
+        manifests: dict[str, _ManifestIndex] | None = None,
+        promoted: dict[str, set[str]] | None = None,
     ) -> None:
         self._runs = runs
         self._attempts = attempts
+        self._manifests = manifests or {}
+        self._promoted = promoted or {}
         self.sources = sources
 
     def list_runs(self, limit: int | None = None, **_kwargs: Any) -> list[dict[str, Any]]:
@@ -2052,18 +2143,16 @@ class _LedgerView:
                 return errors, True
             if isinstance(view, _LedgerView):
                 loaded.append(view)
-        if not loaded:
-            self._runs = []
-            self._attempts = {}
-            return errors, False
         merged = loaded[0] if len(loaded) == 1 else _combine_ledger_views(loaded)
-        self._runs = list(merged._runs)
-        self._attempts = {key: list(value) for key, value in merged._attempts.items()}
+        self._runs = merged._runs
+        self._attempts = merged._attempts
+        self._manifests = merged._manifests
+        self._promoted = merged._promoted
         return errors, False
 
 
 def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
-    """Load run and attempt rows without creating files or changing journal mode.
+    """Load runs, attempts and research evidence without touching the source database.
 
     A missing database is not an error. A present database that cannot be
     read blocks deletion so active runs cannot be guessed.
@@ -2095,7 +2184,7 @@ def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
             for row in connection.execute("PRAGMA table_info(runs)").fetchall()
         }
         run_wanted = ["run_id", "status", "summary"]
-        for extra_col in ("repo_path", "base_sha", "target_ref", "updated_at"):
+        for extra_col in ("repo_path", "base_sha", "target_ref", "updated_at", "spec", "spec_json"):
             if extra_col in run_cols:
                 run_wanted.append(extra_col)
         run_rows = connection.execute(
@@ -2120,6 +2209,10 @@ def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
             for extra_col in ("repo_path", "base_sha", "target_ref", "updated_at"):
                 if extra_col in run_cols:
                     record[extra_col] = str(row[extra_col] or "")
+            for key in ("spec", "spec_json"):
+                if key in run_cols and row[key]:
+                    record["spec"] = _summary_dict(row[key])
+                    break
             runs.append(record)
         attempts: dict[str, list[dict[str, Any]]] = {}
         for row in attempt_rows:
@@ -2129,13 +2222,35 @@ def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
                 if extra_col in att_cols:
                     rec[extra_col] = str(row[extra_col] or "")
             attempts.setdefault(run_id, []).append(rec)
+        manifests: dict[str, _ManifestIndex] = {}
+        promoted: dict[str, set[str]] = {}
+        table_names = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "manifests" in table_names:
+            for run_id, manifest_id, raw in connection.execute("SELECT run_id, manifest_id, data FROM manifests"):
+                run_id, manifest_id = str(run_id or ""), str(manifest_id or "")
+                try:
+                    data = json.loads(raw)
+                except (TypeError, ValueError, RecursionError):
+                    data = None
+                manifests.setdefault(run_id, {})[manifest_id] = _manifest_entries(data, run_id, manifest_id)
+        if "events" in table_names:
+            for run_id, raw in connection.execute("SELECT run_id, envelope FROM events WHERE type='research.promoted'"):
+                run_id = str(run_id or "")
+                try:
+                    event = json.loads(raw)
+                except (TypeError, ValueError, RecursionError):
+                    continue
+                if not isinstance(event, dict) or event.get("run_id", run_id) != run_id:
+                    continue
+                if event.get("type", "research.promoted") == "research.promoted":
+                    promoted.setdefault(run_id, set()).update(_promotion_digests(event.get("payload")))
     except (OSError, sqlite3.Error) as exc:
         return None, [f"ledger open failed: {db_path}: {exc}"], True
     finally:
         if connection is not None:
             connection.close()
         shutil.rmtree(scratch, ignore_errors=True)
-    return _LedgerView(runs, attempts), [], False
+    return _LedgerView(runs, attempts, manifests=manifests, promoted=promoted), [], False
 
 
 def _open_ledger(db_path: Path, ledger: Any) -> tuple[Any, list[str], bool]:
@@ -2150,8 +2265,16 @@ def _combine_ledger_views(views: list[_LedgerView]) -> _LedgerView:
     runs: list[dict[str, Any]] = []
     index_by_id: dict[str, int] = {}
     attempts: dict[str, list[dict[str, Any]]] = {}
+    manifests: dict[str, _ManifestIndex] = {}
+    promoted: dict[str, set[str]] = {}
     extra_work_dirs: dict[str, list[str]] = {}
     for view in views:
+        for run_id, index in view._manifests.items():
+            combined = manifests.setdefault(run_id, {})
+            for manifest_id, entries in index.items():
+                combined[manifest_id] = entries if combined.get(manifest_id, entries) == entries else None
+        for run_id, digests in view._promoted.items():
+            promoted.setdefault(run_id, set()).update(digests)
         for run in view.list_runs():
             run_id = str(run.get("run_id") or "").strip()
             if not run_id:
@@ -2180,7 +2303,7 @@ def _combine_ledger_views(views: list[_LedgerView]) -> _LedgerView:
         run_id = str(run.get("run_id") or "").strip()
         if run_id in extra_work_dirs:
             run["_merged_work_dirs"] = list(extra_work_dirs[run_id])
-    return _LedgerView(runs, attempts)
+    return _LedgerView(runs, attempts, manifests=manifests, promoted=promoted)
 
 
 def _open_ledgers(db_paths: list[Path], ledger: Any) -> tuple[Any, list[str], bool]:
@@ -2364,26 +2487,31 @@ def _iter_child_dirs(root: Path, errors: list[str]) -> list[Path]:
     return found
 
 
-def _research_run_state(ledger: Any, run_id: str) -> tuple[set[str], int]:
-    promoted: set[str] = set()
-    unpromoted = 0
-    if ledger is None:
-        return promoted, unpromoted
-    try:
-        for event in ledger.list_events(run_id, event_types=["research.promoted"], limit=500):
-            payload = event.payload if isinstance(getattr(event, "payload", None), dict) else {}
-            promoted.update(str(sha) for sha in payload.get("sha256s") or () if str(sha))
-    except Exception:
-        pass
-    try:
-        from .research import RESEARCH_ARTIFACT_KINDS
-        for manifest in ledger.list_manifests(run_id):
-            for entry in manifest.entries:
-                if entry.kind in RESEARCH_ARTIFACT_KINDS and entry.sha256 not in promoted:
-                    unpromoted += 1
-    except Exception:
-        pass
-    return promoted, unpromoted
+def _research_run_state(ledger: Any, run_id: str) -> tuple[set[str], _ManifestIndex | None, int]:
+    if isinstance(ledger, _LedgerView):
+        promoted = ledger._promoted.get(run_id, set())
+        manifests = ledger._manifests.get(run_id, {})
+    else:
+        promoted = set()
+        manifests = {}
+        try:
+            for event in ledger.list_events(run_id, event_types=["research.promoted"], limit=-1):
+                if event.type == "research.promoted" and event.run_id == run_id:
+                    promoted.update(_promotion_digests(event.payload))
+        except Exception:
+            promoted.clear()
+        try:
+            for manifest in ledger.list_manifests(run_id):
+                mid = manifest.manifest_id
+                manifests[mid] = _manifest_entries(manifest.to_dict(), run_id, mid)
+        except Exception:
+            # Unavailable ownership is not an empty manifest table.
+            return promoted, None, 0
+    unpromoted = sum(
+        1 for entries in manifests.values() if entries is not None
+        for kind, sha in entries.values() if kind in _research_kinds() and sha not in promoted
+    )
+    return promoted, manifests, unpromoted
 
 
 def _scan_media(
@@ -2393,6 +2521,7 @@ def _scan_media(
     keep_verdicts: bool,
     errors: list[str],
     promoted_sha256s: set[str] | None = None,
+    manifests: _ManifestIndex | None = None,
     include_research_artifacts: bool = False,
 ) -> list[_Media]:
     artifacts = run_dir / "artifacts"
@@ -2415,7 +2544,13 @@ def _scan_media(
             continue
         # Published bundles store media directly in the artifact directory.
         # The prune contract also names artifacts/<id>/files/ and UI keyframes may live in frames/.
-        research_entries = _research_manifest_entries(artifact)
+        research_entries = {}
+        if not include_research_artifacts:
+            # Without a ledger snapshot, only a valid sidecar can classify
+            # research; malformed sidecars are fail-closed for generated IDs.
+            research_entries = _research_manifest_entries(artifact, run_id, manifests or {})
+            if research_entries is None:
+                continue
         found.extend(_media_in(
             artifact, run_id, artifact, keep_verdicts=keep_verdicts, errors=errors,
             research_entries=research_entries,
@@ -2432,15 +2567,10 @@ def _scan_media(
                 ))
     if not include_research_artifacts:
         promoted = promoted_sha256s or set()
-        try:
-            from .research import RESEARCH_ARTIFACT_KINDS
-        except ImportError:
-            RESEARCH_ARTIFACT_KINDS = frozenset()
         found = [
             item for item in found
-            if not item.research_kind
-            or item.research_kind not in RESEARCH_ARTIFACT_KINDS
-            or item.research_sha256 in promoted
+            if item.research_kind not in _research_kinds()
+            or (item.research_sha256 in promoted and _matches_research_digest(item.path, item.research_sha256))
         ]
     return found
 
@@ -2476,7 +2606,10 @@ def _media_in(
         except OSError as exc:
             errors.append(f"stat failed: {child}: {exc}")
             continue
-        kind, sha256 = (research_entries or {}).get(child.name, ("", ""))
+        if research_entries and child.name not in research_entries:
+            # A file omitted from a published bundle's manifest has unknown ownership.
+            continue
+        kind, sha256 = research_entries[child.name] if research_entries else ("", "")
         found.append(_Media(child, stat.st_size, stat.st_mtime, run_id, artifact_dir, kind, sha256))
     return found
 
@@ -2967,6 +3100,7 @@ def _scan_evolve(
 def _apply_run_items(
     items: list[PruneItem], *, evolve_homes: tuple[Path, ...] = (),
     policy: PrunePolicy | None = None,
+    research_digests: dict[str, str] | None = None,
 ) -> tuple[int, int, list[str]]:
     deleted = 0
     reclaimed = 0
@@ -3040,6 +3174,9 @@ def _apply_run_items(
                     raise OSError("refused non-media path")
                 if not path.is_file():
                     raise OSError("media file missing")
+                if research_digests and item.path in research_digests:
+                    if not _matches_research_digest(path, research_digests[item.path]):
+                        raise OSError("research media changed since planning")
                 path.unlink()
                 note_dir = _note_dir(path)
                 notes.setdefault(note_dir, []).append(path.name)
@@ -3556,7 +3693,7 @@ def _plan_inactive_git_gc(
     active_paths = {_gc_path(path) for path in protected if str(path).strip()}
     known_worktree_paths: set[str] = set(active_paths)
     repo_snapshots: dict[str, tuple[set[str], set[str]] | None] = {}
-    candidates: list[tuple[str, str, list[dict[str, Any]], str, str, list[tuple[str, str]] | None]] = []
+    candidates: list[tuple[dict[str, Any] | None, str, list[dict[str, Any]], str, str, list[tuple[str, str]] | None]] = []
     for run in runs:
         run_id = str(run.get("run_id") or "").strip()
         if not run_id or run_id in active_ids:
@@ -3606,7 +3743,7 @@ def _plan_inactive_git_gc(
         if not has_candidate:
             continue
         candidates.append((
-            run_id, gc_repo, attempts, _run_target_branch(run), str(run.get("base_sha") or ""), extra or None,
+            run, gc_repo, attempts, _run_target_branch(run), str(run.get("base_sha") or ""), extra or None,
         ))
 
     untracked_by_repo = _discover_untracked_tmp_worktrees(
@@ -3625,13 +3762,14 @@ def _plan_inactive_git_gc(
             seen_repo.add(gc_repo)
             repos.append(gc_repo)
         candidates.append((
-            "", gc_repo, [], _repo_head_branch(gc_repo), "", untracked_entries,
+            None, gc_repo, [], _repo_head_branch(gc_repo), "", untracked_entries,
         ))
 
     def _plan_one(
-        entry: tuple[str, str, list[dict[str, Any]], str, str, list[tuple[str, str]] | None],
+        entry: tuple[dict[str, Any] | None, str, list[dict[str, Any]], str, str, list[tuple[str, str]] | None],
     ) -> tuple[str, list[Any]]:
-        run_id, gc_repo, attempts, target_branch, base_sha, extra = entry
+        run, gc_repo, attempts, target_branch, base_sha, extra = entry
+        run_id = str(run["run_id"]).strip() if run else ""
         try:
             return run_id, worktree_gc.plan_run_git_gc(
                 gc_repo,
@@ -3642,6 +3780,7 @@ def _plan_inactive_git_gc(
                 discard_unmerged=False,
                 active_paths=active_paths,
                 extra_worktrees=extra,
+                run=run,
             )
         except OSError:
             return run_id, []
@@ -3834,7 +3973,7 @@ def _collect(
                             ))
                         except OSError as exc:
                             errors.append(f"stat failed: {scratch}: {exc}")
-            promoted_sha256s, unpromoted_count = _research_run_state(opened, run_id)
+            promoted_sha256s, manifests, unpromoted_count = _research_run_state(opened, run_id)
             if unpromoted_count:
                 unpromoted_research.append({
                     "run_id": run_id,
@@ -3845,6 +3984,7 @@ def _collect(
                 media.extend(_scan_media(
                     run_dir, run_id, keep_verdicts=policy.keep_verdicts, errors=errors,
                     promoted_sha256s=promoted_sha256s,
+                    manifests=manifests,
                     include_research_artifacts=policy.include_research_artifacts,
                 ))
     if policy.include_media:
@@ -3978,6 +4118,10 @@ def _collect(
     if apply:
         deleted, reclaimed, apply_errors = _apply_run_items(
             items, evolve_homes=evolve_homes, policy=policy,
+            research_digests={
+                str(item.path): item.research_sha256 for item in media
+                if item.research_kind in _research_kinds()
+            },
         )
         errors.extend(apply_errors)
         tmp_items = [item for item in items if item.kind == "tmp"]

@@ -6,6 +6,7 @@ Pure Python 3.10+ stdlib only.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -44,11 +45,13 @@ class WorktreeGcPlan:
     discard_unmerged: bool = False
     _git_refs: tuple[str, str] = field(default=("main", ""), init=False, repr=False, compare=False)
     _research_paths: list[str] = field(default_factory=list, init=False, repr=False, compare=False)
+    _research_dir: str = field(default="", init=False, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         del data["_git_refs"]
         del data["_research_paths"]
+        del data["_research_dir"]
         return data
 
 
@@ -355,6 +358,8 @@ def plan_run_git_gc(
     discard_unmerged: bool = False,
     active_paths: set[str] | tuple[str, ...] = (),
     extra_worktrees: list[tuple[str, str]] | None = None,
+    run: Mapping[str, Any] | None = None,
+    research_dir: str = "",
 ) -> list[WorktreeGcPlan]:
     """Plan safe git worktree & managed branch cleanup without mutating git state."""
     repo = Path(repo).absolute()
@@ -367,6 +372,7 @@ def plan_run_git_gc(
         return []
 
     plans = []
+    policy = _run_spec(run).get("research") if run else None
     registrations = _registrations(repo) if _safe_path(repo) else []
     main = registrations[0].path if registrations else repo
     by_path = {entry.path: entry for entry in registrations[1:]}
@@ -402,8 +408,22 @@ def plan_run_git_gc(
         elif not registration and any(entry.branch == branch for entry in registrations):
             plan.reason = "branch_checked_out"
         else:
-            _plan_managed_worktree(plan, path, repo, registration, target_ref, target_oid, base_oid)
+            plan._research_dir = research_dir
+            _plan_managed_worktree(
+                plan, path, repo, registration, target_ref, target_oid, base_oid, spec_policy=policy,
+            )
     return plans
+
+
+def _run_spec(run: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Ledger records decode spec; read-only snapshots can retain its JSON text."""
+    spec = run.get("spec") or run.get("spec_json")
+    if isinstance(spec, str):
+        try:
+            spec = json.loads(spec)
+        except ValueError:
+            return {}
+    return spec if isinstance(spec, Mapping) else {}
 
 
 def _plan_managed_worktree(
@@ -414,6 +434,8 @@ def _plan_managed_worktree(
     target_ref: str,
     target_oid: str,
     base_oid: str,
+    *,
+    spec_policy: Any = None,
 ) -> None:
     branch_oid = _git_oid(repo, f"refs/heads/{plan.branch}")
     if not branch_oid:
@@ -434,7 +456,16 @@ def _plan_managed_worktree(
         # caller explicitly requested discard_unmerged.
         try:
             from . import research
-            discovered = research.discover_worktree_research(path)
+            if spec_policy and not plan._research_dir:
+                from .contracts import ResearchPolicy
+                try:
+                    plan._research_dir = research.resolve_research_root(
+                        path, spec_policy=ResearchPolicy.from_dict(spec_policy), strict_config=False,
+                    ).relative_dir
+                except research.ResearchError:
+                    # Leave discovery to use its normal fallback for invalid config.
+                    pass
+            discovered = research.discover_worktree_research(path, research_dir=plan._research_dir)
             research_paths = sorted(set(
                 str(item) for key in ("dirty_tracked", "untracked", "ignored")
                 for item in (discovered.get(key) or [])
@@ -487,6 +518,7 @@ def _apply_git_plan(plan: WorktreeGcPlan, report: WorktreeGcReport) -> None:
         repo, [], target_branch=target, base_sha=base, discard_unmerged=plan.discard_unmerged,
         extra_worktrees=[(str(path), plan.branch)],
         active_paths=tuple(p.worktree_path for p in report.plans if p.reason == "active_path"),
+        research_dir=plan._research_dir,
     )
     if current.action != plan.action:
         report.kept_paths.append(str(path))
@@ -964,10 +996,10 @@ def _stop_git_plans(
             str(_resolve_gc_path(item["work_dir"])) for item in ledger.list_attempts(other["run_id"])
             if item.get("work_dir") and _local_host(item)
         )
-    target = (run.get("spec") or {}).get("target_branch") or run.get("target_ref") or "main"
+    target = _run_spec(run).get("target_branch") or run.get("target_ref") or "main"
     return plan_run_git_gc(
         repo, normalized_attempts, run_id=run["run_id"], target_branch=target, base_sha=run.get("base_sha") or "",
-        discard_unmerged=discard_unmerged, active_paths=tuple(active), extra_worktrees=extra,
+        discard_unmerged=discard_unmerged, active_paths=tuple(active), extra_worktrees=extra, run=run,
     )
 
 

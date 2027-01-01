@@ -854,16 +854,10 @@ def _normalize_human_question(
 
 
 def _append_delivery_note(result: DeliveryResult, note: str) -> None:
-    """Attach a non-fatal lifecycle hint while remaining compatible with old contracts."""
+    """Attach a non-fatal lifecycle hint once."""
     text = str(note or "").strip()
-    if not text:
-        return
-    notes = getattr(result, "notes", None)
-    if not isinstance(notes, list):
-        notes = []
-        setattr(result, "notes", notes)
-    if text not in notes:
-        notes.append(text)
+    if text and text not in result.notes:
+        result.notes.append(text)
 
 
 def _delivery_result_from_dict(data: dict[str, Any]) -> DeliveryResult:
@@ -898,7 +892,7 @@ def _delivery_result_from_dict(data: dict[str, Any]) -> DeliveryResult:
     )
     notes = data.get("notes")
     if isinstance(notes, list):
-        setattr(result, "notes", [str(item) for item in notes if str(item).strip()])
+        result.notes = [str(item) for item in notes if str(item).strip()]
     return result
 
 
@@ -2423,40 +2417,41 @@ class DeliveryEngine:
         selective: bool = False,
     ) -> tuple[bool, str]:
         """Commit dirty files (excluding `.hflow/`) on the current work branch without merging."""
-        status_proc = self._cmd(
-            ["git", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"],
-            cwd=work,
-            timeout=15,
-        )
+        status_args = ["git", "status", "--porcelain=v1", "-z", "--no-renames",
+                       "--untracked-files=all", "--ignore-submodules=none"]
+        status_proc = self._cmd(status_args, cwd=work, timeout=15)
         if status_proc.returncode != 0:
             return False, (status_proc.stderr or status_proc.stdout or "git status failed").strip()
-        dirty = _parse_porcelain_v1(status_proc.stdout)
-        research_dir = ""
-        research_enabled = False
-        try:
-            resolution = research.resolve_research_root(
-                work, spec_policy=getattr(spec, "research", None), strict_config=False,
+        dirty = qa_closeout._closeout_dirty_paths(status_proc.stdout)
+        research_dir, research_enabled = qa_closeout._research_root_and_policy(Path(work), spec)
+        index_path = f"{research_dir}/INDEX.md"
+        index_protected = False
+        if spec.paths:
+            outside = [p for p in dirty if not _path_in_allowed(p, spec.paths)]
+            if outside and not selective:
+                return False, "Uncommitted changes outside allowed_paths: " + ", ".join(map(repr, outside))
+            index_protected = index_path in outside
+            for path in outside:
+                del dirty[path]
+        if research_dir and research_enabled and not index_protected:
+            target = result.target_branch or spec.target_branch
+            generated = qa_closeout._sync_research_index(
+                Path(work), spec, research_dir, dirty,
+                base=target if target and target != result.branch else "",
+                in_scope=lambda p: not spec.paths or _path_in_allowed(p, spec.paths),
+                git=lambda *args: self._cmd(list(args), cwd=work, timeout=15),
+                note=lambda text: _append_delivery_note(result, text), run_id=result.run_id, ledger=self.ledger,
             )
-            research_dir = resolution.relative_dir.strip("/")
-            research_enabled = bool(resolution.effective_policy.get("auto_index_on_closeout", True))
-        except Exception:
-            pass
-        if research_dir and research_enabled and any(
-            path == research_dir or path.startswith(research_dir + "/") for path in dirty
-        ):
-            try:
-                research.sync_index(
-                    work, cli_research_dir=research_dir,
-                    spec_policy=getattr(spec, "research", None), run_id=result.run_id, ledger=self.ledger,
-                )
+            if generated:
                 status_proc = self._cmd(
-                    ["git", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"],
-                    cwd=work, timeout=15,
+                    [*status_args, "--", f":(top,literal){generated}"], cwd=work, timeout=15,
                 )
-                if status_proc.returncode == 0:
-                    dirty = _parse_porcelain_v1(status_proc.stdout)
-            except Exception as exc:
-                _append_delivery_note(result, f"Research index: {exc}")
+                if status_proc.returncode != 0:
+                    return False, (status_proc.stderr or status_proc.stdout or "git status failed").strip()
+                dirty.pop(generated, None)
+                refreshed = qa_closeout._closeout_dirty_paths(status_proc.stdout)
+                if generated in refreshed:
+                    dirty[generated] = refreshed[generated]
         try:
             audit = research.audit_run_research(
                 work, ledger=self.ledger, run_id=result.run_id, work_dir=work,
@@ -2465,19 +2460,15 @@ class DeliveryEngine:
             for artifact in audit.get("unpromoted_artifacts") or []:
                 uri = str(artifact.get("uri") or artifact.get("kind") or "research artifact")
                 _append_delivery_note(result, f"Unpromoted research artifact: {uri}")
-        except Exception:
-            pass
-        if selective and spec.paths:
-            dirty = {
-                p: xy for p, xy in dirty.items()
-                if _path_in_allowed(p, spec.paths)
-                or (research_dir and research_enabled and p == f"{research_dir}/INDEX.md")
-            }
+        except Exception as exc:
+            _append_delivery_note(result, f"Research audit: {exc}")
         if dirty:
-            paths = sorted(dirty.keys())
-            add_proc = self._cmd(["git", "add", "-A", "--", *paths], cwd=work, timeout=30)
-            if add_proc.returncode != 0:
-                return False, (add_proc.stderr or add_proc.stdout or "git add failed").strip()
+            paths = [f":(top,literal){path}" for path in sorted(dirty)]
+            to_stage = [f":(top,literal){path}" for path, xy in dirty.items() if xy[1] != " "]
+            if to_stage:
+                add_proc = self._cmd(["git", "add", "-A", "--", *to_stage], cwd=work, timeout=30)
+                if add_proc.returncode != 0:
+                    return False, (add_proc.stderr or add_proc.stdout or "git add failed").strip()
             cached = self._cmd(["git", "diff", "--cached", "--quiet", "--", *paths], cwd=work, timeout=15)
             if cached.returncode == 1:
                 title = " ".join((spec.title or "deliver changes").split())
@@ -3467,7 +3458,8 @@ class DeliveryEngine:
                     run_cmd=self.run_cmd,
                     emitter=self.emitter,
                     apply=True,
-                    allowed_paths=(spec.paths or None) if not selective_staging else None,
+                    allowed_paths=spec.paths or None,
+                    research_note=lambda text: _append_delivery_note(result, text),
                     cleanup_terminals_fn=cleanup_terminals_fn,
                     cleanup_ui_fn=cleanup_ui_fn,
                     comms=comms,
@@ -3508,7 +3500,8 @@ class DeliveryEngine:
                     run_cmd=self.run_cmd,
                     emitter=self.emitter,
                     apply=True,
-                    allowed_paths=(spec.paths or None) if not selective_staging else None,
+                    allowed_paths=spec.paths or None,
+                    research_note=lambda text: _append_delivery_note(result, text),
                     cleanup_terminals_fn=cleanup_terminals_fn,
                     cleanup_ui_fn=cleanup_ui_fn,
                     comms=comms,
