@@ -655,7 +655,7 @@ class CliConfigSetSoundTests(_HermeticSoundMixin, unittest.TestCase):
             for action in parser._actions
             if isinstance(action, argparse._SubParsersAction)
         )
-        self.assertEqual(len(top_choices), 43)
+        self.assertEqual(len(top_choices), 44)
         self.assertIn("sound", top_choices)
         config_choices = next(
             action.choices
