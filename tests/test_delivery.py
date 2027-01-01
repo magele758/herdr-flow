@@ -1117,6 +1117,53 @@ class DeliveryEngineTests(unittest.TestCase):
                         self.assertEqual(cli.cmd_deliver(args), exit_code)
                     self.assertEqual(output.getvalue().splitlines()[-len(notes):], [f"  note: {note}" for note in notes])
 
+    def test_scoped_delivery_index_excludes_gitignored_and_excluded_dirty_research(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_git_repo(repo)
+            (repo / ".gitignore").write_text("/docs/research/2027-01-01-ignored/\n", encoding="utf-8")
+            subprocess.run(["git", "add", ".gitignore"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "Add gitignore"], cwd=repo, check=True)
+            base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            allowed_doc = repo / "docs/research/2027-01-01-allowed/SUMMARY.md"
+            allowed_doc.parent.mkdir(parents=True, exist_ok=True)
+            allowed_doc.write_text(
+                "---\ntopic_id: 2027-01-01-allowed\ntitle: Allowed Study\ndate: 2027-01-01\nstatus: active\n---\n# Allowed Study\n",
+                encoding="utf-8",
+            )
+            ignored_doc = repo / "docs/research/2027-01-01-ignored/SUMMARY.md"
+            ignored_doc.parent.mkdir(parents=True, exist_ok=True)
+            ignored_doc.write_text(
+                "---\ntopic_id: 2027-01-01-ignored\ntitle: Secret Ignored Study\ndate: 2027-01-01\nstatus: active\n---\n# Secret Ignored\n",
+                encoding="utf-8",
+            )
+
+            ledger = Ledger(db_path=Path(tmp) / "ledger.db")
+            spec = _make_spec(repo, paths=["docs/research/2027-01-01-allowed/**"])
+            ledger.create_run(spec, run_id="run-scoped-dlv", base_sha=base_sha, target_ref="main")
+            engine = delivery.DeliveryEngine(ledger=ledger)
+            result = DeliveryResult(delivery_id="dlv-scoped", run_id="run-scoped-dlv", branch="main", target_branch="main")
+
+            # (a) Excluded dirty research skips auto-index cleanly
+            excluded_doc = repo / "docs/research/2027-01-01-excluded/SUMMARY.md"
+            excluded_doc.parent.mkdir(parents=True, exist_ok=True)
+            excluded_doc.write_text("# Excluded Dirty Secret\n", encoding="utf-8")
+            ok, err = engine._commit_worktree(spec, str(repo), result, selective=True)
+            self.assertTrue(ok, err)
+            self.assertFalse((repo / "docs/research/INDEX.md").exists())
+            self.assertTrue(any("excluded uncommitted changes" in n for n in result.notes))
+
+            # (b) Removing excluded dirty file lets committed target-tip research sync INDEX.md while excluding Git-ignored topic
+            import shutil
+            shutil.rmtree(excluded_doc.parent)
+            result2 = DeliveryResult(delivery_id="dlv-tip", run_id="run-scoped-dlv", branch="main", target_branch="main")
+            ok2, err2 = engine._commit_worktree(spec, str(repo), result2, selective=True)
+            self.assertTrue(ok2, err2)
+            index_text = (repo / "docs/research/INDEX.md").read_text(encoding="utf-8")
+            self.assertIn("Allowed Study", index_text)
+            self.assertNotIn("Secret Ignored Study", index_text)
+
     def test_judge_timeout_uses_config_env_rule_pack_and_explicit_spec_precedence(self) -> None:
         cases = (
             ("default", None, "", None, None, 300),

@@ -4535,6 +4535,7 @@ class FormationOrchestrator:
                 "work_branch": active.task.branch,
                 "apply": apply,
                 "emitter": self._run_events,
+                "allowed_paths": qa_spec.paths or self.spec.paths or None,
                 "expected_verified_sha": active.sha or None,
                 "cleanup_terminals_fn": getattr(self.executor, "cleanup", None),
                 "comms": self.comms,
@@ -4542,12 +4543,14 @@ class FormationOrchestrator:
                 "included_tasks": included_tasks,
                 "ui_gate": ui_gate,
                 "cleanup_ui_fn": cleanup_ui,
+                "ledger": self.ledger,
+                "base_sha": self.base_sha or "",
             }
             accepted = inspect.signature(run_closeout).parameters
-            if "cleanup_ui_fn" not in accepted and not any(
-                param.kind is inspect.Parameter.VAR_KEYWORD for param in accepted.values()
-            ):
-                closeout_kwargs.pop("cleanup_ui_fn")
+            if not any(param.kind is inspect.Parameter.VAR_KEYWORD for param in accepted.values()):
+                for opt_key in ("cleanup_ui_fn", "allowed_paths", "ledger", "base_sha"):
+                    if opt_key not in accepted:
+                        closeout_kwargs.pop(opt_key, None)
             closeout = run_closeout(qa_spec, **closeout_kwargs)
             context.update(ok=closeout.ok, closeout=closeout.to_dict(), work_dir=active.task.work_dir, branch=active.task.branch)
             if not closeout.ok:

@@ -1068,3 +1068,251 @@ class ResearchRetentionTests(ResearchLifecycleFixture):
         self.assertEqual([item.path for item in preview.items], [promoted.uri])
         self.assertTrue(Path(promoted.uri).is_file())
         self.assertTrue(Path(pending.uri).is_file())
+
+
+class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
+    def _branch_worktree(self, branch: str) -> Path:
+        wt = self.root / f"wt-{branch}"
+        self.git("worktree", "add", "-b", branch, str(wt), "HEAD")
+        return wt
+
+    def _publish_artifact(self, run: dict, kinds):
+        run_id = run["run_id"]
+        scratch = self.ledger.run_dir(run_id) / "src"
+        paths = [
+            (kind, self.write(scratch / f"{kind}.png", f"Fixture for {kind}"))
+            for kind in kinds
+        ]
+        manifest = SharedMemory(self.ledger).publish_artifact(
+            run_id, self.spec.task_id, f"att-{run_id}", base_sha=self.base, subject_sha=self.base,
+            files=paths,
+        )
+        return {entry.kind: entry for entry in manifest.entries}
+
+    def test_promote_block_mode_rejects_dirty_legacy_topic_before_writing(self):
+        legacy = self.repo / "docs/research/2027-01-01-legacy/SUMMARY.md"
+        private_sample = "/" + "Users" + "/alice/private-notes.txt"
+        self.write(legacy, f"# Legacy Report\n\nObserved data at {private_sample}\n")
+        clean_src = self.write(self.root / "clean.md", "# Clean Findings\n\nAll public.\n")
+        index_path = self.repo / "docs/research/INDEX.md"
+        self.write(index_path, "# Hand-written index\n")
+        index_before = index_path.read_bytes()
+
+        with patch.object(research, "atomic_write_contained", wraps=research.atomic_write_contained) as write:
+            with self.assertRaisesRegex(research.ResearchPrivacyError, "unsafe metadata"):
+                research.promote_research(
+                    self.repo, topic_ref="fresh-topic", create_topic=True, date="2027-01-02",
+                    from_paths=[clean_src], privacy_check="block",
+                )
+        write.assert_not_called()
+        self.assertFalse((self.repo / "docs/research/2027-01-02-fresh-topic").exists())
+        self.assertEqual(index_path.read_bytes(), index_before)
+
+    def test_salvage_preserves_nested_topic_index_md_while_skipping_root_index(self):
+        run = self.record_run("run-nested-index")
+        wt = self._branch_worktree("hf-nested-index")
+        self.write(wt / "docs/research/INDEX.md", "# Root Index\n")
+        nested = self.write(wt / "docs/research/2027-01-01-study/INDEX.md", "# Nested Topic Index\n")
+        res = research.salvage_worktree_research(
+            wt, ledger=self.ledger, run_id=run["run_id"],
+            task_id="task-nested", attempt_id="att-nested", base_sha=self.base,
+        )
+        self.assertTrue(res["salvaged"])
+        self.assertTrue(res["complete"])
+        self.assertEqual(res["files"], ["docs/research/2027-01-01-study/INDEX.md"])
+        self.assertTrue(nested.is_file())
+
+    def test_sentinel_ignores_inline_code_examples_and_init_promote_dryrun_fail_closed(self):
+        index_path = self.repo / "docs/research/INDEX.md"
+        prose_with_code = (
+            "# Maintainer Guide\n\n"
+            f"Markers `{research.INDEX_START_MARKER}` and `{research.INDEX_END_MARKER}` are managed automatically.\n\n"
+            "```markdown\n"
+            f"{research.INDEX_START_MARKER}\n"
+            "example row\n"
+            f"{research.INDEX_END_MARKER}\n"
+            "```\n\n"
+            "Keep this paragraph intact.\n"
+        )
+        self.write(index_path, prose_with_code)
+        research.init_topic(self.repo, slug="inline-safe", date="2027-01-01", title="Inline Safe")
+        updated = index_path.read_text(encoding="utf-8")
+        self.assertIn("Keep this paragraph intact.", updated)
+        self.assertIn(f"Markers `{research.INDEX_START_MARKER}`", updated)
+        self.assertIn("inline-safe", updated)
+
+        # Unquoted inline markers fail closed for init (dry_run & apply) and promote --dry-run
+        bad_inline = f"Broken {research.INDEX_START_MARKER} and {research.INDEX_END_MARKER} inline.\n"
+        self.write(index_path, bad_inline)
+        src = self.write(self.root / "note.md", "# Clean note\n")
+        with self.assertRaisesRegex(research.ResearchError, "Malformed research index sentinel"):
+            research.init_topic(self.repo, slug="blocked-dry", date="2027-01-02", dry_run=True)
+        with self.assertRaisesRegex(research.ResearchError, "Malformed research index sentinel"):
+            research.init_topic(self.repo, slug="blocked-apply", date="2027-01-02", dry_run=False)
+        self.assertFalse((self.repo / "docs/research/2027-01-02-blocked-apply").exists())
+        with self.assertRaisesRegex(research.ResearchError, "Malformed research index sentinel"):
+            research.promote_research(
+                self.repo, topic_ref="inline-safe", from_paths=[src], dry_run=True,
+            )
+
+    def test_worker_directive_narrows_globs_subdirs_and_extensionless_files(self):
+        cases = (
+            "docs/research/2027-01-01-topic/*.md",
+            "docs/research/2027-01-01-topic/",
+            "docs/research/2027-01-01-topic/Makefile",
+        )
+        for pattern in cases:
+            with self.subTest(pattern=pattern):
+                directive = research.build_worker_research_persistence_directive(
+                    research_dir="docs/research", runner="codex", allowed_paths=[pattern],
+                )
+                self.assertIn(f"`{pattern}`", directive)
+                self.assertNotIn("docs/research/<YYYY-MM-DD>-<slug>/", directive)
+
+    def test_executor_fast_abort_passes_spec_research_root_to_worktree_gc(self):
+        research_dir = "internal/findings"
+        self.write(self.repo / ".gitignore", f"/{research_dir}/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "Ignore internal findings")
+        base_sha = self.git("rev-parse", "HEAD")
+        wt = self._branch_worktree("hf-fast-abort-spec")
+        ignored_report = self.write(wt / research_dir / "2027-01-01-study/report.md", "# Ignored\n")
+
+        from hflow.executor import HerdrFleetWorkerExecutor
+
+        spec = ExecutionSpec(
+            "task-fast-abort", "proj", str(self.repo), "Fast abort", "Check fast abort",
+            research=ResearchPolicy.from_dict({"rootDir": research_dir}), target_branch="main",
+        )
+        executor = HerdrFleetWorkerExecutor(spec, ledger=self.ledger)
+        executor._worktrees[str(wt)] = str(self.repo)
+        executor._worktree_meta[str(wt)] = (str(self.repo), "hf-fast-abort-spec", base_sha)
+        res = executor.cleanup(fast_abort=True)
+        self.assertTrue(res["ok"], res["errors"])
+        self.assertTrue(wt.is_dir())
+        self.assertTrue(ignored_report.is_file())
+
+    def test_primary_worktree_preserved_on_incomplete_salvage_and_cli_salvages_primary(self):
+        run = self.record_run("run-primary-salvage")
+        run_id = run["run_id"]
+        self.write(self.repo / ".gitignore", "/docs/research/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "Ignore research dir")
+        wt = self._branch_worktree("hf-primary-salvage")
+        self.write(wt / "feature.txt", "ready\n")
+        self.git("add", "feature.txt", cwd=wt)
+        self.git("commit", "-qm", "Feature commit", cwd=wt)
+        ignored = self.write(wt / "docs/research/2027-01-01-primary/notes.md", "# Uncommitted ignored\n")
+        self.ledger.register_attempt(
+            run_id, self.spec.task_id, "att-primary", runner="mock",
+            work_dir=str(wt), branch="hf-primary-salvage", status="completed",
+        )
+
+        # Incomplete salvage from cleanup callback must stop qa_closeout from removing primary worktree
+        closeout_spec = ExecutionSpec(
+            self.spec.task_id, self.spec.project, str(self.repo), "Primary closeout", "Test primary salvage",
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=True),
+            target_branch="main",
+        )
+        res = run_closeout(
+            closeout_spec, repo_path=str(self.repo), work_dir=str(wt),
+            work_branch="hf-primary-salvage", target_branch="main", apply=True,
+            cleanup_terminals_fn=lambda: {
+                "ok": False, "errors": ["salvage failed"], "preserved_worktrees": [str(wt)],
+            },
+            run_id=run_id, ledger=self.ledger,
+        )
+        self.assertTrue(res.ok, res.summary)
+        self.assertFalse(res.cleaned_worktrees)
+        self.assertTrue(wt.is_dir())
+        self.assertTrue(ignored.is_file())
+
+        # CLI run cleanup salvages primary worktree ignored research cleanly and reports salvaged_worktrees
+        notes: list[str] = []
+        cleanup_fn = cli._build_run_cleanup_fn(
+            self.ledger.list_attempts(run_id), repo_path=str(self.repo), main_work_dir=str(wt),
+            ledger=self.ledger, run=run, research_policy=ResearchPolicy(), notes=notes,
+        )
+        self.assertIsNotNone(cleanup_fn)
+        assert cleanup_fn is not None
+        outcome = cleanup_fn()
+        self.assertTrue(outcome["ok"], outcome["errors"])
+        self.assertIn(str(wt.resolve()), outcome["salvaged_worktrees"])
+        self.assertTrue(any("已归档 1 个研究文件" in line for line in notes))
+
+    def test_auto_index_on_target_tip_uses_run_base_sha_and_closeout_reports_unpromoted(self):
+        run = self.record_run("run-target-tip")
+        run_id = run["run_id"]
+        entries = self._publish_artifact(run, ["report"])
+        self.write(
+            self.repo / "docs/research/2027-01-01-tip/SUMMARY.md",
+            "---\ntopic_id: 2027-01-01-tip\ntitle: Tip Study\ndate: 2027-01-01\nstatus: active\n---\n# Tip Study\n",
+        )
+        self.git("add", "docs/research/2027-01-01-tip/SUMMARY.md")
+        self.git("commit", "-qm", "Commit research on main")
+
+        closeout_spec = ExecutionSpec(
+            self.spec.task_id, self.spec.project, str(self.repo), "Tip closeout", "Test tip closeout",
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=False),
+            target_branch="main",
+        )
+        captured_notes: list[str] = []
+        res = run_closeout(
+            closeout_spec, repo_path=str(self.repo), work_dir=str(self.repo),
+            work_branch="main", target_branch="main", apply=True,
+            run_id=run_id, ledger=self.ledger, base_sha=self.base,
+            research_note=captured_notes.append,
+        )
+        self.assertTrue(res.ok, res.summary)
+        self.assertTrue((self.repo / "docs/research/INDEX.md").is_file())
+        self.assertIn("Tip Study", (self.repo / "docs/research/INDEX.md").read_text(encoding="utf-8"))
+        self.assertTrue(any(entries["report"].uri in n for n in captured_notes))
+
+    def test_long_numeric_frontmatter_scalar_does_not_crash_list_show_index(self):
+        huge = "1" + "0" * 4305
+        self.write(
+            self.repo / "docs/research/2027-01-01-bignum/SUMMARY.md",
+            f"---\ntopic_id: 2027-01-01-bignum\ntitle: Big Number Topic\ndate: 2027-01-01\nstatus: active\nseq_id: {huge}\n---\n# Big Number Topic\n",
+        )
+        listed = research.list_topics(self.repo)
+        self.assertEqual([t["topic_id"] for t in listed["topics"]], ["2027-01-01-bignum"])
+        shown = research.show_topic(self.repo, "bignum")
+        self.assertEqual(shown["topic"]["topic_id"], "2027-01-01-bignum")
+        indexed = research.sync_index(self.repo)
+        self.assertTrue(indexed["ok"])
+        self.assertIn("Big Number Topic", (self.repo / "docs/research/INDEX.md").read_text(encoding="utf-8"))
+
+    def test_formation_closeout_forwards_spec_paths_to_run_closeout(self):
+        from hflow.executor import HerdrFleetWorkerExecutor
+        from hflow.formations import FormationOrchestrator
+        from hflow.contracts import CloseoutResult, DeliveryPolicy, VerifyResult
+        from types import SimpleNamespace
+
+        spec = ExecutionSpec(
+            "task-form-scope", "proj", str(self.repo), "Scoped formation", "Check allowed_paths",
+            paths=["src/only.py"],
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=False),
+            delivery=DeliveryPolicy(autonomy="manual"),
+            target_branch="main",
+        )
+        orch = FormationOrchestrator(spec, HerdrFleetWorkerExecutor(spec, ledger=self.ledger), ledger=self.ledger)
+        orch.run_id = self.record_run("run-form-scope")["run_id"]
+        orch.base_sha = self.base
+        active = SimpleNamespace(
+            task=SimpleNamespace(work_dir=str(self.repo), branch="main", runner="mock", paths=["src/only.py"]),
+            sha=self.base,
+            error="",
+            failover_count=0,
+        )
+        fake_res = CloseoutResult(True, "auto_merge", "merged")
+        with (
+            patch("hflow.formations.run_qa_loop", return_value={"passed": True}),
+            patch.object(orch, "_ui_verify_once", return_value=None),
+            patch.object(orch, "_closeout_workspace", return_value=active),
+            patch("hflow.formations.run_closeout", return_value=fake_res) as mocked_closeout,
+        ):
+            orch._qa_closeout(active, [], context={"status": "running"})
+        mocked_closeout.assert_called_once()
+        self.assertEqual(mocked_closeout.call_args.kwargs.get("allowed_paths"), ["src/only.py"])
+        self.assertIs(mocked_closeout.call_args.kwargs.get("ledger"), self.ledger)
+        self.assertEqual(mocked_closeout.call_args.kwargs.get("base_sha"), self.base)

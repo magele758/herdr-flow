@@ -2426,6 +2426,7 @@ class DeliveryEngine:
         research_dir, research_enabled = qa_closeout._research_root_and_policy(Path(work), spec)
         index_path = f"{research_dir}/INDEX.md"
         index_protected = False
+        outside: list[str] = []
         if spec.paths:
             outside = [p for p in dirty if not _path_in_allowed(p, spec.paths)]
             if outside and not selective:
@@ -2435,12 +2436,24 @@ class DeliveryEngine:
                 del dirty[path]
         if research_dir and research_enabled and not index_protected:
             target = result.target_branch or spec.target_branch
+            diff_base = target if target and target != result.branch else ""
+            if not diff_base and self.ledger is not None and result.run_id:
+                try:
+                    run_row = self.ledger.get_run(result.run_id)
+                    cand_base = str((run_row or {}).get("base_sha") or "").strip() if isinstance(run_row, dict) else ""
+                    head_sha = self._git_stdout(work, "rev-parse", "--verify", "HEAD")
+                    if cand_base and cand_base != head_sha:
+                        if self._cmd(["git", "cat-file", "-e", f"{cand_base}^{{commit}}"], cwd=work, timeout=15).returncode == 0:
+                            diff_base = cand_base
+                except Exception:
+                    diff_base = ""
             generated = qa_closeout._sync_research_index(
                 Path(work), spec, research_dir, dirty,
-                base=target if target and target != result.branch else "",
+                base=diff_base,
                 in_scope=lambda p: not spec.paths or _path_in_allowed(p, spec.paths),
                 git=lambda *args: self._cmd(list(args), cwd=work, timeout=15),
                 note=lambda text: _append_delivery_note(result, text), run_id=result.run_id, ledger=self.ledger,
+                excluded_dirty=outside,
             )
             if generated:
                 status_proc = self._cmd(
@@ -3449,24 +3462,32 @@ class DeliveryEngine:
                         cleanup_all=spec.closeout_policy.cleanup_all,
                     ),
                 )
-                c_res = qa_closeout.run_closeout(
-                    merge_spec,
-                    repo_path=repo,
-                    work_dir=work,
-                    work_branch=result.branch or work_branch,
-                    target_branch=effective_target_branch,
-                    run_cmd=self.run_cmd,
-                    emitter=self.emitter,
-                    apply=True,
-                    allowed_paths=spec.paths or None,
-                    research_note=lambda text: _append_delivery_note(result, text),
-                    cleanup_terminals_fn=cleanup_terminals_fn,
-                    cleanup_ui_fn=cleanup_ui_fn,
-                    comms=comms,
-                    run_id=result.run_id,
-                    included_tasks=included_tasks,
-                    ui_gate=ui_gate,
-                )
+                closeout_kwargs: dict[str, Any] = {
+                    "repo_path": repo,
+                    "work_dir": work,
+                    "work_branch": result.branch or work_branch,
+                    "target_branch": effective_target_branch,
+                    "run_cmd": self.run_cmd,
+                    "emitter": self.emitter,
+                    "apply": True,
+                    "allowed_paths": spec.paths or None,
+                    "research_note": lambda text: _append_delivery_note(result, text),
+                    "cleanup_terminals_fn": cleanup_terminals_fn,
+                    "cleanup_ui_fn": cleanup_ui_fn,
+                    "comms": comms,
+                    "run_id": result.run_id,
+                    "included_tasks": included_tasks,
+                    "ui_gate": ui_gate,
+                    "ledger": self.ledger,
+                    "base_sha": str((self.ledger.get_run(result.run_id) or {}).get("base_sha") or "")
+                    if (self.ledger is not None and result.run_id) else "",
+                }
+                accepted_params = inspect.signature(qa_closeout.run_closeout).parameters
+                if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in accepted_params.values()):
+                    for opt_key in ("ledger", "base_sha", "research_note"):
+                        if opt_key not in accepted_params:
+                            closeout_kwargs.pop(opt_key, None)
+                c_res = qa_closeout.run_closeout(merge_spec, **closeout_kwargs)
                 result.closeout = c_res.to_dict()
                 if not c_res.ok:
                     return self._escalate(
@@ -3491,24 +3512,32 @@ class DeliveryEngine:
                         cleanup_all=False,
                     ),
                 )
-                c_res = qa_closeout.run_closeout(
-                    merge_spec,
-                    repo_path=repo,
-                    work_dir=work,
-                    work_branch=result.branch or work_branch,
-                    target_branch=effective_target_branch,
-                    run_cmd=self.run_cmd,
-                    emitter=self.emitter,
-                    apply=True,
-                    allowed_paths=spec.paths or None,
-                    research_note=lambda text: _append_delivery_note(result, text),
-                    cleanup_terminals_fn=cleanup_terminals_fn,
-                    cleanup_ui_fn=cleanup_ui_fn,
-                    comms=comms,
-                    run_id=result.run_id,
-                    included_tasks=included_tasks,
-                    ui_gate=ui_gate,
-                )
+                closeout_kwargs: dict[str, Any] = {
+                    "repo_path": repo,
+                    "work_dir": work,
+                    "work_branch": result.branch or work_branch,
+                    "target_branch": effective_target_branch,
+                    "run_cmd": self.run_cmd,
+                    "emitter": self.emitter,
+                    "apply": True,
+                    "allowed_paths": spec.paths or None,
+                    "research_note": lambda text: _append_delivery_note(result, text),
+                    "cleanup_terminals_fn": cleanup_terminals_fn,
+                    "cleanup_ui_fn": cleanup_ui_fn,
+                    "comms": comms,
+                    "run_id": result.run_id,
+                    "included_tasks": included_tasks,
+                    "ui_gate": ui_gate,
+                    "ledger": self.ledger,
+                    "base_sha": str((self.ledger.get_run(result.run_id) or {}).get("base_sha") or "")
+                    if (self.ledger is not None and result.run_id) else "",
+                }
+                accepted_params = inspect.signature(qa_closeout.run_closeout).parameters
+                if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in accepted_params.values()):
+                    for opt_key in ("ledger", "base_sha", "research_note"):
+                        if opt_key not in accepted_params:
+                            closeout_kwargs.pop(opt_key, None)
+                c_res = qa_closeout.run_closeout(merge_spec, **closeout_kwargs)
                 result.closeout = c_res.to_dict()
                 if not c_res.ok:
                     return self._escalate(

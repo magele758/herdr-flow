@@ -1120,7 +1120,10 @@ def _parse_yaml_scalar(raw: str) -> Any:
     if low in ("null", "~"):
         return None
     if _INT_RE.fullmatch(cleaned):
-        return int(cleaned)
+        try:
+            return int(cleaned)
+        except ValueError:
+            return cleaned
     return cleaned
 
 
@@ -1430,24 +1433,44 @@ def _walk_contained_rel_files_nofollow(
     return found
 
 
+def is_root_index_rel(rel: str, research_dir: str) -> bool:
+    """Return True only for the top-level ``<research_dir>/INDEX.md`` path, never nested files."""
+    norm_rel = str(rel or "").replace("\\", "/").strip("/")
+    norm_root = str(research_dir or "").replace("\\", "/").strip("/")
+    if not norm_root:
+        return norm_rel == INDEX_FILENAME
+    return norm_rel == f"{norm_root}/{INDEX_FILENAME}"
+
+
 def _list_topic_documents_nofollow(
     workspace_root: Path,
     topic_rel_parts: tuple[str, ...],
     warnings: list[str],
+    *,
+    topic_rel_prefix: str = "",
+    path_filter: Callable[[str], bool] | None = None,
 ) -> list[str]:
-    return _walk_contained_rel_files_nofollow(
+    docs = _walk_contained_rel_files_nofollow(
         workspace_root.resolve(),
         topic_rel_parts,
         skip_hidden=True,
         exclude_top_names=frozenset({SUMMARY_FILENAME}),
         warnings=warnings,
     )
+    if path_filter is None:
+        return docs
+    prefix = topic_rel_prefix.rstrip("/")
+    return [
+        doc for doc in docs
+        if path_filter(f"{prefix}/{doc}" if prefix else doc)
+    ]
 
 
 def _scan_topics(
     resolution: ResearchRootResolution,
     *,
     include_body_excerpts: bool = True,
+    path_filter: Callable[[str], bool] | None = None,
 ) -> tuple[list[TopicRecord], list[str]]:
     """Scan all topic directories under ``resolution.research_root`` via ``dir_fd`` + ``O_NOFOLLOW``."""
     scan_warnings: list[str] = []
@@ -1502,22 +1525,31 @@ def _scan_topics(
         body = ""
         has_summary = False
         has_frontmatter = False
-        try:
-            summary_bytes = read_regular_contained(
-                resolution.workspace_root, (*topic_rel_parts, SUMMARY_FILENAME),
-            )
-            has_summary = True
-            summary_text = summary_bytes.decode("utf-8", errors="replace")
-            fm, body = parse_frontmatter(summary_text)
-            has_frontmatter = bool(fm)
-        except FileNotFoundError:
-            pass
-        except ResearchPathError as exc:
-            topic_warnings.append(f"Skipped unsafe {SUMMARY_FILENAME}: {exc}")
+        topic_rel_prefix = f"{resolution.relative_dir}/{name}"
+        summary_rel = f"{topic_rel_prefix}/{SUMMARY_FILENAME}"
+        if path_filter is None or path_filter(summary_rel):
+            try:
+                summary_bytes = read_regular_contained(
+                    resolution.workspace_root, (*topic_rel_parts, SUMMARY_FILENAME),
+                )
+                has_summary = True
+                summary_text = summary_bytes.decode("utf-8", errors="replace")
+                fm, body = parse_frontmatter(summary_text)
+                has_frontmatter = bool(fm)
+            except FileNotFoundError:
+                pass
+            except ResearchPathError as exc:
+                topic_warnings.append(f"Skipped unsafe {SUMMARY_FILENAME}: {exc}")
 
         discovered_docs = _list_topic_documents_nofollow(
-            resolution.workspace_root, topic_rel_parts, topic_warnings,
+            resolution.workspace_root,
+            topic_rel_parts,
+            topic_warnings,
+            topic_rel_prefix=topic_rel_prefix,
+            path_filter=path_filter,
         )
+        if path_filter is not None and not has_summary and not discovered_docs:
+            continue
 
         derived_title = ""
         derived_summary = ""
@@ -1665,19 +1697,74 @@ def _render_index_block(topics: Sequence[TopicRecord]) -> str:
     return "\n".join(lines)
 
 
+def _strip_inline_code_spans(line: str) -> str:
+    """Remove Markdown inline backtick code spans so documentation examples aren't misread as markers."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if line[i] == "`":
+            j = i
+            while j < n and line[j] == "`":
+                j += 1
+            ticks = line[i:j]
+            close = line.find(ticks, j)
+            while close != -1:
+                end_close = close + len(ticks)
+                if (close == j or line[close - 1] != "`") and (end_close == n or line[end_close] != "`"):
+                    break
+                close = line.find(ticks, end_close)
+            if close != -1:
+                i = close + len(ticks)
+                continue
+            out.append(ticks)
+            i = j
+        else:
+            out.append(line[i])
+            i += 1
+    return "".join(out)
+
+
 def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
-    """Return ``(start_idx, end_idx)`` for valid sentinels, ``None`` if absent, or raise on malformed state."""
-    start_count = existing.count(INDEX_START_MARKER)
-    end_count = existing.count(INDEX_END_MARKER)
-    if start_count == 0 and end_count == 0:
+    """Return ``(start_idx, end_idx)`` for standalone sentinels, ``None`` if absent, or raise on malformed state."""
+    starts: list[int] = []
+    ends: list[int] = []
+    fence_char = ""
+    fence_len = 0
+    offset = 0
+    for raw_line in existing.splitlines(keepends=True):
+        line = raw_line.rstrip("\r\n")
+        stripped = line.strip()
+        if fence_char:
+            if re.match(rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
+                fence_char = ""
+                fence_len = 0
+            offset += len(raw_line)
+            continue
+        open_match = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})", line)
+        if open_match:
+            marker = open_match.group(1)
+            rest = line[open_match.end():]
+            if marker[0] != "`" or "`" not in rest:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                offset += len(raw_line)
+                continue
+        if stripped == INDEX_START_MARKER:
+            starts.append(offset + line.index(INDEX_START_MARKER))
+        elif stripped == INDEX_END_MARKER:
+            ends.append(offset + line.index(INDEX_END_MARKER))
+        else:
+            outside_code = _strip_inline_code_spans(line)
+            if INDEX_START_MARKER in outside_code or INDEX_END_MARKER in outside_code:
+                raise ResearchError("Malformed research index sentinel markers in INDEX.md")
+        offset += len(raw_line)
+
+    if not starts and not ends:
         return None
-    if start_count != 1 or end_count != 1:
+    if len(starts) != 1 or len(ends) != 1 or ends[0] < starts[0] + len(INDEX_START_MARKER):
         raise ResearchError("Malformed research index sentinel markers in INDEX.md")
-    start_idx = existing.find(INDEX_START_MARKER)
-    end_idx = existing.find(INDEX_END_MARKER)
-    if end_idx < start_idx + len(INDEX_START_MARKER):
-        raise ResearchError("Malformed research index sentinel markers in INDEX.md")
-    return start_idx, end_idx
+    return starts[0], ends[0]
 
 
 def _splice_index_document(existing: str | None, block: str, warnings: list[str]) -> str:
@@ -1773,6 +1860,7 @@ def sync_index(
     env: Mapping[str, str] | None = None,
     run_id: str = "",
     ledger: Any = None,
+    path_filter: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
     """Deterministically rebuild or drift-check ``<research_dir>/INDEX.md``."""
     resolution = resolve_research_root(
@@ -1783,7 +1871,7 @@ def sync_index(
         env=env,
         strict_config=True,
     )
-    topics, warnings = _scan_topics(resolution)
+    topics, warnings = _scan_topics(resolution, path_filter=path_filter)
     research_parts = tuple(resolution.relative_dir.split("/"))
     index_parts = (*research_parts, INDEX_FILENAME)
     index_rel = f"{resolution.relative_dir}/{INDEX_FILENAME}"
@@ -2003,6 +2091,16 @@ def init_topic(
             raise ResearchPathError(f"Stub path is a symbolic link: {'/'.join(full_doc_parts)}")
         if not doc_exists:
             created_files.append(f"{resolution.relative_dir}/{topic_id}/{'/'.join(doc_parts)}")
+
+    # Validate existing INDEX.md sentinel integrity BEFORE dry_run or creating any scaffold files
+    try:
+        existing_index_raw = read_regular_contained(
+            resolution.workspace_root, (*research_parts, INDEX_FILENAME),
+        ).decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        existing_index_raw = None
+    if existing_index_raw is not None:
+        _validate_index_sentinels(existing_index_raw)
 
     if dry_run:
         return {
@@ -2540,7 +2638,7 @@ def _collect_from_worktree(
         buckets = ("committed_new", "dirty_tracked", "untracked", *(("ignored",) if include_ignored else ()))
         for bucket in buckets:
             for rel in disc.get(bucket, ()):
-                if Path(rel).name == INDEX_FILENAME:
+                if is_root_index_rel(rel, disc["research_dir"]):
                     continue
                 if rel not in seen:
                     seen.add(rel)
@@ -2628,18 +2726,22 @@ def _next_renamed_rel(
     topic_parts: tuple[str, ...],
     dest_rel: str,
     reserved: set[str],
+    reserved_cf: set[str] | None = None,
 ) -> str:
     dest_path = Path(dest_rel)
     parent_str = dest_path.parent.as_posix()
     prefix = "" if parent_str in ("", ".") else f"{parent_str}/"
     stem = dest_path.stem
     suffix = dest_path.suffix
+    taken_cf = {item.casefold() for item in reserved}
+    if reserved_cf:
+        taken_cf.update(reserved_cf)
     counter = 2
     while True:
         candidate = f"{prefix}{stem}-{counter}{suffix}"
         cand_parts = (*topic_parts, *candidate.split("/"))
         exists, _ = _lstat_contained_exists(workspace_root, cand_parts)
-        if candidate not in reserved and not exists:
+        if candidate not in reserved and candidate.casefold() not in taken_cf and not exists:
             return candidate
         counter += 1
 
@@ -2853,7 +2955,7 @@ def promote_research(
                     *(disc["ignored"] if include_ignored else ()),
                 ]))
                 for rel in wt_files:
-                    if Path(rel).name == INDEX_FILENAME:
+                    if is_root_index_rel(rel, disc["research_dir"]):
                         continue
                     if _is_sensitive_source_path(rel):
                         raise ResearchPathError(f"Refusing to promote sensitive worktree file: {rel}")
@@ -3001,55 +3103,76 @@ def promote_research(
 
     planned_writes: list[_PlannedWrite] = []
     reserved_dests: dict[str, str] = {}
+    reserved_dest_names: dict[str, str] = {}
     disk_shas: dict[str, str | None] = {}
     active_by_dest: dict[str, list[int]] = {}
+
+    existing_disk_docs = (
+        _list_topic_documents_nofollow(resolution.workspace_root, topic_parts, [])
+        if not topic_created
+        else []
+    )
+    existing_disk_cf: dict[str, str] = {doc.casefold(): doc for doc in existing_disk_docs}
+    if not topic_created:
+        sum_exists_cf, _ = _lstat_contained_exists(resolution.workspace_root, (*topic_parts, SUMMARY_FILENAME))
+        if sum_exists_cf:
+            existing_disk_cf.setdefault(SUMMARY_FILENAME.casefold(), SUMMARY_FILENAME)
 
     for cand, violations in zip(candidates, item_violations):
         dest_rel = _route_destination_rel(
             cand.default_rel, target_name=target_name.strip(), assets_subdir=assets_subdir,
         )
-        dest_parts = (*topic_parts, *dest_rel.split("/"))
+        dest_key = dest_rel.casefold()
+        disk_rel = existing_disk_cf.get(dest_key, dest_rel)
+        dest_parts = (*topic_parts, *disk_rel.split("/"))
         dest_repo_rel = f"{resolution.relative_dir}/{topic_id}/{dest_rel}"
 
-        if dest_rel not in disk_shas:
+        if dest_key not in disk_shas:
             try:
                 existing_bytes = read_regular_contained(
                     resolution.workspace_root, dest_parts, max_bytes=MAX_RESEARCH_FILE_BYTES,
                 )
-                disk_shas[dest_rel] = hashlib.sha256(existing_bytes).hexdigest()
+                disk_shas[dest_key] = hashlib.sha256(existing_bytes).hexdigest()
             except FileNotFoundError:
-                disk_shas[dest_rel] = None
+                disk_shas[dest_key] = None
 
-        existing_sha = reserved_dests[dest_rel] if dest_rel in reserved_dests else disk_shas[dest_rel]
+        existing_sha = reserved_dests[dest_key] if dest_key in reserved_dests else disk_shas[dest_key]
         idx = len(planned_writes)
 
         if existing_sha is not None:
             if existing_sha == cand.sha256:
+                dest_rel = reserved_dest_names.get(dest_key, disk_rel)
                 status = "unchanged"
-                active_by_dest.setdefault(dest_rel, []).append(idx)
+                active_by_dest.setdefault(dest_key, []).append(idx)
             elif on_conflict == "fail":
                 raise ResearchConflictError(
                     f"Destination file already exists with different content: {dest_repo_rel} "
                     "(use --overwrite or --rename-on-conflict)"
                 )
             elif on_conflict == "overwrite":
-                for prev_idx in active_by_dest.get(dest_rel, ()):
+                for prev_idx in active_by_dest.get(dest_key, ()):
                     planned_writes[prev_idx].status = "superseded"
                     planned_writes[prev_idx].superseded = True
-                active_by_dest[dest_rel] = [idx]
+                active_by_dest[dest_key] = [idx]
                 status = "would_overwrite" if dry_run else "overwritten"
             else:
                 dest_rel = _next_renamed_rel(
-                    resolution.workspace_root, topic_parts, dest_rel, set(reserved_dests.keys()),
+                    resolution.workspace_root,
+                    topic_parts,
+                    dest_rel,
+                    set(reserved_dest_names.values()),
+                    reserved_cf=set(reserved_dests.keys()) | set(existing_disk_cf.keys()),
                 )
-                disk_shas.setdefault(dest_rel, None)
+                dest_key = dest_rel.casefold()
+                disk_shas.setdefault(dest_key, None)
                 status = "would_create" if dry_run else "renamed"
-                active_by_dest.setdefault(dest_rel, []).append(idx)
+                active_by_dest.setdefault(dest_key, []).append(idx)
         else:
             status = "would_create" if dry_run else "created"
-            active_by_dest.setdefault(dest_rel, []).append(idx)
+            active_by_dest.setdefault(dest_key, []).append(idx)
 
-        reserved_dests[dest_rel] = cand.sha256
+        reserved_dests[dest_key] = cand.sha256
+        reserved_dest_names[dest_key] = dest_rel
         planned_writes.append(_PlannedWrite(dest_rel, cand, status, violations, superseded=False))
 
     items_out = [
@@ -3095,11 +3218,6 @@ def promote_research(
     else:
         raw_summary, fm, body, has_sum = "", {}, "", False
 
-    existing_disk_docs = (
-        _list_topic_documents_nofollow(resolution.workspace_root, topic_parts, [])
-        if not topic_created
-        else []
-    )
     prospective_docs = sorted(
         set(existing_disk_docs)
         | {plan.dest_rel for plan in planned_writes if not plan.superseded and plan.dest_rel != SUMMARY_FILENAME}
@@ -3116,7 +3234,7 @@ def promote_research(
     wrote_any_planned = any(
         not plan.superseded
         and plan.status != "unchanged"
-        and disk_shas.get(plan.dest_rel) != plan.cand.sha256
+        and disk_shas.get(plan.dest_rel.casefold()) != plan.cand.sha256
         for plan in planned_writes
     )
 
@@ -3194,7 +3312,21 @@ def promote_research(
         has_summary=bool(has_sum or topic_created),
         has_frontmatter=bool(updated_fm),
     )
-    prospective_index_row = _render_index_row(prospective_topic)
+    prospective_all_topics = [t for t in topics if t.topic_id != topic_id]
+    prospective_all_topics.append(prospective_topic)
+    prospective_all_topics.sort(key=lambda t: t.topic_id)
+    prospective_all_topics.sort(key=lambda t: t.date, reverse=True)
+    prospective_index_block = _render_index_block(prospective_all_topics)
+
+    # Pre-check existing INDEX.md sentinel integrity BEFORE privacy/dry_run or any writes
+    try:
+        existing_index_raw = read_regular_contained(
+            resolution.workspace_root, (*research_parts, INDEX_FILENAME),
+        ).decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        existing_index_raw = None
+    if existing_index_raw is not None:
+        _validate_index_sentinels(existing_index_raw)
 
     if selftest_mod is not None:
         meta_targets: list[tuple[str, str]] = [
@@ -3206,7 +3338,7 @@ def promote_research(
         ]
         if prospective_summary:
             meta_targets.append((SUMMARY_FILENAME, prospective_summary))
-        meta_targets.append((INDEX_FILENAME, prospective_index_row))
+        meta_targets.append((INDEX_FILENAME, prospective_index_block))
 
         meta_violations_by_source: dict[str, list[str]] = {}
         for label, text_val in meta_targets:
@@ -3260,16 +3392,6 @@ def promote_research(
             "warnings": warnings,
         }
 
-    # Pre-check existing INDEX.md sentinel integrity BEFORE any writes so malformed INDEX.md fails atomically
-    try:
-        existing_index_raw = read_regular_contained(
-            resolution.workspace_root, (*research_parts, INDEX_FILENAME),
-        ).decode("utf-8", errors="replace")
-    except FileNotFoundError:
-        existing_index_raw = None
-    if existing_index_raw is not None:
-        _validate_index_sentinels(existing_index_raw)
-
     # Phase 3: Commit writes atomically (skip superseded items so only surviving payloads are written)
     mkdir_contained_nofollow(resolution.workspace_root, topic_parts)
     if topic_created and run_id_clean:
@@ -3290,7 +3412,8 @@ def promote_research(
     for plan in planned_writes:
         if plan.superseded or plan.status == "unchanged":
             continue
-        if disk_shas.get(plan.dest_rel) == plan.cand.sha256:
+        dest_key = plan.dest_rel.casefold()
+        if disk_shas.get(dest_key) == plan.cand.sha256:
             continue
         atomic_write_contained(
             resolution.workspace_root,
@@ -3310,11 +3433,11 @@ def promote_research(
         env=environ,
     )
 
-    # Deduplicate surviving items per destination so only the final surviving payload's sha256 is recorded
+    # Deduplicate surviving items per case-folded destination so only the final surviving payload is recorded
     surviving_by_dest: dict[str, dict[str, Any]] = {}
     for item in items_out:
         if item["surviving"]:
-            surviving_by_dest[item["dest"]] = item
+            surviving_by_dest[item["dest"].casefold()] = item
     surviving_event_items = list(surviving_by_dest.values())
 
     event_ids: list[str] = []
@@ -3328,6 +3451,7 @@ def promote_research(
                 "research.promoted",
                 {
                     "topic_id": topic_id,
+                    "repo_root": str(resolution.workspace_root),
                     "research_dir": resolution.relative_dir,
                     "topic_path": f"{resolution.relative_dir}/{topic_id}",
                     "promoted_files": [item["dest"] for item in chunk],
@@ -3390,7 +3514,14 @@ def _classify_research_write_scope(
     allowed_paths: Sequence[str],
     research_dir: str,
 ) -> tuple[str, list[str]]:
-    """Classify worker write scope relative to ``research_dir``: ``'dir'``, ``'files'``, or ``'none'``."""
+    """Classify worker write scope relative to ``research_dir``: ``'dir'``, ``'files'``, or ``'none'``.
+
+    Returns ``'dir'`` ONLY when ``allowed_paths`` permits writing anywhere under
+    ``research_dir`` (the full research root). Narrow globs, scoped subdirectories,
+    single files, and extensionless files beneath ``research_dir`` return ``'files'``
+    together with the exact overlapping allowlist patterns so worker directives never
+    suggest writing outside the authoritative scope matcher.
+    """
     entries: list[tuple[str, bool]] = []
     for raw in allowed_paths:
         text = str(raw or "").strip().replace("\\", "/")
@@ -3410,6 +3541,29 @@ def _classify_research_write_scope(
     except Exception:
         memory_mod = None
 
+    def _covers_full_research_root(pattern: str) -> bool:
+        if pattern in ("*", "**") or pattern == target or pattern in (f"{target}/*", f"{target}/**"):
+            return True
+        if target.startswith(f"{pattern}/") and not any(ch in pattern for ch in "*?["):
+            return True
+        if pattern.endswith("/**"):
+            prefix = pattern[:-3].rstrip("/")
+            if not prefix or prefix == target or target.startswith(f"{prefix}/"):
+                return True
+        if memory_mod is not None:
+            try:
+                sample_nested = f"{target}/2027-01-01-sample/nested/report.md"
+                sample_alt = f"{target}/2027-01-02-other/SUMMARY.md"
+                sample_root = f"{target}/SUMMARY.md"
+                return (
+                    bool(memory_mod.path_matches_scope(sample_nested, [pattern]))
+                    and bool(memory_mod.path_matches_scope(sample_alt, [pattern]))
+                    and bool(memory_mod.path_matches_scope(sample_root, [pattern]))
+                )
+            except Exception:
+                pass
+        return False
+
     def _overlaps_target(pattern: str) -> bool:
         if memory_mod is not None:
             try:
@@ -3423,20 +3577,18 @@ def _classify_research_write_scope(
             or target.startswith(f"{pattern}/")
         )
 
-    matched_files: list[str] = []
+    matched_scopes: list[str] = []
     for pattern, trailing_slash in entries:
         if not _overlaps_target(pattern):
             continue
-        if trailing_slash or pattern in ("*", "**") or pattern == target or target.startswith(f"{pattern}/"):
+        if _covers_full_research_root(pattern):
             return "dir", [pattern]
-        leaf = pattern.rsplit("/", 1)[-1]
-        if any(ch in leaf for ch in "*?[") or not Path(leaf).suffix:
-            return "dir", [pattern]
-        if pattern not in matched_files:
-            matched_files.append(pattern)
+        display = f"{pattern}/" if trailing_slash else pattern
+        if display not in matched_scopes:
+            matched_scopes.append(display)
 
-    if matched_files:
-        return "files", matched_files
+    if matched_scopes:
+        return "files", matched_scopes
     return "none", []
 
 
@@ -3494,19 +3646,27 @@ def build_worker_research_persistence_directive(
         allowed_files_desc = "、".join(
             f"`{_clean_single_line(p, max_len=240).replace('`', '')}`" for p in matched_files
         )
+        all_exact_files = all(
+            not p.endswith("/")
+            and not any(ch in p for ch in "*?[")
+            and bool(Path(p.rsplit("/", 1)[-1]).suffix)
+            for p in matched_files
+        )
+        scope_label = "精确指定的研究文件路径" if all_exact_files else "受限的研究路径范围"
+        scope_target = "允许文件" if all_exact_files else "允许路径/模式匹配的位置"
         if is_v1:
             overflow = (
-                "若产生超出上述允许文件范围的新调研文档，请精炼写入最终回复交由外层主控通过 `hflow research promote` 沉淀。"
+                "若产生超出上述允许范围的新调研文档，请精炼写入最终回复交由外层主控通过 `hflow research promote` 沉淀。"
             )
         else:
             overflow = (
-                "若产生超出上述允许文件范围的新调研文档，请通过 `hflow artifact add --file <path> --kind research` 发布，"
+                "若产生超出上述允许范围的新调研文档，请通过 `hflow artifact add --file <path> --kind research` 发布，"
                 "并在 `hflow note add` 留下路径指引，由外层主控通过 `hflow research promote` 沉淀。"
             )
         return (
             f"{WORKER_RESEARCH_PERSISTENCE_HEADER}\n"
             "- 严禁将最终研究报告、架构设计、RFC 或调研结论沉淀在 `.claude/`、`~/.claude/plans/`、宿主 `brain/scratch`、`.gemini/`、`.codex/`、`/tmp`（`$TMPDIR`）或仅留在 `$HFLOW_HOME/runs/<id>/artifacts`。\n"
-            f"- 当前 `allowed_paths` 仅允许写入精确指定的研究文件路径：{allowed_files_desc}。请仅写入上述允许文件，文中一律使用隐私干净的仓库相对路径，严禁在 `{norm_dir}/` 下的其它路径新建或修改文件。\n"
+            f"- 当前 `allowed_paths` 仅允许写入{scope_label}：{allowed_files_desc}。请仅写入上述{scope_target}，文中一律使用隐私干净的仓库相对路径，严禁在 `{norm_dir}/` 下的其它路径新建或修改文件。\n"
             f"- {overflow}"
         )
 
@@ -3937,7 +4097,7 @@ def audit_run_research(
                 )
             except ResearchError:
                 continue
-            sec_files = [f for f in sec["all_files"] if Path(f).name != INDEX_FILENAME]
+            sec_files = [f for f in sec["all_files"] if not is_root_index_rel(f, sec["research_dir"])]
             if sec_files:
                 secondary_worktrees.append({
                     "attempt_id": str(attempt.get("attempt_id") or ""),
@@ -4009,7 +4169,7 @@ def salvage_worktree_research(
     disc = discover_worktree_research(
         wt, research_dir=research_dir, base_sha=base_sha, home=home, env=env,
     )
-    rel_files = [f for f in disc["all_files"] if Path(f).name != INDEX_FILENAME]
+    rel_files = [f for f in disc["all_files"] if not is_root_index_rel(f, disc["research_dir"])]
     if not rel_files:
         return {
             "salvaged": False,
@@ -4199,6 +4359,7 @@ __all__ = [
     "DEFAULT_RESEARCH_DIR",
     "RESEARCH_CONFIG_REL",
     "INDEX_FILENAME",
+    "is_root_index_rel",
     "SUMMARY_FILENAME",
     "INDEX_START_MARKER",
     "INDEX_END_MARKER",

@@ -1163,6 +1163,34 @@ class FormalCheckRunnerUnitTests(unittest.TestCase):
                         self.assertIs(report.get("ok"), False)
                         self.assertGreaterEqual(summary.get("mutations_missed", 0), 1)
 
+    def test_nonempty_manifest_with_empty_cases_fails_closed(self) -> None:
+        with TemporaryDirectory(prefix="hflow-empty-cases-") as tmp:
+            bad_manifest = Path(tmp) / "manifest.json"
+            bad_manifest.write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "sync_commit": "0" * 40,
+                    "specs": [{
+                        "id": "empty-cases-spec",
+                        "module": "DeliveryGuardrails",
+                        "tla": "formal/DeliveryGuardrails.tla",
+                        "cfg": "formal/DeliveryGuardrails.cfg",
+                        "cases": [],
+                        "mutations": [],
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            for require_stla in (False, True):
+                with self.subTest(require_stla=require_stla):
+                    rc, report = self.formal_check.run_checks(
+                        manifest_path=bad_manifest,
+                        require_stla=require_stla,
+                    )
+                    self.assertEqual(rc, 1)
+                    self.assertIs(report.get("ok"), False)
+                    self.assertEqual(report.get("status"), "invalid_manifest")
+
 
 class FormalVerificationLiveStlaGateTests(unittest.TestCase):
     """End-to-end gate executing real stla when installed on this host."""

@@ -3523,7 +3523,13 @@ class HerdrFleetWorkerExecutor:
         target = str(getattr(self.spec, "target_branch", "") or "main")
         run_id = str(self.spec.run_id or "")
         removed: list[str] = []
+        run_payload = {"spec": self.spec.to_dict()}
         for path, (repo, branch, base) in meta_items:
+            resolved_research_dir = ""
+            try:
+                resolved_research_dir = self._research_policy_root(path).relative_dir
+            except Exception:
+                resolved_research_dir = ""
             plans = worktree_gc.plan_run_git_gc(
                 repo,
                 [{"work_dir": path, "branch": branch, "host": "local"}],
@@ -3531,6 +3537,8 @@ class HerdrFleetWorkerExecutor:
                 target_branch=target,
                 base_sha=str(base or ""),
                 discard_unmerged=False,
+                run=run_payload,
+                research_dir=resolved_research_dir,
             )
             report = worktree_gc.apply_run_git_gc(plans)
             errors.extend(report.errors)
@@ -3547,6 +3555,7 @@ class HerdrFleetWorkerExecutor:
     def cleanup(self, *, fast_abort: bool = False) -> dict:
         worker_cleanup = self.cleanup_workers(prune_empty_worktrees=False, fast_abort=fast_abort)
         errors = list(worker_cleanup.get("errors") or [])
+        preserved_worktrees: list[str] = []
         if fast_abort:
             errors.extend(self._fast_abort_prune_worktrees())
         else:
@@ -3556,10 +3565,12 @@ class HerdrFleetWorkerExecutor:
                 try:
                     salvage = self._salvage_worktree_research(path)
                     if not self._salvage_allows_worktree_removal(salvage):
+                        preserved_worktrees.append(str(Path(path).expanduser().resolve()))
                         errors.append(self._warn_incomplete_research_salvage(path, salvage))
                         continue
                     self._remove_worktree(path, repo)
                 except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    preserved_worktrees.append(str(Path(path).expanduser().resolve()))
                     errors.append(str(exc))
         errors.extend(self._cleanup_temp_dirs())
-        return {"ok": not errors, "errors": errors}
+        return {"ok": not errors, "errors": errors, "preserved_worktrees": preserved_worktrees}

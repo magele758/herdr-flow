@@ -560,7 +560,7 @@ hflow compute clear-cache --repo .                        # 清理当前仓库�
 
 ### sTLA+ 形式化验证（`formal/`）
 
-- **4 份有界规格、27 个负向变异**：[`formal/`](formal/) 对 `herdr-flow` 最高风险并发状态机进行 sTLA+ 建模（`DeliveryGuardrails`、`DagSpeculativePipeline` 含 3 种基线模式、`WorktreeGcSafety` 与 `ComputePoolLease`），共 **6** 组基线 TLC 配置、**27** 个负向变异对照（`4 + 6 + 9 + 8`，在 `DagSpeculativePipeline` 上新增 `drop_sibling_cancel` 与 `wrong_merge_finish`）以证明每条不变量/时序属性在护栏被破坏时确实触发、**4** 份白话视图模块（`formal/views/*.view.mjs`）以及记录 `sync_commit` 与 `19` 项已知源码问题的 `formal/manifest.json`。
+- **4 份有界规格、27 个负向变异**：[`formal/`](formal/) 对 `herdr-flow` 最高风险并发状态机进行 sTLA+ 建模（`DeliveryGuardrails`、`DagSpeculativePipeline` 含 3 种基线模式、`WorktreeGcSafety` 与 `ComputePoolLease`），共 **6** 组基线 TLC 配置、**27** 个定向负向变异对照（`4 + 6 + 9 + 8`，在 `DagSpeculativePipeline` 上新增 `drop_sibling_cancel` 与 `wrong_merge_finish`）以证明被建模的关键安全不变量与活性属性在护栏遭破坏时确实触发、**4** 份白话视图模块（`formal/views/*.view.mjs`）以及记录 `sync_commit` 与 `19` 项已知源码问题的 `formal/manifest.json`。
 - **零依赖校验器与优雅跳过**：运行 `make test-formal`（执行 `python3 scripts/formal_check.py --require-stla`）、`python3 scripts/formal_check.py --list` 或 `python3 scripts/formal_check.py --spec <id> --skip-mutations --json`。按 `--stla-bin` > `HFLOW_STLA_BIN` > `PATH` > `~/.local/bin/stla` 查找 `stla`（将 `PATH` 中发现的相对路径二进制解析为绝对路径）；遇到空清单时 fail-closed（`status="invalid_manifest"`，退出码 `1`）；TLC 在临时 `-metadir` 中以 `-workers 1 -noGenerateSpecTE` 运行（不在仓库残留 `states/` 或 `*_TTrace_*`）；未加 `--require-stla` 且缺少 `stla` 时以 `0` 退出并返回 `status="skipped_no_stla"`。
 - **仓内本地 Skill**：[`.agents/skills/verify-herdr-flow-formal/SKILL.md`](.agents/skills/verify-herdr-flow-formal/SKILL.md) 汇总了白话属性表、覆盖映射、漂移维护流程与如实记录的已知问题。该 Skill 仅保留在**本仓库内**，**不会**被 `scripts/build.py --install` 自动同步到宿主目录。
 
@@ -715,7 +715,7 @@ hflow ui --run "$RUN_ID"
 | v1 兼容 | `hflow retry` | 原地重跑失败的 v1 Worker（保持或切换 Runner） |
 | v1 兼容 | `hflow fix` | 向活跃 v1 Worker 原会话发回 Review 返修意见 |
 | v1 兼容 | `hflow merge` | 合并 v1 worktree 批次 |
-| v1 兼容 | `hflow close` | 仅通过 `--batch` 关闭 v1 批次并清理终端与 worktree |
+| v1 兼容 | `hflow close` | 通过 `--batch` 关闭 v1 批次并清理终端与 worktree（可选 `--force` 强制删除含未合并研究文档的 worktree） |
 | 元信息 | `hflow version` | 打印 `hflow 3.0.0`（支持 `--json`） |
 
 全局参数：`-C <repo>` 切换目标仓库目录。`run` 与五个队形快捷命令共享常用参数：`--spec-file`、`--target-sha`、`--from-next`、`--mainline-verdict`、`--subtasks-file`、`--isolation auto|shared|worktree`、`--complexity simple|medium|complex`、`--risk-tier`、`--max-fix-rounds`、`--max-pair-cycles`、`--post-mode`、`--allow-same-family`、`--skip-audit`、`--dry-run`、`--auto-closeout`、`--auto-push`、`--protected`、`--no-viz`、`--view auto|hidden|split|tabs`、`--delivery auto|manual|judge|strict`、`--delivery-target`、`--ui-verify`、`--ui-verify-mode`、`--ui-url`、`--ui-reviewer`、`--ui-criteria`（可重复）、`--ui-dual-review`、`--ui-host auto|local|<ssh>`、`--no-quota-failover`、`--max-quota-failovers N`、`--json`、`--json-events`。旧版 v1 批次用 `--no-auto-failover` 关闭自动故障转移。本地全速运行使用 Turbo Execution Profile 旗标 `--turbo`、`--profile auto|balanced|turbo` 与 `--max-concurrent`（见上文「Turbo Execution Profile」）。

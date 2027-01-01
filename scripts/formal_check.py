@@ -278,6 +278,14 @@ def load_manifest(manifest_path: Path = DEFAULT_MANIFEST) -> dict[str, Any]:
         raise ValueError(f"Invalid formal manifest at {path}: expected JSON object with 'specs' list")
     if not data["specs"]:
         raise _EmptyManifestError(f"Invalid formal manifest at {path}: 'specs' list must not be empty")
+    for idx, spec in enumerate(data["specs"]):
+        if not isinstance(spec, dict):
+            raise _EmptyManifestError(f"Invalid formal manifest at {path}: specs[{idx}] must be an object")
+        if "cases" in spec and (not isinstance(spec["cases"], list) or len(spec["cases"]) == 0):
+            spec_label = spec.get("id") or spec.get("module") or f"specs[{idx}]"
+            raise _EmptyManifestError(
+                f"Invalid formal manifest at {path}: spec {spec_label!r} 'cases' list must not be empty"
+            )
     return data
 
 
@@ -436,6 +444,9 @@ def _spec_cases(spec: Mapping[str, Any]) -> list[dict[str, Any]]:
     raw_cases = spec.get("cases")
     if raw_cases is None:
         return [{"id": "baseline", "constants": {}}]
+    if not isinstance(raw_cases, list) or not raw_cases:
+        spec_label = spec.get("id") or spec.get("module") or "<spec>"
+        raise _EmptyManifestError(f"Invalid formal manifest spec {spec_label!r}: 'cases' list must not be empty")
     return [dict(c) for c in raw_cases]
 
 
@@ -824,6 +835,7 @@ def run_checks(
 
             spec_ok = (
                 sany_res["ok"]
+                and len(case_results) > 0
                 and all(c["ok"] for c in case_results)
                 and all(m["ok"] for m in mutation_results)
             )
@@ -845,7 +857,14 @@ def run_checks(
             )
 
     total_duration = time.monotonic() - started
-    ok = sany_failed == 0 and baselines_failed == 0 and mutations_missed == 0
+    ok = (
+        len(selected_specs) > 0
+        and baselines_total > 0
+        and specs_passed == len(selected_specs)
+        and sany_failed == 0
+        and baselines_failed == 0
+        and mutations_missed == 0
+    )
     status = "passed" if ok else "failed"
 
     report = {

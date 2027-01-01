@@ -1392,10 +1392,14 @@ def _sync_research_index(
     work: Path, spec: ExecutionSpec, research_dir: str, dirty: Mapping[str, str],
     *, base: str, in_scope: Callable[[str], bool], git: Callable[..., Any],
     note: Callable[[str], None], run_id: str, ledger: Any = None,
+    excluded_dirty: Sequence[str] = (),
 ) -> str | None:
-    """Return only an index actually written by this sync. Dirty paths are already scoped."""
+    """Return only an index actually written by this sync. Excludes Git-ignored and out-of-scope files."""
     prefix = research_dir + "/"
     try:
+        if any(path.startswith(prefix) for path in excluded_dirty):
+            note(f"Research index skipped: excluded uncommitted changes under {research_dir}/")
+            return None
         if not any(path.startswith(prefix) for path in dirty):
             if not base:
                 return None
@@ -1405,9 +1409,21 @@ def _sync_research_index(
                 path.startswith(prefix) and in_scope(path) for path in diff.stdout.split("\0")
             ):
                 return None
+        ls_proc = git("git", "ls-files", "-z", "--", f":(top,literal){research_dir}")
+        if ls_proc.returncode:
+            note(f"Research index skipped: unable to enumerate tracked files under {research_dir}/")
+            return None
+        allowed_files = {p for p in ls_proc.stdout.split("\0") if p}
+        for path, xy in dirty.items():
+            if not path.startswith(prefix):
+                continue
+            if "D" in xy and not (work / path).exists():
+                allowed_files.discard(path)
+            else:
+                allowed_files.add(path)
         synced = research.sync_index(
             work, cli_research_dir=research_dir, spec_policy=getattr(spec, "research", None),
-            run_id=run_id, ledger=ledger,
+            run_id=run_id, ledger=ledger, path_filter=lambda rel: rel in allowed_files,
         )
         for warning in synced.get("warnings") or []:
             note(f"Research index: {warning}")
@@ -1433,6 +1449,7 @@ def run_closeout(
     expected_verified_sha: str | None = None, comms: Any = None, run_id: str = "",
     included_tasks: list[str] | None = None, ui_gate: Any = None,
     research_note: Callable[[str], None] | None = None,
+    ledger: Any = None, base_sha: str = "",
 ) -> CloseoutResult:
     """Plan or apply closeout, optionally restricting changes to declared paths."""
     emitter = emitter if emitter is not None else EventEmitter()
@@ -1448,7 +1465,11 @@ def run_closeout(
         plan_only=not apply,
     )
     announcement_run_id = run_id or spec.run_id or getattr(emitter, "run_id", "")
+    eff_ledger = ledger if ledger is not None else getattr(spec, "ledger", None)
     notes = []
+    preserved_worktrees: set[Path] = set()
+    salvaged_worktrees: set[Path] = set()
+    research_dir = ""
     emitter.emit("closeout_started", task_id=spec.task_id, policy=result.policy)
 
     def record_research_note(text: str) -> None:
@@ -1480,25 +1501,114 @@ def run_closeout(
             return False
         try:
             outcome = callback()
+            if isinstance(outcome, dict):
+                for raw_preserved in outcome.get("preserved_worktrees") or ():
+                    if raw_preserved:
+                        try:
+                            preserved_worktrees.add(Path(str(raw_preserved)).expanduser().resolve())
+                        except OSError:
+                            pass
+                for raw_salvaged in outcome.get("salvaged_worktrees") or ():
+                    if raw_salvaged:
+                        try:
+                            salvaged_worktrees.add(Path(str(raw_salvaged)).expanduser().resolve())
+                        except OSError:
+                            pass
             if outcome is False or (isinstance(outcome, dict) and outcome.get("ok") is False):
-                raise RuntimeError("callback reported failure")
+                detail = ""
+                if isinstance(outcome, dict) and outcome.get("errors"):
+                    detail = "; ".join(str(err) for err in outcome["errors"][:3])
+                raise RuntimeError(detail or "callback reported failure")
             return True
         except Exception as exc:
             notes.append(f"{label}: {exc}")
             return False
 
+    def _primary_worktree_safe_to_remove() -> bool:
+        if work in preserved_worktrees:
+            record_research_note(
+                f"Preserved primary worktree {work}: incomplete research salvage reported during cleanup"
+            )
+            return False
+        if work in salvaged_worktrees:
+            return True
+        if not research_dir:
+            return True
+        try:
+            disc = research.discover_worktree_research(
+                work, research_dir=research_dir, base_sha=result.commit_sha or "",
+            )
+        except Exception as exc:
+            record_research_note(f"Preserved primary worktree {work}: research inspection failed ({exc})")
+            return False
+        pending: set[str] = set()
+        for rel in disc.get("all_files") or ():
+            if research.is_root_index_rel(rel, disc.get("research_dir") or research_dir):
+                continue
+            try:
+                (work / rel).lstat()
+            except OSError:
+                continue
+            pending.add(rel)
+        if not pending:
+            return True
+        if eff_ledger is None or not announcement_run_id:
+            record_research_note(
+                f"Preserved primary worktree {work}: {len(pending)} unsalvaged research file(s) remain"
+            )
+            return False
+        attempt_id = ""
+        task_id = spec.task_id
+        try:
+            for att in reversed(eff_ledger.list_attempts(announcement_run_id)):
+                wd = str(att.get("work_dir") or "").strip()
+                if wd and Path(wd).expanduser().resolve() == work:
+                    attempt_id = str(att.get("attempt_id") or "")
+                    task_id = str(att.get("task_id") or task_id)
+                    break
+        except Exception:
+            pass
+        try:
+            outcome = research.salvage_worktree_research(
+                work,
+                ledger=eff_ledger,
+                run_id=announcement_run_id,
+                task_id=task_id,
+                attempt_id=attempt_id,
+                research_dir=research_dir,
+                base_sha=result.commit_sha or "",
+            )
+        except Exception as exc:
+            record_research_note(f"Preserved primary worktree {work}: research salvage failed ({exc})")
+            return False
+        salvaged_ok = bool(outcome.get("ok", outcome.get("salvaged"))) and bool(outcome.get("complete", False))
+        remaining = pending.difference(outcome.get("files") or [])
+        if not salvaged_ok or remaining:
+            detail = "; ".join(outcome.get("errors") or [])
+            suffix = f" ({detail})" if detail else ""
+            record_research_note(
+                f"Preserved primary worktree {work}: incomplete research salvage{suffix}"
+            )
+            return False
+        record_research_note(
+            f"Salvaged {outcome.get('count', 0)} research file(s) from primary worktree. {outcome.get('promote_hint', '')}".strip()
+        )
+        return True
+
     def cleanup_git():
         if work != repo:
             if not work.exists():
                 result.cleaned_worktrees = True
+            elif not _primary_worktree_safe_to_remove():
+                result.cleaned_worktrees = False
             else:
                 force = ["--force"] if allowed_paths is None else []
                 require("git", "worktree", "remove", *force, str(work))
                 result.cleaned_worktrees = True
-            require("git", "worktree", "prune")
+                require("git", "worktree", "prune")
         branch = result.work_branch
         if (branch and branch != result.target_branch and branch.startswith(("hf-", "opc/"))
-                and result.status == "merged"):
+                and result.status == "merged" and (work == repo or result.cleaned_worktrees)):
             exists = command("git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}")
             if exists.returncode == 1:
                 result.cleaned_branches = True
@@ -1569,11 +1679,26 @@ def run_closeout(
             if outside:
                 raise RuntimeError("Uncommitted changes outside allowed_paths: " + ", ".join(map(repr, outside)))
 
+        diff_base = target_sha if target_sha != head else ""
+        if not diff_base:
+            cand_base = str(base_sha or "").strip()
+            if not cand_base and eff_ledger is not None and announcement_run_id:
+                try:
+                    run_row = eff_ledger.get_run(announcement_run_id)
+                    if isinstance(run_row, dict):
+                        cand_base = str(run_row.get("base_sha") or "").strip()
+                except Exception:
+                    cand_base = ""
+            if cand_base and cand_base != head:
+                if command("git", "cat-file", "-e", f"{cand_base}^{{commit}}", cwd=work).returncode == 0:
+                    diff_base = cand_base
+
         if apply and auto_index and research_dir:
             generated = _sync_research_index(
-                work, spec, research_dir, dirty, base=target_sha if target_sha != head else "",
+                work, spec, research_dir, dirty, base=diff_base,
                 in_scope=lambda p: normalized_allowed is None or _allowed_research_path(p, normalized_allowed),
-                git=lambda *args: command(*args, cwd=work), note=record_research_note, run_id=announcement_run_id,
+                git=lambda *args: command(*args, cwd=work), note=record_research_note,
+                run_id=announcement_run_id, ledger=eff_ledger,
             )
             if generated:
                 # Refresh only the generated path, never widen the validated snapshot.
@@ -1588,12 +1713,15 @@ def run_closeout(
                         dirty[generated] = entry[:2]
         try:
             research_audit = research.audit_run_research(
-                repo, ledger=getattr(spec, "ledger", None), run_id=announcement_run_id, work_dir=work,
+                repo, ledger=eff_ledger, run_id=announcement_run_id, work_dir=work,
                 research_dir=research_dir or None, spec_policy=getattr(spec, "research", None),
-                base_sha=head,
+                base_sha=diff_base or head,
             )
             if research_audit.get("has_activity"):
                 result.research_summary = research_audit
+            for artifact in research_audit.get("unpromoted_artifacts") or []:
+                uri = str(artifact.get("uri") or artifact.get("kind") or "research artifact")
+                record_research_note(f"Unpromoted research artifact: {uri}")
         except Exception as exc:
             record_research_note(f"Research audit: {exc}")
 

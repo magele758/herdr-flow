@@ -2774,6 +2774,7 @@ def _build_run_cleanup_fn(
     main_work = Path(main_work_dir).expanduser().resolve() if main_work_dir else repo
     terminal_ids: list[str] = []
     extra_worktrees: dict[Path, dict[str, Any]] = {}
+    main_attempt: dict[str, Any] | None = None
     for attempt in attempts:
         tid = str(attempt.get("terminal_id") or "").strip()
         if tid and tid not in terminal_ids:
@@ -2784,21 +2785,24 @@ def _build_run_cleanup_fn(
             if candidate.is_symlink():
                 continue
             candidate = candidate.resolve()
-            if candidate != repo and candidate != main_work:
+            if candidate == main_work and candidate != repo:
+                main_attempt = attempt
+            elif candidate != repo and candidate != main_work:
                 extra_worktrees.setdefault(candidate, attempt)
 
-    if not terminal_ids and not extra_worktrees:
+    has_primary_wt = main_work != repo and main_work.is_dir()
+    if not terminal_ids and not extra_worktrees and not has_primary_wt:
         return None
 
-    def salvage(worktree: Path, attempt: dict[str, Any]) -> str:
+    def salvage(worktree: Path, attempt: dict[str, Any], *, base_sha_override: str | None = None) -> str:
         if not worktree.is_dir():
             return ""
         research_dir = research.resolve_research_root(worktree, spec_policy=research_policy).relative_dir
-        base_sha = str(run.get("base_sha") or "")
+        base_sha = str(run.get("base_sha") or "") if base_sha_override is None else base_sha_override
         discovered = research.discover_worktree_research(worktree, research_dir=research_dir, base_sha=base_sha)
         pending = set()
         for rel in discovered["all_files"]:
-            if Path(rel).name == research.INDEX_FILENAME:
+            if research.is_root_index_rel(rel, discovered["research_dir"]):
                 continue
             try:
                 (worktree / rel).lstat()
@@ -2809,8 +2813,8 @@ def _build_run_cleanup_fn(
             return ""
 
         outcome = research.salvage_worktree_research(
-            worktree, ledger=ledger, run_id=run["run_id"], task_id=attempt["task_id"],
-            attempt_id=attempt["attempt_id"], research_dir=research_dir, base_sha=base_sha,
+            worktree, ledger=ledger, run_id=run["run_id"], task_id=str(attempt.get("task_id") or ""),
+            attempt_id=str(attempt.get("attempt_id") or ""), research_dir=research_dir, base_sha=base_sha,
         )
         # The research publisher reports success as `salvaged` when `ok` is absent.
         if not outcome.get("ok", outcome.get("salvaged")) or not outcome.get("complete", True):
@@ -2825,11 +2829,35 @@ def _build_run_cleanup_fn(
     def cleanup() -> dict[str, Any]:
         errors: list[str] = []
         research_notes: list[str] = []
+        preserved_worktrees: list[str] = []
+        salvaged_worktrees: list[str] = []
         for tid in terminal_ids:
             try:
                 v1_driver.close_terminal_by_id(tid)
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 errors.append(f"terminal {tid}: {exc}")
+        if main_work != repo and main_work.is_dir():
+            # Salvage any uncommitted/ignored research files remaining in the primary worktree
+            # before closeout removes it; committed files are already merged into target.
+            head_proc = subprocess.run(
+                ["git", "-C", str(main_work), "rev-parse", "--verify", "HEAD"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=15,
+            )
+            primary_base = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+            fallback_att = main_attempt or {
+                "task_id": str((run.get("spec") or {}).get("task_id") or "closeout") if isinstance(run.get("spec"), dict) else "closeout",
+                "attempt_id": "",
+            }
+            try:
+                primary_msg = salvage(main_work, fallback_att, base_sha_override=primary_base)
+                if primary_msg:
+                    research_notes.append(primary_msg)
+                salvaged_worktrees.append(str(main_work))
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                message = f"主工作树 {main_work} 的研究文件归档失败：{exc}"
+                errors.append(message)
+                research_notes.append(message)
+                preserved_worktrees.append(str(main_work))
         if extra_worktrees:
             listed = subprocess.run(
                 ["git", "-C", str(repo), "worktree", "list", "--porcelain", "-z"],
@@ -2845,6 +2873,7 @@ def _build_run_cleanup_fn(
                         message = f"工作树 {worktree} 的研究文件归档失败：{exc}"
                         errors.append(message)
                         research_notes.append(message)
+                        preserved_worktrees.append(str(worktree))
                         continue
                     if message:
                         research_notes.append(message)
@@ -2869,7 +2898,13 @@ def _build_run_cleanup_fn(
                 )
         if notes is not None:
             notes.extend(research_notes)
-        return {"ok": not errors, "errors": errors, "research_notes": research_notes}
+        return {
+            "ok": not errors,
+            "errors": errors,
+            "research_notes": research_notes,
+            "preserved_worktrees": preserved_worktrees,
+            "salvaged_worktrees": salvaged_worktrees,
+        }
 
     return cleanup
 
@@ -2987,6 +3022,7 @@ def cmd_closeout(args: argparse.Namespace) -> int:
         options.update(
             apply=args.apply, run_id=args.run, comms=EventComms(ledger, emitter),
             allowed_paths=spec.paths or None, expected_verified_sha=expected_sha,
+            ledger=ledger, base_sha=str(run.get("base_sha") or ""),
         )
         if cleanup_fn is not None:
             options["cleanup_terminals_fn"] = cleanup_fn

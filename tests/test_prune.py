@@ -2536,6 +2536,58 @@ class PruneRealGitTests(_IsolatedPruneCase):
         self.assertFalse(Path(final.uri).exists())
         self.assertEqual((self.repo / destination).read_bytes(), final_payload)
 
+    def test_cli_prune_protects_first_promotion_after_later_promotion_overwrites_dest(self) -> None:
+        run_id = "run-media-two-step-overwrite"
+        run_dir = self.completed_media_run(run_id)
+        first_payload, second_payload = b"first promoted figure", b"second promoted figure"
+        first, = self.publish_aged_media(run_id, [
+            ("figure", _write(run_dir / "v1" / "figure.png", first_payload)),
+        ]).entries
+        second, = self.publish_aged_media(run_id, [
+            ("figure", _write(run_dir / "v2" / "figure.png", second_payload)),
+        ]).entries
+        home = self.root / "isolated-hflow-home"
+
+        # Step 1: Promote v1 into repo
+        res1 = research.promote_research(
+            self.repo, topic_ref="findings", create_topic=True, date="2027-01-01",
+            from_run=run_id, artifact_id=Path(first.uri).parent.name,
+            on_conflict="overwrite", ledger=self.ledger, home=home, env={},
+        )
+        self.assertTrue(res1["ok"])
+        destination = "docs/research/2027-01-01-findings/assets/figure.png"
+        self.assertEqual((self.repo / destination).read_bytes(), first_payload)
+
+        # Step 2: Later promotion overwrites the same project destination with v2
+        res2 = research.promote_research(
+            self.repo, topic_ref="findings", date="2027-01-01",
+            from_run=run_id, artifact_id=Path(second.uri).parent.name,
+            on_conflict="overwrite", ledger=self.ledger, home=home, env={},
+        )
+        self.assertTrue(res2["ok"])
+        self.assertEqual((self.repo / destination).read_bytes(), second_payload)
+
+        # Prune must PROTECT v1 (no longer backed on disk) and reclaim only v2
+        report = json.loads(self.prune_media_cli("--apply", "--json"))
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertEqual([item["path"] for item in report["items"] if item["kind"] == "media"], [second.uri])
+        self.assertEqual([(item["run_id"], item["count"]) for item in report["unpromoted_research"]], [(run_id, 1)])
+        self.assertEqual(Path(first.uri).read_bytes(), first_payload)
+        self.assertFalse(Path(second.uri).exists())
+
+        # Case-insensitive destination aliases in one invocation supersede the earlier item
+        upper_src = _write(run_dir / "case1" / "Figure.png", b"upper case figure")
+        lower_src = _write(run_dir / "case2" / "figure.png", b"lower case figure")
+        res_case = research.promote_research(
+            self.repo, topic_ref="case-alias", create_topic=True, date="2027-01-02",
+            from_paths=[upper_src, lower_src], on_conflict="overwrite",
+            home=home, env={},
+        )
+        self.assertEqual(
+            [(item["status"], item["surviving"]) for item in res_case["items"]],
+            [("superseded", False), ("overwritten", True)],
+        )
+
     def test_stop_and_snapshot_prune_keep_ignored_research_from_spec_root(self) -> None:
         run_id, branch = "run-spec-research", "hf-spec-research"
         research_dir = "internal/findings"
