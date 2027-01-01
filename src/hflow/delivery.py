@@ -2557,16 +2557,19 @@ class DeliveryEngine:
                     diff_base = ""
             work_path = Path(work)
             written_meta: dict[str, Any] = {}
-            generated = qa_closeout._sync_research_index(
-                work_path, spec, research_dir, dirty,
-                base=diff_base,
-                in_scope=lambda p: not spec.paths or _path_in_allowed(p, spec.paths),
-                git=lambda *args: self._cmd(list(args), cwd=work, timeout=15),
-                note=lambda text: _append_delivery_note(result, text), run_id=result.run_id, ledger=self.ledger,
-                excluded_dirty=outside,
-                emit_event=False,
-                written_meta=written_meta,
-            )
+            try:
+                generated = qa_closeout._sync_research_index(
+                    work_path, spec, research_dir, dirty,
+                    base=diff_base,
+                    in_scope=lambda p: not spec.paths or _path_in_allowed(p, spec.paths),
+                    git=lambda *args: self._cmd(list(args), cwd=work, timeout=15),
+                    note=lambda text: _append_delivery_note(result, text), run_id=result.run_id, ledger=self.ledger,
+                    excluded_dirty=outside,
+                    emit_event=False,
+                    written_meta=written_meta,
+                )
+            except RuntimeError as exc:
+                return False, str(exc)
             if generated:
                 def _rollback_delivery_index() -> None:
                     research._rollback_index_if_unchanged(

@@ -2449,10 +2449,14 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                     from_paths=[lock_src], on_conflict="fail",
                 )
 
-        # P0 #3: Exclusive write fails closed via kernel os.link without publishing a partial file
+        # P0 #3: Exclusive write fails closed without publishing a partial file when exclusive rename
+        # is unavailable and kernel os.link fails.
         research.init_topic(self.repo, slug="enospc-topic", date="2027-01-01", title="ENOSPC Topic")
         enospc_src = self.write(self.root / "enospc/payload.md", "# Full Payload\n" + ("x" * 200) + "\n")
-        with patch.object(os, "link", side_effect=OSError(_errno.EPERM, "hard links unsupported")):
+        with (
+            patch.object(research, "_rename_exclusive_at", return_value=False),
+            patch.object(os, "link", side_effect=OSError(_errno.EPERM, "hard links unsupported")),
+        ):
             with self.assertRaises(research.ResearchPathError):
                 research.promote_research(
                     self.repo, topic_ref="enospc-topic", from_paths=[enospc_src], on_conflict="fail",
@@ -2583,7 +2587,10 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             os.replace(tmp_rep, excl_topic_dir / "race-rep.md")
             return real_link(src, dst, **kwargs)
 
-        with patch.object(os, "link", side_effect=replace_before_link):
+        with (
+            patch.object(research, "_rename_exclusive_at", return_value=False),
+            patch.object(os, "link", side_effect=replace_before_link),
+        ):
             with self.assertRaises(research.ResearchConflictError):
                 research.atomic_write_contained(
                     self.repo,
@@ -3947,13 +3954,25 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                     return real_fstat(fd)
             return st_val
 
+        real_open_contained = research.open_regular_contained_nofollow
+        apply_dest_opens = {"n": 0}
+
+        def count_apply_dest_opens(*args, **kwargs):
+            if in_apply_dest_check["active"]:
+                apply_dest_opens["n"] += 1
+            return real_open_contained(*args, **kwargs)
+
         with (
             patch.object(hflow_prune, "_matches_promoted_destination", side_effect=track_apply_dest_check),
+            patch.object(research, "open_regular_contained_nofollow", side_effect=count_apply_dest_opens),
             patch.object(os, "fstat", side_effect=mutate_dest_after_hash_before_ctime_recheck),
         ):
             rep_c1 = hflow_prune.run_prune(policy_prune_ext, ledger=ext_ledger, apply=True)
         self.assertTrue(mutated_dest["done"])
         self.assertEqual(dest_check_seq["n"], 2)
+        # Immediate post-hash descriptor check (st_after_open) returned False BEFORE reaching the
+        # second open_regular_contained_nofollow pathname re-open, so apply opened dest exactly once!
+        self.assertEqual(apply_dest_opens["n"], 1)
         self.assertEqual(rep_c1.deleted_count, 0)
         self.assertTrue(rep_c1.errors)
         self.assertTrue(src_art.is_file())
@@ -3981,25 +4000,53 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         self.assertTrue(any("changed during verification" in e for e in rep_c2.errors), rep_c2.errors)
         self.assertEqual(src_art.read_bytes(), b"\x89PNG\r\n\x1a\nNEW-UNPROMOTED")
 
-        # P1 #8 + vrd-ea3f P0 #1: Exclusive write fails closed AND rolls back the newly linked leaf
-        # (never leaving a published file behind on error) if unlinking the staging hardlink raises OSError.
+        # P1 #8 + vrd-7b67 P0 #1: On macOS/Linux exclusive write uses single-syscall _rename_exclusive_at
+        # (no os.link, no post-link os.unlink). In the fallback os.link path, if staging unlink fails:
+        # it NEVER unlinks `leaf` by name (protecting concurrent replacements!) and raises
+        # ResearchStagingCleanupError so closeout/delivery abort instead of committing an unvetted file.
+        excl_target = self.repo / "docs/research/2027-01-01-priv/excl-fail.md"
+        if excl_target.exists():
+            excl_target.unlink()
+        if os.sep == "/" and (sys.platform == "darwin" or sys.platform.startswith("linux")):
+            with patch.object(os, "link", side_effect=AssertionError("rename_exclusive_at must avoid os.link")):
+                research._atomic_write_contained_with_stat(
+                    self.repo, ("docs", "research", "2027-01-01-priv", "excl-native.md"),
+                    b"# Native Exclusive Rename\n", exclusive=True,
+                )
+            self.assertEqual(
+                (self.repo / "docs/research/2027-01-01-priv/excl-native.md").read_bytes(),
+                b"# Native Exclusive Rename\n",
+            )
+            with self.assertRaises(research.ResearchConflictError):
+                research._atomic_write_contained_with_stat(
+                    self.repo, ("docs", "research", "2027-01-01-priv", "excl-native.md"),
+                    b"# Duplicate\n", exclusive=True,
+                )
+
         real_unlink = os.unlink
         fail_staging_unlink = {"done": False}
-        excl_target = self.repo / "docs/research/2027-01-01-priv/excl-fail.md"
 
-        def fail_once_on_staging(path_arg, *args, **kwargs):
+        def replace_leaf_and_fail_staging(path_arg, *args, **kwargs):
             if str(path_arg).startswith(".hflow-research-") and not fail_staging_unlink["done"]:
                 fail_staging_unlink["done"] = True
+                # Concurrent writer atomically replaces excl_target right before staging unlink fails!
+                tmp_conc = excl_target.with_name(".conc-replace.md")
+                tmp_conc.write_bytes(b"# Concurrent Replacement Must Survive\n")
+                os.replace(tmp_conc, excl_target)
                 raise PermissionError("simulated staging unlink failure")
             return real_unlink(path_arg, *args, **kwargs)
 
-        with patch.object(os, "unlink", side_effect=fail_once_on_staging):
-            with self.assertRaisesRegex(research.ResearchPathError, "staging hardlink"):
+        with (
+            patch.object(research, "_rename_exclusive_at", return_value=False),
+            patch.object(os, "unlink", side_effect=replace_leaf_and_fail_staging),
+        ):
+            with self.assertRaisesRegex(research.ResearchStagingCleanupError, "staging hardlink"):
                 research._atomic_write_contained_with_stat(
                     self.repo, ("docs", "research", "2027-01-01-priv", "excl-fail.md"),
                     b"# Exclusive\n", exclusive=True,
                 )
-        self.assertFalse(excl_target.exists())
+        # Concurrent replacement survived intact (never unlinked by name)!
+        self.assertEqual(excl_target.read_bytes(), b"# Concurrent Replacement Must Survive\n")
 
     def test_vrd_ea3f_all_six_defects(self):
         import stat
@@ -4050,7 +4097,9 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             include_evolve=False,
         )
         ov_rep = hflow_prune.run_prune(ov_pol, ledger=ov_ledger, apply=True)
-        # Source may be pruned once destination is verified, but destination MUST survive!
+        # Source IS pruned once destination is verified, and destination MUST survive!
+        self.assertEqual(ov_rep.deleted_count, 1)
+        self.assertFalse(ov_src.exists())
         self.assertTrue(ov_dest.is_file())
         self.assertEqual(ov_dest.read_bytes(), b"\x89PNG\r\n\x1a\nOVERLAP-DEST-BYTES")
         self.assertNotIn(str(ov_dest), [i.path for i in ov_rep.items])
@@ -4125,3 +4174,221 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             self.assertEqual(stat.S_IMODE(ro_idx.stat().st_mode), 0o400)
             self.assertTrue(opened_modes and all(m == 0o000 for m in opened_modes), opened_modes)
             os.chmod(ro_idx, 0o644)
+
+    def test_vrd_7b67_all_six_defects(self):
+        import stat
+        import time
+        from hflow import contracts, memory as hflow_memory, prune as hflow_prune
+
+        # P0 #1: ResearchStagingCleanupError in fallback exclusive sync_index aborts closeout
+        # instead of being swallowed and committing an unvetted file.
+        wt_sc = self._branch_worktree("hf-staging-cleanup-abort")
+        self.write(
+            wt_sc / "docs/research/2027-01-04-sc/SUMMARY.md",
+            "---\ntopic_id: 2027-01-04-sc\ntitle: Staging Abort\ndate: 2027-01-04\nstatus: active\n---\n# S\n",
+        )
+        self.git("add", "-f", "docs/research/2027-01-04-sc/SUMMARY.md", cwd=wt_sc)
+        self.git("commit", "-qm", "Add sc topic", cwd=wt_sc)
+        sc_spec = ExecutionSpec(
+            self.spec.task_id, self.spec.project, str(self.repo), "SC abort", "Abort on staging err",
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=False),
+            target_branch="main",
+        )
+        with patch.object(
+            research, "sync_index", side_effect=research.ResearchStagingCleanupError("simulated unlink err"),
+        ):
+            sc_res = run_closeout(
+                sc_spec, repo_path=str(self.repo), work_dir=str(wt_sc),
+                work_branch="hf-staging-cleanup-abort", target_branch="main", apply=True,
+                run_id=self.record_run("run-sc-abort")["run_id"], ledger=self.ledger,
+            )
+        self.assertFalse(sc_res.ok)
+        self.assertIn("staging cleanup failed", sc_res.summary)
+
+        # P0 #2: Public sync_index preserves handwritten prose in:
+        # (a) list-contained <pre> block, (b) two list-contained multiline HTML comments with markers on
+        # closing lines, and (c) CommonMark Type 1 mismatched closing tag (<pre>...</script>) followed
+        # by a real generated sentinel block (which MUST be found and spliced, not hidden!).
+        self.write(
+            self.repo / "docs/research/2027-01-04-html/SUMMARY.md",
+            "---\ntopic_id: 2027-01-04-html\ntitle: HTML Blocks\ndate: 2027-01-04\nstatus: active\n---\n# H\n",
+        )
+        idx_h = self.repo / "docs/research/INDEX.md"
+        # (a) List-contained <pre>
+        idx_h.write_text(
+            "# Guide\n\n- <pre>\n"
+            f"  {research.INDEX_START_MARKER}\n"
+            "  list-pre handwritten prose\n"
+            f"  {research.INDEX_END_MARKER}\n"
+            "  </pre>\n",
+            encoding="utf-8",
+        )
+        research.sync_index(self.repo)
+        out_a = idx_h.read_text(encoding="utf-8")
+        self.assertIn("list-pre handwritten prose", out_a)
+        self.assertIn("2027-01-04-html", out_a)
+
+        # (b) Two list-contained multiline HTML comments with sentinel examples on their closing lines
+        idx_h.write_text(
+            "# Guide\n\n- <!-- example start\n"
+            f"  {research.INDEX_START_MARKER}\n"
+            "  between-comments prose\n"
+            "- <!-- example end\n"
+            f"  {research.INDEX_END_MARKER}\n",
+            encoding="utf-8",
+        )
+        research.sync_index(self.repo)
+        out_b = idx_h.read_text(encoding="utf-8")
+        self.assertIn("between-comments prose", out_b)
+        self.assertIn("2027-01-04-html", out_b)
+
+        # (c) CommonMark Type 1 mismatched closing tag (<pre> closed by </script>) followed by real block
+        idx_h.write_text(
+            "# Guide\n\n<pre>\nraw html\n</script>\n\n"
+            f"{research.INDEX_START_MARKER}\nstale-old-row\n{research.INDEX_END_MARKER}\n",
+            encoding="utf-8",
+        )
+        research.sync_index(self.repo)
+        out_c = idx_h.read_text(encoding="utf-8")
+        self.assertNotIn("stale-old-row", out_c)
+        self.assertEqual(out_c.count(research.INDEX_START_MARKER), 1)
+        self.assertIn("2027-01-04-html", out_c)
+
+        # P0 #3: Single run_prune(apply=True) MUST NOT delete promoted destination topic dir under
+        # project-local rule-evidence/pack/ after deleting the source artifact!
+        re_home = self.repo / ".hflow-re-overlap"
+        re_ledger = Ledger(db_path=re_home / "ledger.db", runs_root=re_home / "runs")
+        re_mem = hflow_memory.SharedMemory(re_ledger)
+        re_run = "run-re-src"
+        re_ledger.create_run(self.spec, run_id=re_run, base_sha=self.base)
+        re_ledger.update_run_status(re_run, "completed")
+        re_src_p = re_ledger.run_dir(re_run) / "fig.png"
+        re_src_p.parent.mkdir(parents=True, exist_ok=True)
+        re_src_p.write_bytes(b"\x89PNG\r\n\x1a\nRULE-EV-PROTECTED")
+        re_man = re_mem.publish_artifact(
+            re_run, "task-re", "att-re", base_sha=self.base, subject_sha=self.base,
+            files=[("figure", re_src_p)],
+        )
+        re_src = Path(re_man.entries[0].uri)
+        re_dest_dir = re_home / "rule-evidence" / "pack" / "2027-01-04-topic"
+        re_dest_dir.mkdir(parents=True, exist_ok=True)
+        re_dest = re_dest_dir / "fig.png"
+        re_dest.write_bytes(re_src.read_bytes())
+        re_dest_rel = re_dest.relative_to(self.repo).as_posix()
+        re_ledger.append_event(
+            re_run, "research.promoted", "coordinator",
+            payload={
+                "repo_root": str(self.repo),
+                "promoted_files": [re_dest_rel],
+                "sha256s": [re_man.entries[0].sha256],
+            },
+        )
+        old_ts = time.time() - 90 * 86400
+        os.utime(re_src, (old_ts, old_ts))
+        os.utime(re_dest, (old_ts, old_ts))
+        os.utime(re_dest_dir, (old_ts, old_ts))
+        re_pol = hflow_prune.PrunePolicy(
+            max_age_days=0.0, max_total_mb=0.0, rule_evidence_max_age_days=0.0, rule_evidence_max_total_mb=0.0,
+            runs_dir=re_home / "runs", include_media=True, include_rule_evidence=True,
+            include_tmp=False, include_scratch=False, include_terminals=False,
+            include_finished_terminals=False, include_evolve=False,
+        )
+        re_rep = hflow_prune.run_prune(re_pol, ledger=re_ledger, apply=True)
+        self.assertTrue(re_rep.ok, re_rep.errors)
+        self.assertFalse(re_src.exists())
+        self.assertTrue(re_dest.is_file())
+        self.assertEqual(re_dest.read_bytes(), b"\x89PNG\r\n\x1a\nRULE-EV-PROTECTED")
+
+        # P0 #4 + P1 #6: (a) Edited promoted copy (changed SHA-256) in overlapping run storage stays
+        # protected from loose-media deletion; (b) active-run promotion whose run_dir is absent on
+        # disk still protects its destination; (c) apply-time _apply_run_items enforces protection.
+        ed_home = self.repo / ".hflow-ed-overlap"
+        ed_ledger = Ledger(db_path=ed_home / "ledger.db", runs_root=ed_home / "runs")
+        ed_run_active = "run-ed-active-nodir"
+        ed_run_loose = "run-ed-loose"
+        ed_ledger.create_run(self.spec, run_id=ed_run_active, base_sha=self.base)
+        ed_ledger.update_run_status(ed_run_active, "running")  # Active run, NO run_dir created on disk!
+        ed_ledger.create_run(self.spec, run_id=ed_run_loose, base_sha=self.base)
+        ed_ledger.update_run_status(ed_run_loose, "completed")
+        loose_dir = ed_ledger.run_dir(ed_run_loose) / "artifacts" / "bucket"
+        loose_dir.mkdir(parents=True, exist_ok=True)
+        edited_dest = loose_dir / "edited.png"
+        orig_bytes = b"\x89PNG\r\n\x1a\nBEFORE-USER-EDIT"
+        edited_bytes = b"\x89PNG\r\n\x1a\nAFTER-USER-EDIT!"
+        edited_dest.write_bytes(edited_bytes)  # Digest differs from recorded promotion SHA!
+        os.utime(edited_dest, (old_ts, old_ts))
+        ed_dest_rel = edited_dest.relative_to(self.repo).as_posix()
+        ed_ledger.append_event(
+            ed_run_active, "research.promoted", "coordinator",
+            payload={
+                "repo_root": str(self.repo),
+                "promoted_files": [ed_dest_rel],
+                "sha256s": [hashlib.sha256(orig_bytes).hexdigest()],
+            },
+        )
+        ed_pol = hflow_prune.PrunePolicy(
+            max_age_days=0.0, max_total_mb=0.0, runs_dir=ed_home / "runs",
+            include_media=True, include_tmp=False, include_scratch=False,
+            include_rule_evidence=False, include_terminals=False,
+            include_finished_terminals=False, include_evolve=False,
+        )
+        ed_rep = hflow_prune.run_prune(ed_pol, ledger=ed_ledger, apply=True)
+        self.assertEqual(ed_rep.deleted_count, 0)
+        self.assertTrue(edited_dest.is_file())
+        self.assertEqual(edited_dest.read_bytes(), edited_bytes)
+        # Apply-time direct check refuses deleting protected inode too!
+        ed_st = edited_dest.stat()
+        forged_media = hflow_prune.PruneItem(
+            kind="media", path=str(edited_dest), size_bytes=len(edited_bytes),
+            age_secs=90 * 86400, reason="age_expired", run_id=ed_run_loose,
+        )
+        d_cnt, _, d_errs = hflow_prune._apply_run_items(
+            [forged_media], policy=ed_pol,
+            protected_dest_paths={edited_dest.resolve()},
+            protected_dest_inodes={(ed_st.st_dev, ed_st.st_ino)},
+        )
+        self.assertEqual(d_cnt, 0)
+        self.assertTrue(d_errs)
+        self.assertTrue(edited_dest.is_file())
+
+        # P0 #5: Host coding-CLI homes (.grok, .omp, CODEX_HOME pointing to docs/research) rejected
+        # during resolve_research_root / init_topic (even in dry_run!).
+        self.assertIn(".grok", contracts.FORBIDDEN_RESEARCH_ROOTS)
+        self.assertIn(".omp", contracts.FORBIDDEN_RESEARCH_ROOTS)
+        for bad_cli_dir in (".grok", ".omp", "nested/.grok/notes", "nested/.omp/notes"):
+            with self.assertRaises(research.ResearchPathError):
+                research.init_topic(self.repo, slug="nope", cli_research_dir=bad_cli_dir, dry_run=True)
+        with self.assertRaisesRegex(research.ResearchPathError, "host coding-CLI home"):
+            research.init_topic(
+                self.repo, slug="codex-overlap", dry_run=True,
+                env={"CODEX_HOME": str(self.repo / "docs/research")},
+            )
+        with self.assertRaisesRegex(research.ResearchPathError, "host coding-CLI home"):
+            research.init_topic(
+                self.repo, slug="omp-overlap", dry_run=True,
+                env={"OMP_CODING_AGENT_DIR": str(self.repo / "docs/research/agent")},
+            )
+
+        # P1 #6: 0o200 write-only file also stages at 0o000 and preserves final 0o200 mode.
+        if os.sep == "/":
+            wo_path = self.repo / "docs/research/2027-01-04-html/wo-file.md"
+            wo_path.write_bytes(b"old\n")
+            os.chmod(wo_path, 0o200)
+            wo_modes: list[int] = []
+            real_open_fn = os.open
+
+            def spy_wo_open(path_arg, flags, mode=0o777, **kwargs):
+                if str(path_arg).startswith(".hflow-research-"):
+                    wo_modes.append(mode)
+                return real_open_fn(path_arg, flags, mode, **kwargs)
+
+            try:
+                with patch.object(os, "open", side_effect=spy_wo_open):
+                    research._atomic_write_contained_with_stat(
+                        self.repo, ("docs", "research", "2027-01-04-html", "wo-file.md"),
+                        b"new\n", preserve_mode=0o200,
+                    )
+                self.assertEqual(wo_modes, [0o000])
+                self.assertEqual(stat.S_IMODE(wo_path.stat().st_mode), 0o200)
+            finally:
+                os.chmod(wo_path, 0o644)

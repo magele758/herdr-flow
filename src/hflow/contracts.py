@@ -324,7 +324,7 @@ DEFAULT_RESEARCH_AUTO_INDEX_ON_CLOSEOUT = True
 DEFAULT_RESEARCH_PRIVACY_CHECK = "block"
 DEFAULT_RESEARCH_PRESERVE_RACE_LOSERS = True
 FORBIDDEN_RESEARCH_ROOTS: frozenset[str] = frozenset({
-    ".git", ".hflow", ".claude", ".codex", ".cursor", ".gemini", ".agent-state",
+    ".git", ".hflow", ".claude", ".codex", ".cursor", ".gemini", ".grok", ".omp", ".agent-state",
     "node_modules", ".venv", "venv", "__pycache__", "dist", "build",
 })
 

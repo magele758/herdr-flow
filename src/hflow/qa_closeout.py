@@ -1556,6 +1556,8 @@ def _sync_research_index(
                 written_meta.setdefault("written_sha256", synced.get("written_sha256") or "")
                 index_leaf = str(written_meta.get("index_name") or research.INDEX_FILENAME)
             return tracked_index_rel or (ondisk_prefix + index_leaf)
+    except research.ResearchStagingCleanupError as exc:
+        raise RuntimeError(f"Research index staging cleanup failed: {exc}") from exc
     except Exception as exc:
         note(f"Research index: {exc}")
     return None

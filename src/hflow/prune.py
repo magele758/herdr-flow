@@ -3328,36 +3328,145 @@ def _scan_evolve(
     return chosen
 
 
-def _collect_protected_dest_inodes(targets_by_run: dict[str, _ShaDestinations]) -> set[tuple[int, int]]:
-    """Collect live ``(st_dev, st_ino)`` pairs for all verified promoted research destinations."""
-    inodes: set[tuple[int, int]] = set()
-    try:
-        from . import research as research_mod
-    except Exception:
-        return inodes
-    seen_pairs: set[tuple[str, str]] = set()
-    for targets_map in targets_by_run.values():
+def _collect_protected_research_destinations(
+    opened: Any,
+    extra_targets_by_run: dict[str, _ShaDestinations],
+) -> tuple[set[Path], set[tuple[int, int]]]:
+    """Collect ALL recorded promoted research destination paths & live inodes across ALL runs.
+
+    Intentionally includes destinations even if their SHA-256 later changed (user edited the
+    promoted copy) and even for runs whose ``run_dir`` is absent on disk (including active runs),
+    so prune can never delete a promoted research destination via loose media, rule evidence,
+    UI scratch, or temporary cleanup.
+    """
+    protected_paths: set[Path] = set()
+    protected_inodes: set[tuple[int, int]] = set()
+    raw_pairs: set[tuple[str, str]] = set()
+
+    for targets_map in extra_targets_by_run.values():
         for dests in targets_map.values():
             for raw_repo, raw_dest in dests:
                 pair = (str(raw_repo or "").strip(), str(raw_dest or "").replace("\\", "/").strip("/"))
-                if not pair[0] or not pair[1] or pair in seen_pairs:
-                    continue
-                seen_pairs.add(pair)
-                parts = [p for p in pair[1].split("/") if p]
-                if not parts or any(p in (".", "..") or "\x00" in p for p in parts):
-                    continue
-                repo_path = Path(pair[0]).expanduser()
+                if pair[0] and pair[1]:
+                    raw_pairs.add(pair)
+
+    if isinstance(opened, _LedgerView):
+        for targets_map in opened._promoted_targets.values():
+            for dests in targets_map.values():
+                for raw_repo, raw_dest in dests:
+                    pair = (str(raw_repo or "").strip(), str(raw_dest or "").replace("\\", "/").strip("/"))
+                    if pair[0] and pair[1]:
+                        raw_pairs.add(pair)
+    elif opened is not None:
+        all_run_ids: list[str] = list(extra_targets_by_run.keys())
+        seen_rids: set[str] = set(all_run_ids)
+        run_repo_by_id: dict[str, str] = {}
+        if hasattr(opened, "list_runs"):
+            try:
                 try:
-                    if repo_path.is_symlink() or not repo_path.is_dir():
-                        continue
-                    fd, st_info = research_mod.open_regular_contained_nofollow(repo_path.resolve(), tuple(parts))
+                    runs = opened.list_runs(limit=1_000_000)
+                except TypeError:
+                    runs = opened.list_runs()
+            except Exception:
+                runs = []
+            for row in runs or ():
+                if not isinstance(row, dict):
+                    continue
+                rid = str(row.get("run_id") or "").strip()
+                if not rid:
+                    continue
+                repo_p = str(row.get("repo_path") or "").strip()
+                if repo_p:
+                    run_repo_by_id[rid] = repo_p
+                if rid not in seen_rids:
+                    seen_rids.add(rid)
+                    all_run_ids.append(rid)
+        if hasattr(opened, "list_events"):
+            for rid in all_run_ids:
+                fallback_repo = run_repo_by_id.get(rid, "")
+                if not fallback_repo and hasattr(opened, "get_run"):
                     try:
-                        inodes.add((st_info.st_dev, st_info.st_ino))
-                    finally:
-                        os.close(fd)
+                        rec = opened.get_run(rid)
+                        if isinstance(rec, dict):
+                            fallback_repo = str(rec.get("repo_path") or "").strip()
+                    except Exception:
+                        fallback_repo = ""
+                try:
+                    try:
+                        evts = opened.list_events(rid, event_types=["research.promoted"], limit=-1)
+                    except TypeError:
+                        evts = opened.list_events(rid, event_types=["research.promoted"])
                 except Exception:
                     continue
-    return inodes
+                for event in evts or ():
+                    if getattr(event, "type", "") != "research.promoted":
+                        continue
+                    for raw_repo, raw_dest, _sha in _parse_promotion_payload(
+                        getattr(event, "payload", None), fallback_repo=fallback_repo,
+                    ):
+                        pair = (str(raw_repo or "").strip(), str(raw_dest or "").replace("\\", "/").strip("/"))
+                        if pair[0] and pair[1]:
+                            raw_pairs.add(pair)
+
+    try:
+        from . import research as research_mod
+    except Exception:
+        research_mod = None
+
+    for raw_repo, raw_dest in raw_pairs:
+        parts = [p for p in raw_dest.split("/") if p]
+        if not parts or any(p in (".", "..") or "\x00" in p for p in parts):
+            continue
+        repo_path = Path(raw_repo).expanduser()
+        try:
+            if repo_path.is_symlink() or not repo_path.is_dir():
+                continue
+            repo_resolved = repo_path.resolve()
+        except OSError:
+            continue
+        dest_path = repo_resolved.joinpath(*parts)
+        try:
+            dest_resolved = dest_path.resolve(strict=False)
+            if dest_resolved.is_relative_to(repo_resolved):
+                protected_paths.add(dest_resolved)
+        except OSError:
+            pass
+        if research_mod is not None:
+            try:
+                fd, st_info = research_mod.open_regular_contained_nofollow(repo_resolved, tuple(parts))
+                try:
+                    protected_inodes.add((st_info.st_dev, st_info.st_ino))
+                finally:
+                    os.close(fd)
+            except Exception:
+                pass
+    return protected_paths, protected_inodes
+
+
+def _overlaps_protected_research(
+    target: Path,
+    protected_paths: set[Path] | None,
+    protected_inodes: set[tuple[int, int]] | None,
+) -> bool:
+    """Return True if ``target`` is a protected research file OR an ancestor directory containing one."""
+    if not protected_paths and not protected_inodes:
+        return False
+    if protected_inodes:
+        try:
+            st = os.lstat(target)
+            if (st.st_dev, st.st_ino) in protected_inodes:
+                return True
+        except OSError:
+            pass
+    if protected_paths:
+        try:
+            resolved = target.expanduser().resolve(strict=False)
+        except OSError:
+            resolved = target
+        for prot in protected_paths:
+            if prot == resolved or prot.is_relative_to(resolved):
+                return True
+    return False
 
 
 def _apply_run_items(
@@ -3365,6 +3474,7 @@ def _apply_run_items(
     policy: PrunePolicy | None = None,
     research_digests: dict[str, str] | None = None,
     research_destinations: dict[str, list[tuple[str, str]]] | None = None,
+    protected_dest_paths: set[Path] | None = None,
     protected_dest_inodes: set[tuple[int, int]] | None = None,
 ) -> tuple[int, int, list[str]]:
     deleted = 0
@@ -3431,6 +3541,11 @@ def _apply_run_items(
                 if _has_live_pid_lock(path):
                     errors.append(f"skip active ui-verify: {path}")
                     continue
+                if (
+                    not (policy is not None and policy.include_research_artifacts)
+                    and _overlaps_protected_research(path, protected_dest_paths, protected_dest_inodes)
+                ):
+                    raise OSError("refused deleting directory containing promoted research destination")
                 _delete_tree(path)
                 if path.exists():
                     raise OSError("directory still exists")
@@ -3440,12 +3555,10 @@ def _apply_run_items(
                 if not path.is_file():
                     raise OSError("media file missing")
                 if (
-                    protected_dest_inodes
-                    and not (policy is not None and policy.include_research_artifacts)
+                    not (policy is not None and policy.include_research_artifacts)
+                    and _overlaps_protected_research(path, protected_dest_paths, protected_dest_inodes)
                 ):
-                    cur_st = os.lstat(path)
-                    if (cur_st.st_dev, cur_st.st_ino) in protected_dest_inodes:
-                        raise OSError("refused deleting live promoted research destination")
+                    raise OSError("refused deleting live promoted research destination")
                 if research_digests and item.path in research_digests:
                     expected_sha = research_digests[item.path]
                     dests = (research_destinations or {}).get(item.path) or []
@@ -3468,6 +3581,11 @@ def _apply_run_items(
                     cur = cur.parent
                 if cur.name != "rule-evidence" or cur.is_symlink():
                     raise OSError("refused path outside rule-evidence")
+                if (
+                    not (policy is not None and policy.include_research_artifacts)
+                    and _overlaps_protected_research(path, protected_dest_paths, protected_dest_inodes)
+                ):
+                    raise OSError("refused deleting rule evidence containing promoted research destination")
                 if not path.exists():
                     continue
                 if path.is_file():
@@ -4272,32 +4390,42 @@ def _collect(
                     manifests=manifests,
                     include_research_artifacts=policy.include_research_artifacts,
                 ))
-    protected_dest_inodes = (
-        set() if policy.include_research_artifacts else _collect_protected_dest_inodes(research_targets_by_run)
-    )
+    if policy.include_research_artifacts:
+        protected_dest_paths: set[Path] = set()
+        protected_dest_inodes: set[tuple[int, int]] = set()
+    else:
+        protected_dest_paths, protected_dest_inodes = _collect_protected_research_destinations(
+            opened, research_targets_by_run,
+        )
+    if protected_dest_paths or protected_dest_inodes:
+        items = [
+            it for it in items
+            if it.kind != "ui_scratch"
+            or not _overlaps_protected_research(Path(it.path), protected_dest_paths, protected_dest_inodes)
+        ]
     if policy.include_media:
-        if protected_dest_inodes:
-            filtered_media: list[_Media] = []
-            for m_item in media:
-                try:
-                    m_st = os.lstat(m_item.path)
-                    if (m_st.st_dev, m_st.st_ino) in protected_dest_inodes:
-                        continue
-                except OSError:
-                    continue
-                filtered_media.append(m_item)
-            media = filtered_media
+        if protected_dest_paths or protected_dest_inodes:
+            media = [
+                m_item for m_item in media
+                if not _overlaps_protected_research(m_item.path, protected_dest_paths, protected_dest_inodes)
+            ]
         items.extend(_select_media(media, policy, now))
 
     if policy.include_rule_evidence:
         evidence_roots = _dedupe_dirs([db_path.parent / "rule-evidence" for db_path in db_paths])
-        items.extend(_scan_rule_evidence(
+        ev_items = _scan_rule_evidence(
             evidence_roots,
             active_set=active_set,
             policy=policy,
             now=now,
             errors=errors,
-        ))
+        )
+        if protected_dest_paths or protected_dest_inodes:
+            ev_items = [
+                it for it in ev_items
+                if not _overlaps_protected_research(Path(it.path), protected_dest_paths, protected_dest_inodes)
+            ]
+        items.extend(ev_items)
 
     evolve_homes = tuple(dict.fromkeys(db.parent for db in db_paths)) if policy.include_evolve else ()
     for home in evolve_homes:
@@ -4318,6 +4446,9 @@ def _collect(
     for work in worktrees:
         if _protected_path(work):
             protected.add(str(work))
+    for prot_research in protected_dest_paths:
+        if _protected_path(prot_research):
+            protected.add(str(prot_research))
 
     git_plans: list[Any] = []
     git_repos: list[str] = []
@@ -4426,6 +4557,7 @@ def _collect(
                 for item in media
                 if item.research_kind in _research_kinds()
             },
+            protected_dest_paths=protected_dest_paths,
             protected_dest_inodes=protected_dest_inodes,
         )
         errors.extend(apply_errors)

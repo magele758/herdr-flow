@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import codecs
 from contextlib import contextmanager
+import ctypes
 from dataclasses import asdict, dataclass, field
 from datetime import date as date_cls, datetime, timezone
 import errno
@@ -161,6 +162,10 @@ class ResearchNotFoundError(ResearchError):
 
 class ResearchPathError(ResearchError):
     """Raised when a path violates containment, syntax, denylist, or symlink guards."""
+
+
+class ResearchStagingCleanupError(ResearchPathError):
+    """Raised when fallback exclusive link published the target but staging hardlink unlink failed."""
 
 
 class ResearchConflictError(ResearchError):
@@ -857,6 +862,50 @@ def _research_repo_lock(
                     pass
 
 
+def _rename_exclusive_at(dir_fd: int, src_name: str, dst_name: str) -> bool:
+    """Atomically rename ``src_name`` to ``dst_name`` inside ``dir_fd`` ONLY if ``dst_name`` does not exist.
+
+    Uses ``renameatx_np(..., RENAME_EXCL)`` on macOS and ``renameat2(..., RENAME_NOREPLACE)`` on Linux
+    so exclusive publication completes in a single atomic kernel operation with zero second hardlink
+    and zero post-publish staging unlink.
+    Returns ``True`` on success, raises ``FileExistsError`` on ``EEXIST``, raises ``OSError`` on
+    other hard filesystem errors, and returns ``False`` only when the syscall is unavailable on
+    the current platform/filesystem (caller may fall back to ``os.link``).
+    """
+    if os.sep != "/":
+        return False
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        src_b = os.fsencode(src_name)
+        dst_b = os.fsencode(dst_name)
+        if sys.platform == "darwin":
+            fn = getattr(libc, "renameatx_np", None)
+            if fn is None:
+                return False
+            fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+            rc = fn(dir_fd, src_b, dir_fd, dst_b, 0x00000004)  # RENAME_EXCL
+        elif sys.platform.startswith("linux"):
+            fn = getattr(libc, "renameat2", None)
+            if fn is None:
+                return False
+            fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+            rc = fn(dir_fd, src_b, dir_fd, dst_b, 0x00000001)  # RENAME_NOREPLACE
+        else:
+            return False
+    except OSError:
+        return False
+    if rc == 0:
+        return True
+    err = ctypes.get_errno()
+    if err == errno.EEXIST:
+        raise FileExistsError(err, os.strerror(err), dst_name)
+    if err in (errno.ENOSYS, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), errno.EINVAL):
+        return False
+    raise OSError(err, os.strerror(err), dst_name)
+
+
 def _atomic_write_contained_with_stat(
     root: Path | str,
     rel_parts: Sequence[str] | str | Path,
@@ -953,10 +1002,12 @@ def _atomic_write_contained_with_stat(
 
             _assert_leaf_safe()
             if exclusive:
-                # Publish atomically via kernel os.link of the already-fsynced staging file.
-                # Never publish an incomplete file or unlink the destination by name on failure.
+                # Prefer single-syscall atomic exclusive rename (renameatx_np RENAME_EXCL /
+                # renameat2 RENAME_NOREPLACE) so no second hardlink or post-publish unlink exists.
+                # Fall back to kernel os.link only when the OS/FS lacks exclusive rename, never
+                # unlinking the destination leaf by name on failure.
                 try:
-                    os.link(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    renamed_excl = _rename_exclusive_at(dir_fd, tmp_name, leaf)
                 except FileExistsError as exc:
                     raise ResearchConflictError(
                         f"Destination file was created concurrently: {'/'.join(parts)}"
@@ -965,25 +1016,32 @@ def _atomic_write_contained_with_stat(
                     raise ResearchPathError(
                         f"Cannot atomically create exclusive target {'/'.join(parts)}: {exc}"
                     ) from exc
-                # Unlink staging name BEFORE reading final post-publication ctime so link-count
-                # drop is already reflected in written_stat; if staging unlink fails, roll back
-                # the just-linked leaf (only if it still points to our exact staging inode) and
-                # fail closed so neither a hidden hardlink nor an unpublished leaf is left behind.
-                try:
-                    os.unlink(tmp_name, dir_fd=dir_fd)
+                if renamed_excl:
                     tmp_name = None
-                except FileNotFoundError:
-                    tmp_name = None
-                except OSError as exc:
+                else:
                     try:
-                        cur_leaf_st = os.lstat(leaf, dir_fd=dir_fd)
-                        if (cur_leaf_st.st_dev, cur_leaf_st.st_ino) == (fst.st_dev, fst.st_ino):
-                            os.unlink(leaf, dir_fd=dir_fd)
-                    except OSError:
-                        pass
-                    raise ResearchPathError(
-                        f"Unable to remove temporary staging hardlink for {'/'.join(parts)}: {exc}"
-                    ) from exc
+                        os.link(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    except FileExistsError as exc:
+                        raise ResearchConflictError(
+                            f"Destination file was created concurrently: {'/'.join(parts)}"
+                        ) from exc
+                    except OSError as exc:
+                        raise ResearchPathError(
+                            f"Cannot atomically create exclusive target {'/'.join(parts)}: {exc}"
+                        ) from exc
+                    # Never unlink `leaf` by name once published (racy against concurrent replace).
+                    # Remove staging name BEFORE reading final post-publication ctime; if removal
+                    # fails, raise ResearchStagingCleanupError so callers fail closed without
+                    # swallowing the error or committing an unvetted file.
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                        tmp_name = None
+                    except FileNotFoundError:
+                        tmp_name = None
+                    except OSError as exc:
+                        raise ResearchStagingCleanupError(
+                            f"Unable to remove temporary staging hardlink for {'/'.join(parts)}: {exc}"
+                        ) from exc
             else:
                 if expected_prior_stat is not None:
                     try:
@@ -1040,9 +1098,11 @@ def atomic_write_contained(
     """Atomically write ``data`` to a contained regular file below ``root`` via ``dir_fd`` + ``O_NOFOLLOW``.
 
     When ``exclusive=True``, atomically refuses to overwrite an existing destination via
-    kernel-atomic ``os.link`` (failing closed with ``ResearchPathError`` if hard links are
-    unsupported) and raises ``ResearchConflictError`` if the target already exists or was
-    created concurrently.
+    single-syscall exclusive rename (``renameatx_np`` ``RENAME_EXCL`` / ``renameat2``
+    ``RENAME_NOREPLACE``) with kernel-atomic ``os.link`` fallback (never unlinking the
+    published destination by name; failing closed with ``ResearchPathError`` /
+    ``ResearchStagingCleanupError`` on unsupported FS or staging cleanup errors) and raises
+    ``ResearchConflictError`` if the target already exists or was created concurrently.
     """
     target, _, _ = _atomic_write_contained_with_stat(root, rel_parts, data, exclusive=exclusive)
     return target
@@ -1398,6 +1458,57 @@ def _rollback_index_if_unchanged(
         os.close(dir_fd)
 
 
+_HOST_CLI_HOME_MARKERS: tuple[str, ...] = (
+    ".codex", ".grok", ".cursor", ".claude", ".gemini", ".omp",
+)
+_HOST_CLI_HOME_ENV_VARS: tuple[str, ...] = (
+    "CODEX_HOME",
+    "GROK_HOME",
+    "GROK_CONFIG_DIR",
+    "CURSOR_CONFIG_DIR",
+    "CURSOR_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_HOME",
+    "GEMINI_HOME",
+    "GEMINI_CLI_HOME",
+    "OMP_HOME",
+    "OMP_CONFIG_DIR",
+    "OMP_CODING_AGENT_DIR",
+)
+
+
+def _assert_not_host_cli_home(research_root: Path, environ: Mapping[str, str]) -> None:
+    """Reject any research root overlapping a host coding-CLI home or config directory."""
+    resolved_target = research_root.resolve(strict=False)
+    candidates: list[tuple[str, Path]] = []
+
+    raw_home = str(environ.get("HOME") or "").strip()
+    try:
+        user_home = Path(raw_home).expanduser().resolve(strict=False) if raw_home else Path.home().resolve(strict=False)
+    except (OSError, ValueError):
+        user_home = Path.home().resolve(strict=False)
+    for marker in _HOST_CLI_HOME_MARKERS:
+        candidates.append((f"~/{marker}", (user_home / marker).resolve(strict=False)))
+
+    for env_key in _HOST_CLI_HOME_ENV_VARS:
+        raw_val = str(environ.get(env_key) or "").strip()
+        if not raw_val or "\0" in raw_val:
+            continue
+        try:
+            cand = Path(raw_val).expanduser().resolve(strict=False)
+        except (OSError, ValueError):
+            continue
+        if cand == Path(cand.anchor) or cand == user_home:
+            continue
+        candidates.append((env_key, cand))
+
+    for label, cli_home in candidates:
+        if resolved_target == cli_home or resolved_target.is_relative_to(cli_home) or cli_home.is_relative_to(resolved_target):
+            raise ResearchPathError(
+                f"Research directory must not overlap host coding-CLI home ({label}={cli_home}): {resolved_target}"
+            )
+
+
 def resolve_research_root(
     repo_path: str | Path,
     *,
@@ -1621,6 +1732,7 @@ def resolve_research_root(
         effective_policy["warnings"] = warnings
 
     research_root = verify_contained_dir_nofollow(workspace_root, tuple(relative_dir.split("/")))
+    _assert_not_host_cli_home(research_root, environ)
     return ResearchRootResolution(
         workspace_root=workspace_root,
         canonical_repo_root=canonical_repo_root,
@@ -2439,6 +2551,20 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
         paragraph_lines.clear()
 
     # CommonMark line endings are strictly CRLF, LF, or CR — never split on U+2028/U+2029/etc.
+    # Strip optional CommonMark container prefixes (blockquotes and list item markers) when
+    # checking raw HTML block openers so list/blockquote-contained <pre> or multiline HTML
+    # comments never expose sentinel examples as top-level generated markers.
+    _container_prefix_re = re.compile(
+        r"^(?: {0,3}>[ \t]?| {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)*"
+    )
+    # CommonMark §4.6 Rule 1: ANY of </pre>, </script>, </style>, </textarea> terminates Type 1.
+    _html_type1_end_re = re.compile(r"</(?:pre|script|style|textarea)>", re.IGNORECASE)
+    _html_type1_open_re = re.compile(r"^ {0,3}<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.IGNORECASE)
+    _html_type2_end_re = re.compile(r"-->")
+    _html_type3_end_re = re.compile(r"\?>")
+    _html_type4_end_re = re.compile(r">")
+    _html_type5_end_re = re.compile(r"]]>")
+
     html_block_end_re: re.Pattern[str] | None = None
     for raw_line in (m.group(0) for m in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", existing) if m.group(0)):
         line = raw_line.rstrip("\r\n")
@@ -2473,23 +2599,48 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
                 fence_len = len(marker)
                 offset += len(raw_line)
                 continue
+        inner_line = _container_prefix_re.sub("", line)
+        inner_stripped = inner_line.strip(" \t\r\n")
         # CommonMark §4.6 HTML block Type 1 (<pre>, <script>, <style>, <textarea>)
-        html1_match = re.match(r"^ {0,3}<(pre|script|style|textarea)(?:[ \t>]|$)", line, re.IGNORECASE)
-        if html1_match:
+        if _html_type1_open_re.match(inner_line):
             _flush_paragraph()
-            end_re = re.compile(rf"</{html1_match.group(1)}>", re.IGNORECASE)
-            if not end_re.search(line):
-                html_block_end_re = end_re
+            if not _html_type1_end_re.search(inner_line):
+                html_block_end_re = _html_type1_end_re
             offset += len(raw_line)
             continue
-        # CommonMark §4.6 HTML block Type 2 multi-line HTML comment (excluding our exact sentinels)
+        # CommonMark §4.6 HTML block Type 2 multi-line HTML comment (excluding top-level sentinels)
         if (
-            re.match(r"^ {0,3}<!--", line)
-            and stripped not in (INDEX_START_MARKER, INDEX_END_MARKER)
-            and "-->" not in line[line.index("<!--") + 4 :]
+            re.match(r"^ {0,3}<!--", inner_line)
+            and not (line == inner_line and stripped in (INDEX_START_MARKER, INDEX_END_MARKER))
+            and "-->" not in inner_line[inner_line.index("<!--") + 4 :]
         ):
             _flush_paragraph()
-            html_block_end_re = re.compile(r"-->")
+            html_block_end_re = _html_type2_end_re
+            offset += len(raw_line)
+            continue
+        # CommonMark §4.6 HTML block Types 3 (<?), 4 (<![A-Z]), 5 (<![CDATA[)
+        if re.match(r"^ {0,3}<\?", inner_line):
+            _flush_paragraph()
+            if not _html_type3_end_re.search(inner_line):
+                html_block_end_re = _html_type3_end_re
+            offset += len(raw_line)
+            continue
+        if re.match(r"^ {0,3}<!\[CDATA\[", inner_line):
+            _flush_paragraph()
+            if not _html_type5_end_re.search(inner_line):
+                html_block_end_re = _html_type5_end_re
+            offset += len(raw_line)
+            continue
+        if re.match(r"^ {0,3}<![A-Z]", inner_line):
+            _flush_paragraph()
+            if not _html_type4_end_re.search(inner_line):
+                html_block_end_re = _html_type4_end_re
+            offset += len(raw_line)
+            continue
+        # Container-prefixed single-line sentinel (e.g. `- <!-- hflow-research-index:start -->`)
+        # is never a valid top-level generated marker; skip single-line container HTML comments.
+        if line != inner_line and inner_stripped.startswith("<!--") and inner_stripped.endswith("-->"):
+            _flush_paragraph()
             offset += len(raw_line)
             continue
         if not stripped:
@@ -5732,6 +5883,7 @@ __all__ = [
     "ResearchConfigError",
     "ResearchNotFoundError",
     "ResearchPathError",
+    "ResearchStagingCleanupError",
     "ResearchConflictError",
     "ResearchPrivacyError",
     "ResearchRootResolution",
