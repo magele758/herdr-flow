@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from hflow import cli, prune, research, v1_driver, worktree_gc
+from hflow import cli, prune, repo_rules, research, selftest, v1_driver, worktree_gc
 from hflow.contracts import (
     CloseoutPolicy,
     EXIT_CONFLICT,
@@ -141,6 +141,39 @@ class ResearchRootTests(ResearchTestCase):
                     self.assertEqual(result.effective_policy["max_context_topics"], 3)
                     self.assertEqual(result.effective_policy["max_context_chars"], 640)
 
+    def test_spec_values_equal_to_pack_defaults_still_override_env_and_repo(self):
+        self.write(self.home / "rules/project-rule/rule.json", json.dumps({
+            "match": {"repo_names": [self.repo.name]},
+            "research": {
+                "root_dir": "notes/shared", "inject_directive": False,
+                "inject_context": False, "max_context_topics": 3,
+            },
+        }))
+        self.write(self.repo / research.RESEARCH_CONFIG_REL, json.dumps({
+            "inject_directive": True, "inject_context": True, "max_context_topics": 8,
+        }))
+        env = {"HFLOW_RESEARCH_DIR": "notes/env"}
+        inherited_spec = ExecutionSpec.from_dict({"repoPath": str(self.repo)})
+        explicit_spec = ExecutionSpec.from_dict({
+            "repoPath": str(self.repo),
+            "research": {"rootDir": "notes/shared", "injectDirective": False, "injectContext": False},
+        })
+
+        for spec, expected_explicit, source, root, inject in (
+            (inherited_spec, set(), "env", "notes/env", True),
+            (explicit_spec, {"root_dir", "inject_directive", "inject_context"}, "spec", "notes/shared", False),
+        ):
+            with self.subTest(source=source):
+                enriched, packs = repo_rules.enrich_execution_spec(spec, home=self.home)
+                self.assertEqual([pack.pack_id for pack in packs], ["project-rule"])
+                stored = ExecutionSpec.from_dict(enriched.to_dict())
+                self.assertEqual(stored.research.explicit_fields(), expected_explicit)
+                resolution = research.resolve_research_root(self.repo, spec_policy=stored, home=self.home, env=env)
+                self.assertEqual((resolution.source, resolution.relative_dir), (source, root))
+                self.assertIs(resolution.effective_policy["inject_directive"], inject)
+                self.assertIs(resolution.effective_policy["inject_context"], inject)
+                self.assertEqual(resolution.effective_policy["max_context_topics"], 8)
+
     def test_linked_worktree_config_and_writes_use_workspace_root(self):
         worktree = self.add_worktree()
         for root, directory in ((self.repo, "notes/main"), (worktree, "notes/worker")):
@@ -260,6 +293,35 @@ class ResearchFrontmatterTests(ResearchTestCase):
         self.assertIn("(./2027-01-01-zulu/SUMMARY.md)", synced)
         self.assertFalse(research.sync_index(self.repo)["changed"])
         self.assertEqual(index.read_text(encoding="utf-8"), synced)
+
+    def test_malformed_index_sentinels_fail_closed_without_changing_prose(self):
+        start, end = research.INDEX_START_MARKER, research.INDEX_END_MARKER
+        cases = {
+            "unmatched start": [start],
+            "unmatched end": [end],
+            "reversed": [end, start],
+            "duplicate start": [start, start, end],
+            "duplicate end": [start, end, end],
+        }
+        root = self.repo / "docs/research"
+        index = self.write(root / "INDEX.md", "")
+        source = self.write(self.root / "report.md", "Clean research evidence.\n")
+        error = "Malformed research index sentinel markers"
+        for name, markers in cases.items():
+            with self.subTest(markers=name):
+                prose = "\n\n".join(["# Maintainer conventions", *markers, "Read the team handbook."])
+                original = (prose + "\n").encode("utf-8")
+                index.write_bytes(original)
+                with self.assertRaisesRegex(research.ResearchError, error):
+                    research.sync_index(self.repo)
+                self.assertEqual(index.read_bytes(), original)
+                with self.assertRaisesRegex(research.ResearchError, error):
+                    research.promote_research(
+                        self.repo, topic_ref="sample", create_topic=True,
+                        date="2027-01-01", from_paths=[source],
+                    )
+                self.assertEqual(index.read_bytes(), original)
+                self.assertEqual(list(root.iterdir()), [index])
 
 
 class ResearchCliTests(ResearchTestCase):
@@ -408,6 +470,42 @@ class ResearchCliTests(ResearchTestCase):
                                     str(dot_env), "--repo", str(self.repo))
         self.assertEqual(code, EXIT_INVALID_INPUT, stderr)
         self.assertIn("sensitive file", stderr)
+
+    def test_promote_privacy_blocks_prospective_metadata_before_any_writes(self):
+        private_path = "/".join(("", "home", "worker", "private", "draft.md"))
+        reference = f"Reference {private_path}"
+        source = self.write(self.root / "report.md", "Clean research evidence.\n")
+        generated = {"SUMMARY.md", "INDEX.md"}
+        cases = (
+            ("title", {"title": reference}, None, "", {"metadata:title", *generated}),
+            ("summary", {}, {"summary": reference}, "", {"metadata:summary", *generated}),
+            ("tags", {}, {"tags": [private_path]}, "", {"metadata:tags", "SUMMARY.md"}),
+            ("summary-body", {}, {}, reference, {"SUMMARY.md"}),
+            ("index-run", {}, {"run_ids": [reference]}, "", generated),
+        )
+        for name, options, metadata, body, labels in cases:
+            with self.subTest(field=name):
+                directory = f"notes/{name}"
+                root = self.repo / directory
+                topic = root / "2027-01-01-sample"
+                index = self.write(root / "INDEX.md", "# Hand-written index\n")
+                existing = {index: index.read_bytes()}
+                if metadata is not None:
+                    frontmatter = {"title": "A clean title", "summary": "A clean summary", **metadata}
+                    summary = self.write(topic / "SUMMARY.md", research.render_frontmatter(frontmatter) + body + "\n")
+                    existing[summary] = summary.read_bytes()
+                with patch.object(research, "atomic_write_contained", wraps=research.atomic_write_contained) as write:
+                    with self.assertRaisesRegex(research.ResearchPrivacyError, "unsafe metadata") as blocked:
+                        research.promote_research(
+                            self.repo, topic_ref="sample", create_topic=metadata is None,
+                            date="2027-01-01", from_paths=[source], cli_research_dir=directory,
+                            privacy_check="block", **options,
+                        )
+                write.assert_not_called()
+                self.assertEqual({item["source"] for item in blocked.exception.violations}, labels)
+                self.assertEqual({path: path.read_bytes() for path in root.rglob("*.md")}, existing)
+                self.assertFalse((topic / source.name).exists())
+                self.assertEqual(topic.exists(), metadata is not None)
 
     def test_promote_from_worktree_includes_dirty_tracked_untracked_and_opt_in_ignored(self):
         tracked = "docs/research/2027-01-01-origin/tracked.md"
@@ -642,6 +740,112 @@ class ResearchBriefingTests(ResearchLifecycleFixture):
         self.assertIn(research.WORKER_RESEARCH_PERSISTENCE_HEADER, executor._prompt(disabled_task))
         self.assertNotIn(section, self.prepare(orchestrator, role="qa_fix").description)
         self.assertNotIn(section, self.prepare(orchestrator, runner="mock").description)
+
+    def test_briefing_context_excludes_body_excerpts_and_redacts_metadata(self):
+        root = self.repo / "docs/research"
+        metadata_path = "/".join(("", "Users", "worker", "private", "metadata.md"))
+        summary_path = "/".join(("", "home", "worker", "private", "summary.md"))
+        document_path = "\\".join(("C:", "Users", "worker", "private", "document.md"))
+        metadata_token, body_token = "dummy-" + "a" * 24, "dummy-" + "b" * 24
+        self.write(root / "2027-01-01-metadata/SUMMARY.md", research.render_frontmatter({
+            "title": f"Reference {metadata_path}",
+            "summary": f"Analysis used Bearer {metadata_token}",
+        }))
+        self.write(root / "2027-01-01-legacy/SUMMARY.md", (
+            f"# Summary body heading\n\nSummary body excerpt {summary_path} Bearer {body_token}\n"
+        ))
+        self.write(root / "2027-01-01-document/report.md", (
+            f"# Report body heading\n\nReport body excerpt {document_path} Bearer {body_token}\n"
+        ))
+
+        context = research.format_briefing_research_context(self.repo, max_topics=3, max_chars=1200)
+        self.assertIn("Reference <HOME>/<PATH>", context)
+        self.assertIn("Analysis used Bearer <REDACTED_SECRET>", context)
+        for slug in ("metadata", "legacy", "document"):
+            self.assertIn(f"`2027-01-01-{slug}`", context)
+        for private_text in (metadata_path, summary_path, document_path, metadata_token, body_token):
+            self.assertNotIn(private_text, context)
+        for excerpt in ("Summary body heading", "Summary body excerpt", "Report body heading", "Report body excerpt"):
+            self.assertNotIn(excerpt, context)
+        self.assertEqual(selftest.assert_privacy_clean(context, strict=True, allow_test_placeholders=False), [])
+
+    def test_briefing_context_omits_fields_that_fail_privacy_after_redaction(self):
+        summary = self.repo / "docs/research/2027-01-01-fixture/SUMMARY.md"
+        email = "worker@" + "fixture.invalid"
+        private_path = "/".join(("", "Users", "worker", "private", "metadata.md"))
+        self.write(summary, research.render_frontmatter({
+            "title": f"Contact {email}", "summary": f"Reference {private_path}",
+        }))
+
+        with patch.object(selftest, "redact_incident_text", side_effect=lambda text: text):
+            context = research.format_briefing_research_context(self.repo)
+
+        self.assertIn("`2027-01-01-fixture`", context)
+        self.assertNotIn("Contact", context)
+        self.assertNotIn("Reference", context)
+        self.assertEqual(selftest.assert_privacy_clean(context, strict=True, allow_test_placeholders=False), [])
+
+
+class ResearchSalvageTests(ResearchLifecycleFixture):
+    def test_incomplete_salvage_reports_skips_and_publish_errors(self):
+        run_id, attempt_id, branch = "run-salvage", "att-salvage", "hf-salvage"
+        self.record_run(run_id)
+        worktree = self.create_worktree(branch)
+        self.register_attempt(run_id, attempt_id, worktree, branch)
+        first = "docs/research/2027-01-01-findings/alpha.md"
+        second = "docs/research/2027-01-01-findings/beta.md"
+        first_path = self.write(worktree / first, "First finding.\n")
+        second_path = self.write(worktree / second, "Second finding.\n")
+        memory = SharedMemory(self.ledger)
+        arguments = dict(
+            ledger=self.ledger, memory=memory, run_id=run_id, task_id=self.spec.task_id,
+            attempt_id=attempt_id, base_sha=self.base,
+        )
+
+        with patch.object(memory, "publish_artifact", side_effect=OSError("fixture publish failure")):
+            failed = research.salvage_worktree_research(worktree, **arguments)
+        self.assertIs(failed["complete"], False)
+        self.assertIs(failed["salvaged"], False)
+        self.assertEqual((failed["count"], failed["files"], failed["manifest_id"]), (0, [], ""))
+        self.assertEqual(failed["skipped"], [first, second])
+        self.assertEqual(failed["errors"], ["publish_artifact failed: fixture publish failure"])
+        self.assertEqual(self.ledger.list_manifests(run_id), [])
+
+        with patch.object(research, "MAX_PROMOTE_FILES", 1):
+            partial = research.salvage_worktree_research(worktree, **arguments)
+        self.assertIs(partial["complete"], False)
+        self.assertIs(partial["salvaged"], True)
+        self.assertEqual((partial["count"], partial["files"], partial["skipped"]), (1, [first], [second]))
+        self.assertEqual(partial["errors"], [f"{second}: exceeds max salvage file count (1)"])
+        uri, = partial["uris"]
+        self.assertEqual(Path(uri).read_bytes(), first_path.read_bytes())
+        self.assertEqual(second_path.read_text(encoding="utf-8"), "Second finding.\n")
+        event, = self.ledger.list_events(run_id, event_types=["research.salvaged"])
+        self.assertIs(event.payload["complete"], False)
+        self.assertEqual(event.payload["skipped"], [second])
+
+    def test_executor_salvage_publishes_ignored_research_from_spec_root(self):
+        run_id, attempt_id, branch = "run-spec-salvage", "att-spec", "hf-spec-salvage"
+        self.spec.research = ResearchPolicy.from_dict({"rootDir": "notes/spec-research"})
+        self.spec.run_id = run_id
+        self.record_run(run_id)
+        worktree = self.create_worktree(branch)
+        self.register_attempt(run_id, attempt_id, worktree, branch)
+        topic = "2027-01-01-findings"
+        owned = f"notes/spec-research/{topic}/draft.ignored.md"
+        self.write(worktree / owned, "Research stored under the spec root.\n")
+        self.write(worktree / f"docs/research/{topic}/default.ignored.md", "Different research root.\n")
+        self.assertEqual(self.git("status", "--porcelain", cwd=worktree), "")
+
+        executor = HerdrFleetWorkerExecutor(self.spec, ledger=self.ledger)
+        result = executor._salvage_worktree_research(str(worktree))
+
+        self.assertIs(result["complete"], True)
+        self.assertEqual((result["files"], result["skipped"], result["errors"]), ([owned], [], []))
+        artifact, = result["uris"]
+        self.assertEqual(Path(artifact).read_text(encoding="utf-8"), "Research stored under the spec root.\n")
+        event, = self.ledger.list_events(run_id, event_types=["research.salvaged"])
+        self.assertEqual(event.payload["research_dir"], "notes/spec-research")
 
 
 class ResearchCloseoutTests(ResearchLifecycleFixture):
