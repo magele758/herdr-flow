@@ -1521,12 +1521,15 @@ def _sync_research_index(
             note(f"Research index skipped: unable to enumerate tracked files under {research_dir}/")
             return None
         allowed_files: set[str] = set()
+        tracked_index_rel = ""
         for raw_p in ls_proc.stdout.split("\0"):
             if not raw_p:
                 continue
             rest = _strip_alias_prefix(raw_p)
             if rest is not None:
                 allowed_files.add(prefix + rest)
+                if not tracked_index_rel and rest.casefold() == research.INDEX_FILENAME.casefold():
+                    tracked_index_rel = raw_p
         for path, xy in dirty.items():
             rest = _strip_alias_prefix(path)
             if rest is None:
@@ -1545,10 +1548,12 @@ def _sync_research_index(
         for warning in synced.get("warnings") or []:
             note(f"Research index: {warning}")
         if synced.get("ok") is True and synced.get("updated") is True:
+            index_leaf = research.INDEX_FILENAME
             if written_meta is not None:
                 written_meta.setdefault("written_stat", synced.get("written_stat"))
                 written_meta.setdefault("written_sha256", synced.get("written_sha256") or "")
-            return ondisk_prefix + "INDEX.md"
+                index_leaf = str(written_meta.get("index_name") or research.INDEX_FILENAME)
+            return tracked_index_rel or (ondisk_prefix + index_leaf)
     except Exception as exc:
         note(f"Research index: {exc}")
     return None
@@ -1871,6 +1876,7 @@ def run_closeout(
                         written_sha256=str(written_meta.get("written_sha256") or ""),
                         had_before=bool(written_meta.get("had_before", False)),
                         prior_bytes=written_meta.get("prior_bytes"),
+                        index_name=str(written_meta.get("index_name") or research.INDEX_FILENAME),
                     )
 
                 # Re-evaluate all required repository rule stages with the generated INDEX.md on disk

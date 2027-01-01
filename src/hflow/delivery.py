@@ -2576,6 +2576,7 @@ class DeliveryEngine:
                         written_sha256=str(written_meta.get("written_sha256") or ""),
                         had_before=bool(written_meta.get("had_before", False)),
                         prior_bytes=written_meta.get("prior_bytes"),
+                        index_name=str(written_meta.get("index_name") or research.INDEX_FILENAME),
                     )
 
                 repo_target = Path(result.repo_path or work)

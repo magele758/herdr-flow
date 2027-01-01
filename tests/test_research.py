@@ -3182,15 +3182,20 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         self.assertFalse(rb_same)
         self.assertEqual(idx_path.read_bytes(), flipped)
 
-        # (b) Atomic os.replace onto INDEX.md DURING the final digest os.read (both restore & unlink branches)
+        # (b) Atomic os.replace onto INDEX.md DURING the FINAL digest os.read (both restore & unlink branches)
+        # Note: had_before=True hashes from a REAL existing prior file before sync_index, and
+        # had_before=False injects during the 2nd (final) hash right before os.unlink.
         for had_before_flag in (True, False):
             if idx_path.exists():
                 idx_path.unlink()
+            if had_before_flag:
+                idx_path.write_bytes(b"# Real Existing Prior Notes\n")
             snap_r: dict[str, Any] = {}
             research.sync_index(self.repo, snapshot_out=snap_r)
+            self.assertEqual(snap_r["had_before"], had_before_flag)
             real_read = os.read
             replaced_during_hash = {"count": 0}
-            target_read_call = 2 if had_before_flag else 1
+            target_read_call = 2  # Production hashes twice in BOTH restore and unlink branches
 
             def atomic_replace_during_read(fd, n):
                 data = real_read(fd, n)
@@ -3198,7 +3203,7 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                     replaced_during_hash["count"] += 1
                     if replaced_during_hash["count"] == target_read_call:
                         tmp_new = idx_path.with_name(".atomic-newer-index")
-                        tmp_new.write_bytes(b"# Atomic Concurrent Save During Hash\n")
+                        tmp_new.write_bytes(b"# Atomic Concurrent Save During Final Hash\n")
                         os.replace(tmp_new, idx_path)
                 return data
 
@@ -3206,11 +3211,11 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                 rb_res = research._rollback_index_if_unchanged(
                     self.repo, "docs/research",
                     written_stat=snap_r["written_stat"], written_sha256=snap_r["written_sha256"],
-                    had_before=had_before_flag,
-                    prior_bytes=b"# Old Prior\n" if had_before_flag else None,
+                    had_before=snap_r["had_before"],
+                    prior_bytes=snap_r["prior_bytes"],
                 )
             self.assertFalse(rb_res, f"had_before={had_before_flag}")
-            self.assertEqual(idx_path.read_bytes(), b"# Atomic Concurrent Save During Hash\n")
+            self.assertEqual(idx_path.read_bytes(), b"# Atomic Concurrent Save During Final Hash\n")
 
         # P0 #2: Editor saves INDEX.md right before sync_index reads it -> rule denial rolls back to
         # the editor's save instead of stale pre-sync bytes or deleting INDEX.md.
@@ -3382,3 +3387,252 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         with self.assertRaises(research.ResearchPathError):
             research.resolve_research_root(self.repo, home=self.home, strict_config=True)
         cfg_file.unlink(missing_ok=True)
+
+    def test_vrd_c3ff_all_nine_defects(self):
+        import time
+        from hflow import delivery, prune as hflow_prune, qa_closeout
+
+        # P0 #1: In-place save AFTER final os.read returns old bytes (preserving size AND mtime via
+        # os.utime) is caught via st_ctime_ns in BOTH restore (had_before=True) and unlink (had_before=False).
+        self.write(
+            self.repo / "docs/research/2027-01-01-ctime/SUMMARY.md",
+            "---\ntopic_id: 2027-01-01-ctime\ntitle: Ctime Study\ndate: 2027-01-01\nstatus: active\n---\n# C\n",
+        )
+        idx_path = self.repo / "docs/research/INDEX.md"
+        for had_before_flag in (True, False):
+            if idx_path.exists():
+                idx_path.unlink()
+            if had_before_flag:
+                idx_path.write_bytes(b"# Existing Prior Header\n")
+            snap: dict[str, Any] = {}
+            research.sync_index(self.repo, snapshot_out=snap)
+            self.assertEqual(len(snap["written_stat"]), 5)
+            gen_bytes = idx_path.read_bytes()
+            gen_st = idx_path.stat()
+            mutated = (b"Z" if gen_bytes[:1] != b"Z" else b"Q") + gen_bytes[1:]
+            self.assertEqual(len(mutated), len(gen_bytes))
+            real_read = os.read
+            seen_reads = {"n": 0}
+
+            def inplace_after_final_read(fd, n):
+                data = real_read(fd, n)
+                if data:
+                    seen_reads["n"] += 1
+                    if seen_reads["n"] == 2:
+                        time.sleep(0.002)
+                        with idx_path.open("r+b") as h:
+                            h.seek(0)
+                            h.write(mutated)
+                        os.utime(idx_path, ns=(gen_st.st_atime_ns, gen_st.st_mtime_ns))
+                return data
+
+            with patch.object(os, "read", side_effect=inplace_after_final_read):
+                rb = research._rollback_index_if_unchanged(
+                    self.repo, "docs/research",
+                    written_stat=snap["written_stat"], written_sha256=snap["written_sha256"],
+                    had_before=snap["had_before"], prior_bytes=snap["prior_bytes"],
+                    index_name=snap["index_name"],
+                )
+            self.assertFalse(rb, f"had_before={had_before_flag}")
+            self.assertEqual(idx_path.read_bytes(), mutated)
+
+        # P0 #2: Same-size, same-mtime in-place save between sync_index read and os.replace triggers
+        # conflict retry via st_ctime_ns so the new notes are preserved AND recorded in snapshot_out.
+        base_header = b"# Notes AAAA\n"
+        edited_header = b"# Notes BBBB\n"
+        self.assertEqual(len(base_header), len(edited_header))
+        idx_path.write_bytes(base_header)
+        base_st = idx_path.stat()
+        real_atomic = research._atomic_write_contained_with_stat
+        injected = {"done": False}
+        calls = {"n": 0}
+
+        def edit_before_first_replace(*args, **kwargs):
+            calls["n"] += 1
+            if not injected["done"]:
+                injected["done"] = True
+                time.sleep(0.002)
+                with idx_path.open("r+b") as h:
+                    h.seek(0)
+                    h.write(edited_header)
+                os.utime(idx_path, ns=(base_st.st_atime_ns, base_st.st_mtime_ns))
+            return real_atomic(*args, **kwargs)
+
+        snap_retry: dict[str, Any] = {}
+        with patch.object(research, "_atomic_write_contained_with_stat", side_effect=edit_before_first_replace):
+            research.sync_index(self.repo, snapshot_out=snap_retry)
+        self.assertGreaterEqual(calls["n"], 2)
+        self.assertEqual(snap_retry["prior_bytes"], edited_header)
+        self.assertIn(b"# Notes BBBB", idx_path.read_bytes())
+
+        # P0 #3: Legacy non-UTF-8 (Latin-1) handwritten bytes outside sentinels round-trip verbatim.
+        latin1_prefix = b"# Caf\xe9 Notes\n\n"
+        idx_path.write_bytes(
+            latin1_prefix
+            + research.INDEX_START_MARKER.encode("ascii")
+            + b"\nold\n"
+            + research.INDEX_END_MARKER.encode("ascii")
+            + b"\nFooter \xfc\n"
+        )
+        research.sync_index(self.repo)
+        rebuilt_bytes = idx_path.read_bytes()
+        self.assertIn(b"Caf\xe9 Notes", rebuilt_bytes)
+        self.assertIn(b"Footer \xfc", rebuilt_bytes)
+        self.assertNotIn("\ufffd".encode("utf-8"), rebuilt_bytes)
+
+        # P0 #4: prune._destination_matches_sha rejects an in-place same-size/same-mtime edit during hashing.
+        promo_file = self.write(self.repo / "docs/research/2027-01-01-ctime/note.md", "Original payload 1234\n")
+        orig_payload = promo_file.read_bytes()
+        orig_sha = hashlib.sha256(orig_payload).hexdigest()
+        promo_st = promo_file.stat()
+        tampered = b"Tampered payload 5678\n"
+        self.assertEqual(len(tampered), len(orig_payload))
+        real_open_contained = research.open_regular_contained_nofollow
+        open_calls = {"n": 0}
+
+        def tamper_before_live_check(root_arg, parts_arg, **kwargs):
+            open_calls["n"] += 1
+            if open_calls["n"] == 2:
+                time.sleep(0.002)
+                with promo_file.open("r+b") as h:
+                    h.seek(0)
+                    h.write(tampered)
+                os.utime(promo_file, ns=(promo_st.st_atime_ns, promo_st.st_mtime_ns))
+            return real_open_contained(root_arg, parts_arg, **kwargs)
+
+        with patch.object(research, "open_regular_contained_nofollow", side_effect=tamper_before_live_check):
+            self.assertFalse(
+                hflow_prune._matches_promoted_destination(
+                    str(self.repo), "docs/research/2027-01-01-ctime/note.md", orig_sha,
+                )
+            )
+
+        # P1 #5: Markdown-significant indentation change in handwritten root INDEX.md is preserved;
+        # an index generated from an empty file is NOT misclassified as handwritten.
+        wt_indent = self._branch_worktree("hf-indent-root")
+        idx_indent = wt_indent / "docs/research/INDEX.md"
+        idx_indent.parent.mkdir(parents=True, exist_ok=True)
+        idx_indent.write_text("", encoding="utf-8")
+        research.sync_index(wt_indent)
+        self.assertFalse(research.root_index_has_custom_content(wt_indent, "docs/research/INDEX.md", "docs/research"))
+        # Commit a paragraph baseline, then indent it by 4 spaces (Markdown code block).
+        base_para = "plain_code_line()\n\n" + idx_indent.read_text(encoding="utf-8")
+        idx_indent.write_text(base_para, encoding="utf-8")
+        self.git("add", "-f", "docs/research/INDEX.md", cwd=wt_indent)
+        self.git("commit", "-qm", "Baseline paragraph", cwd=wt_indent)
+        indent_base_sha = self.git("rev-parse", "HEAD", cwd=wt_indent)
+        idx_indent.write_text("    " + base_para, encoding="utf-8")
+        self.assertTrue(
+            research.root_index_has_custom_content(
+                wt_indent, "docs/research/INDEX.md", "docs/research", base_sha=indent_base_sha,
+            )
+        )
+
+        # P1 #7: audit_run_research reports handwritten root INDEX.md in secondary_worktrees AND
+        # QA primary cleanup salvages/preserves it.
+        run_aud = self.record_run("run-aud-root-notes")["run_id"]
+        self.ledger.register_attempt(
+            run_aud, "task-aud-notes", "att-aud-notes", runner="codex",
+            work_dir=str(wt_indent), branch="hf-indent-root", status="completed",
+        )
+        aud_report = research.audit_run_research(
+            self.repo, ledger=self.ledger, run_id=run_aud, base_sha=indent_base_sha,
+        )
+        self.assertTrue(aud_report["has_activity"])
+        self.assertEqual(len(aud_report["secondary_worktrees"]), 1)
+        self.assertEqual(aud_report["secondary_worktrees"][0]["files"], ["docs/research/INDEX.md"])
+
+        # QA primary worktree preservation when ledger/run_id absent and ignored handwritten root
+        # INDEX.md exists (stays uncommitted across commit -> _ensure_primary_worktree_salvaged must preserve worktree).
+        wt_qa_prim = self._branch_worktree("hf-qa-prim-root-notes")
+        self.write(wt_qa_prim / ".gitignore", "docs/research/INDEX.md\n")
+        self.git("add", ".gitignore", cwd=wt_qa_prim)
+        self.git("commit", "-qm", "Ignore root INDEX.md", cwd=wt_qa_prim)
+        prim_idx = wt_qa_prim / "docs/research/INDEX.md"
+        prim_idx.parent.mkdir(parents=True, exist_ok=True)
+        prim_idx.write_text("", encoding="utf-8")
+        research.sync_index(wt_qa_prim)
+        prim_idx.write_text(prim_idx.read_text(encoding="utf-8") + "\nCustom Primary Note\n", encoding="utf-8")
+        prim_spec = ExecutionSpec(
+            self.spec.task_id, self.spec.project, str(self.repo), "QA primary notes", "Keep custom notes",
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=True),
+            target_branch="main",
+        )
+        prim_res = run_closeout(
+            prim_spec, repo_path=str(self.repo), work_dir=str(wt_qa_prim),
+            work_branch="hf-qa-prim-root-notes", target_branch="main", apply=True,
+            run_id="", ledger=None,
+        )
+        self.assertTrue(prim_res.ok)
+        self.assertTrue(wt_qa_prim.exists())
+        self.assertIn("unsalvaged research file", prim_res.summary)
+
+        # P1 #6: Tracked lowercase docs/research/index.md on APFS is refreshed and committed by BOTH
+        # qa_closeout.run_closeout AND delivery.DeliveryEngine._commit_worktree.
+        wt_lc = self._branch_worktree("hf-lowercase-index")
+        self.write(
+            wt_lc / "docs/research/index.md",
+            "# Lowercase Tracked Index\n\n"
+            + research.INDEX_START_MARKER + "\nold\n" + research.INDEX_END_MARKER + "\n",
+        )
+        self.git("add", "-f", "docs/research/index.md", cwd=wt_lc)
+        self.git("commit", "-qm", "Track lowercase index.md", cwd=wt_lc)
+        self.write(
+            wt_lc / "docs/research/2027-01-01-lcstudy/SUMMARY.md",
+            "---\ntopic_id: 2027-01-01-lcstudy\ntitle: Lowercase Study\ndate: 2027-01-01\nstatus: active\n---\n# LC\n",
+        )
+        self.git("add", "-f", "docs/research/2027-01-01-lcstudy/SUMMARY.md", cwd=wt_lc)
+        self.git("commit", "-qm", "Add lcstudy topic", cwd=wt_lc)
+        lc_spec = ExecutionSpec(
+            self.spec.task_id, self.spec.project, str(self.repo), "Lowercase index refresh", "Commit index.md",
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=False),
+            target_branch="main",
+        )
+        lc_res = run_closeout(
+            lc_spec, repo_path=str(self.repo), work_dir=str(wt_lc),
+            work_branch="hf-lowercase-index", target_branch="main", apply=True,
+            run_id=self.record_run("run-lc-index")["run_id"], ledger=self.ledger,
+        )
+        self.assertTrue(lc_res.ok, lc_res.summary)
+        committed_lc = self.git("show", f"{lc_res.commit_sha}:docs/research/index.md", cwd=wt_lc)
+        self.assertIn("2027-01-01-lcstudy", committed_lc)
+        self.assertEqual(self.git("status", "--porcelain", cwd=wt_lc), "")
+
+        wt_dlv_lc = self._branch_worktree("hf-dlv-lowercase-index")
+        self.write(
+            wt_dlv_lc / "docs/research/2027-01-02-dlvlc/SUMMARY.md",
+            "---\ntopic_id: 2027-01-02-dlvlc\ntitle: Delivery Lowercase\ndate: 2027-01-02\nstatus: active\n---\n# DLC\n",
+        )
+        self.git("add", "-f", "docs/research/2027-01-02-dlvlc/SUMMARY.md", cwd=wt_dlv_lc)
+        self.git("commit", "-qm", "Add dlvlc topic", cwd=wt_dlv_lc)
+        dlv_lc_run = self.record_run("run-dlv-lc")["run_id"]
+        dlv_lc_spec = ExecutionSpec(
+            self.spec.task_id, self.spec.project, str(self.repo), "Delivery LC index", "Commit index.md",
+            target_branch="main",
+        )
+        dlv_lc_engine = delivery.DeliveryEngine(ledger=self.ledger)
+        dlv_lc_result = delivery.DeliveryResult(
+            delivery_id="dlv-lc-idx", run_id=dlv_lc_run, repo_path=str(self.repo),
+            branch="hf-dlv-lowercase-index", target_branch="main",
+            target="local_commit", autonomy="judge",
+        )
+        ok_dlv_lc, err_dlv_lc = dlv_lc_engine._commit_worktree(dlv_lc_spec, str(wt_dlv_lc), dlv_lc_result)
+        self.assertTrue(ok_dlv_lc, err_dlv_lc)
+        committed_dlv_lc = self.git("show", f"{dlv_lc_result.commit_sha}:docs/research/index.md", cwd=wt_dlv_lc)
+        self.assertIn("2027-01-02-dlvlc", committed_dlv_lc)
+        self.assertEqual(self.git("status", "--porcelain", cwd=wt_dlv_lc), "")
+
+        # P2 #8: Valid machine-level topic_slug is preserved when --research-dir overrides invalid default_dir.
+        cfg_file = self.home / "config.json"
+        cfg_file.write_text(
+            json.dumps({"research": {"default_dir": "C:/notes", "topic_slug": "machine-topic"}}),
+            encoding="utf-8",
+        )
+        try:
+            ov = research.resolve_research_root(
+                self.repo, cli_research_dir="docs/studies", home=self.home, strict_config=True,
+            )
+            self.assertEqual(ov.relative_dir, "docs/studies")
+            self.assertEqual(ov.effective_policy["topic_slug"], "machine-topic")
+        finally:
+            cfg_file.unlink(missing_ok=True)

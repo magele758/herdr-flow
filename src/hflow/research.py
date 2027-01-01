@@ -863,12 +863,14 @@ def _atomic_write_contained_with_stat(
     data: bytes | str,
     *,
     exclusive: bool = False,
-    expected_prior_stat: tuple[int, int, int, int] | None = None,
-) -> tuple[Path, tuple[int, int, int, int], str]:
-    """Atomically write ``data`` and return ``(target, (st_dev, st_ino, st_size, st_mtime_ns), sha256)``.
+    expected_prior_stat: tuple[int, int, int, int, int] | None = None,
+) -> tuple[Path, tuple[int, int, int, int, int], str]:
+    """Atomically write ``data`` and return ``(target, (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns), sha256)``.
 
-    Captures the written file's ``fstat`` tuple on the open staging descriptor BEFORE
-    publication so callers never race with concurrent saves when fingerprinting the result.
+    Captures ``(st_dev, st_ino, st_size, st_mtime_ns)`` on the open staging descriptor BEFORE
+    publication and records the post-publication ``st_ctime_ns`` on ``dir_fd`` only when all four
+    pre-publication fields still match, so callers never mistake an intervening or in-place
+    concurrent save for the generated file.
     When ``exclusive=True``, atomically refuses to overwrite an existing destination via
     kernel-atomic ``os.link`` (failing closed with ``ResearchPathError`` if unsupported)
     and raises ``ResearchConflictError`` if the target already exists or was created concurrently.
@@ -886,7 +888,7 @@ def _atomic_write_contained_with_stat(
         raise ResearchPathError(f"Target escapes root {root_resolved}: {target}")
 
     dir_fd = _open_dir_chain_nofollow(root_resolved, parent_parts)
-    written_stat: tuple[int, int, int, int] = (0, 0, 0, 0)
+    written_stat: tuple[int, int, int, int, int] = (0, 0, 0, 0, -1)
     try:
         def _assert_leaf_safe() -> None:
             try:
@@ -930,7 +932,7 @@ def _atomic_write_contained_with_stat(
                 os.fchmod(tmp_fd, 0o644)
                 os.fsync(tmp_fd)
                 fst = os.fstat(tmp_fd)
-                written_stat = (fst.st_dev, fst.st_ino, fst.st_size, fst.st_mtime_ns)
+                pre_pub_quad = (fst.st_dev, fst.st_ino, fst.st_size, fst.st_mtime_ns)
             finally:
                 os.close(tmp_fd)
                 tmp_fd = None
@@ -949,6 +951,13 @@ def _atomic_write_contained_with_stat(
                     raise ResearchPathError(
                         f"Cannot atomically create exclusive target {'/'.join(parts)}: {exc}"
                     ) from exc
+                # Unlink staging name BEFORE reading final post-publication ctime so link-count
+                # drop is already reflected in written_stat.
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+                tmp_name = None
             else:
                 if expected_prior_stat is not None:
                     try:
@@ -959,12 +968,28 @@ def _atomic_write_contained_with_stat(
                         ) from exc
                     except OSError as exc:
                         raise ResearchPathError(f"Cannot stat target {'/'.join(parts)}: {exc}") from exc
-                    if (cur_st.st_dev, cur_st.st_ino, cur_st.st_size, cur_st.st_mtime_ns) != expected_prior_stat:
+                    if (
+                        cur_st.st_dev,
+                        cur_st.st_ino,
+                        cur_st.st_size,
+                        cur_st.st_mtime_ns,
+                        cur_st.st_ctime_ns,
+                    ) != expected_prior_stat:
                         raise ResearchConflictError(
                             f"Destination file changed concurrently before replace: {'/'.join(parts)}"
                         )
                 os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 tmp_name = None
+
+            # Record post-publication ctime only if the published entry still matches our staging inode.
+            try:
+                pub_st = os.lstat(leaf, dir_fd=dir_fd)
+                if (pub_st.st_dev, pub_st.st_ino, pub_st.st_size, pub_st.st_mtime_ns) == pre_pub_quad:
+                    written_stat = (*pre_pub_quad, pub_st.st_ctime_ns)
+                else:
+                    written_stat = (*pre_pub_quad, -1)
+            except OSError:
+                written_stat = (*pre_pub_quad, -1)
         finally:
             if tmp_fd is not None:
                 os.close(tmp_fd)
@@ -1147,21 +1172,6 @@ def _apply_policy_layer(
     strict_slug: bool = False,
 ) -> str:
     """Merge non-empty policy fields from one config layer; return validated root_dir or ''."""
-    found_dir = ""
-    for dir_key in ("root_dir", "default_dir", "research_dir", "rootDir", "defaultDir", "researchDir"):
-        if dir_key not in raw:
-            continue
-        raw_dir = raw.get(dir_key)
-        if raw_dir is None:
-            continue
-        if not isinstance(raw_dir, str):
-            if strict_paths:
-                raise ResearchPathError(f"Research {dir_key} must be a string, got {type(raw_dir).__name__}")
-            continue
-        if raw_dir.strip():
-            found_dir = validate_relative_research_dir(raw_dir)
-            break
-
     for key, alt in (
         ("inject_directive", "injectDirective"),
         ("inject_context", "injectContext"),
@@ -1199,6 +1209,21 @@ def _apply_policy_layer(
                 raise ResearchConfigError(f"Invalid research.topic_slug {raw_slug!r}: {exc}") from exc
             policy["topic_slug"] = ""
 
+    found_dir = ""
+    for dir_key in ("root_dir", "default_dir", "research_dir", "rootDir", "defaultDir", "researchDir"):
+        if dir_key not in raw:
+            continue
+        raw_dir = raw.get(dir_key)
+        if raw_dir is None:
+            continue
+        if not isinstance(raw_dir, str):
+            if strict_paths:
+                raise ResearchPathError(f"Research {dir_key} must be a string, got {type(raw_dir).__name__}")
+            continue
+        if raw_dir.strip():
+            found_dir = validate_relative_research_dir(raw_dir)
+            break
+
     return found_dir
 
 
@@ -1225,19 +1250,26 @@ def _rollback_index_if_unchanged(
     workspace_root: Path | str,
     research_dir: str,
     *,
-    written_stat: tuple[int, int, int, int] | None,
+    written_stat: tuple[int, int, int, int, int] | tuple[int, int, int, int] | None,
     written_sha256: str,
     had_before: bool,
     prior_bytes: bytes | None,
+    index_name: str = INDEX_FILENAME,
 ) -> bool:
     """Roll back a generated ``INDEX.md`` via ``O_NOFOLLOW`` ``dir_fd`` only if unchanged since write.
 
-    Verifies all four stat fields ``(st_dev, st_ino, st_size, st_mtime_ns)`` AND full SHA-256
-    digest (including a final re-read & stat check immediately before ``os.replace``/``os.unlink``)
-    so neither a concurrent atomic replacement nor a concurrent in-place overwrite nor a symlinked
-    parent directory redirect can lose user data.
+    Verifies all five stat fields ``(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)`` AND full
+    SHA-256 digest (including a final re-read & stat/ctime check on both open fd and live pathname
+    immediately before ``os.replace``/``os.unlink``) so neither a concurrent atomic replacement nor
+    a concurrent in-place overwrite (even preserving size and mtime) nor a symlinked parent redirect
+    can lose user data.
     """
     if written_stat is None or not written_sha256:
+        return False
+    if len(written_stat) == 5 and written_stat[4] < 0:
+        return False
+    leaf_name = str(index_name or INDEX_FILENAME)
+    if "/" in leaf_name or "\\" in leaf_name or leaf_name in ("", ".", "..") or "\0" in leaf_name:
         return False
     root_resolved = Path(workspace_root).expanduser().resolve()
     parent_parts = tuple(research_dir.strip("/").split("/"))
@@ -1247,18 +1279,24 @@ def _rollback_index_if_unchanged(
         return False
     try:
         try:
-            cur_fd = os.open(INDEX_FILENAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+            cur_fd = os.open(leaf_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
         except OSError:
             return False
         try:
+            def _stat_key(st: os.stat_result) -> tuple[int, ...]:
+                if len(written_stat) == 5:
+                    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
             def _matches_written() -> bool:
                 cur_st = os.fstat(cur_fd)
                 if not stat.S_ISREG(cur_st.st_mode):
                     return False
-                if (cur_st.st_dev, cur_st.st_ino, cur_st.st_size, cur_st.st_mtime_ns) != written_stat:
+                if _stat_key(cur_st) != written_stat:
                     return False
-                now_st = os.lstat(INDEX_FILENAME, dir_fd=dir_fd)
-                if (now_st.st_dev, now_st.st_ino, now_st.st_size, now_st.st_mtime_ns) != written_stat:
+                start_ctime = cur_st.st_ctime_ns
+                now_st = os.lstat(leaf_name, dir_fd=dir_fd)
+                if _stat_key(now_st) != written_stat or now_st.st_ctime_ns != start_ctime:
                     return False
                 os.lseek(cur_fd, 0, os.SEEK_SET)
                 digest = hashlib.sha256()
@@ -1270,20 +1308,10 @@ def _rollback_index_if_unchanged(
                 if digest.hexdigest() != written_sha256:
                     return False
                 after_fd_st = os.fstat(cur_fd)
-                if (
-                    after_fd_st.st_dev,
-                    after_fd_st.st_ino,
-                    after_fd_st.st_size,
-                    after_fd_st.st_mtime_ns,
-                ) != written_stat:
+                if _stat_key(after_fd_st) != written_stat or after_fd_st.st_ctime_ns != start_ctime:
                     return False
-                after_name_st = os.lstat(INDEX_FILENAME, dir_fd=dir_fd)
-                return (
-                    after_name_st.st_dev,
-                    after_name_st.st_ino,
-                    after_name_st.st_size,
-                    after_name_st.st_mtime_ns,
-                ) == written_stat
+                after_name_st = os.lstat(leaf_name, dir_fd=dir_fd)
+                return _stat_key(after_name_st) == written_stat and after_name_st.st_ctime_ns == start_ctime
 
             if not _matches_written():
                 return False
@@ -1314,10 +1342,10 @@ def _rollback_index_if_unchanged(
                     finally:
                         os.close(tmp_fd)
                         tmp_fd = None
-                    # Final stat + full content recheck immediately before atomic replace.
+                    # Final stat/ctime + full content recheck immediately before atomic replace.
                     if not _matches_written():
                         return False
-                    os.replace(tmp_name, INDEX_FILENAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    os.replace(tmp_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                     tmp_name = None
                     return True
                 finally:
@@ -1331,7 +1359,7 @@ def _rollback_index_if_unchanged(
             else:
                 if not _matches_written():
                     return False
-                os.unlink(INDEX_FILENAME, dir_fd=dir_fd)
+                os.unlink(leaf_name, dir_fd=dir_fd)
                 return True
         except OSError:
             return False
@@ -1952,18 +1980,28 @@ _DEFAULT_INDEX_HEADER = (
 )
 
 
+def _normalize_outer_region(region: str) -> str:
+    """Strip only leading/trailing blank lines while preserving Markdown-significant indentation."""
+    lines = region.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines)
+
+
 def _extract_index_custom_outer(text: str) -> str:
     """Return normalized handwritten content outside the generated sentinel block, or '' if purely boilerplate."""
     try:
         span = _validate_index_sentinels(text)
     except ResearchError:
-        return text.strip()
+        return _normalize_outer_region(text)
     if span is None:
-        return text.strip()
+        return _normalize_outer_region(text)
     start_idx, end_idx = span
-    before = text[:start_idx].strip()
-    after = text[end_idx + len(INDEX_END_MARKER) :].strip()
-    if before == _DEFAULT_INDEX_HEADER and not after:
+    before = _normalize_outer_region(text[:start_idx])
+    after = _normalize_outer_region(text[end_idx + len(INDEX_END_MARKER) :])
+    if before in ("", _DEFAULT_INDEX_HEADER) and not after:
         return ""
     return f"{before}\n---\n{after}"
 
@@ -1988,7 +2026,7 @@ def root_index_has_custom_content(
         return False
     except (ResearchPathError, OSError):
         return True
-    wt_outer = _extract_index_custom_outer(raw.decode("utf-8", errors="replace"))
+    wt_outer = _extract_index_custom_outer(raw.decode("utf-8", errors="surrogateescape"))
     if not wt_outer:
         return False
     eff_base = str(base_sha or "").strip()
@@ -2502,6 +2540,27 @@ def _lstat_contained_exists(root_resolved: Path, parts: tuple[str, ...]) -> tupl
         os.close(dir_fd)
 
 
+def _resolve_existing_index_leaf(workspace_root: Path, research_parts: tuple[str, ...]) -> str:
+    """Return existing on-disk root index filename casing (e.g. ``index.md`` on APFS) or ``INDEX.md``."""
+    try:
+        dir_fd = _open_dir_chain_nofollow(workspace_root, research_parts)
+    except (FileNotFoundError, ResearchPathError, OSError):
+        return INDEX_FILENAME
+    try:
+        entries = os.listdir(dir_fd)
+    except OSError:
+        return INDEX_FILENAME
+    finally:
+        os.close(dir_fd)
+    if INDEX_FILENAME in entries:
+        return INDEX_FILENAME
+    target_cf = INDEX_FILENAME.casefold()
+    for name in sorted(entries):
+        if name.casefold() == target_cf:
+            return name
+    return INDEX_FILENAME
+
+
 def sync_index(
     repo_path: str | Path,
     *,
@@ -2528,11 +2587,12 @@ def sync_index(
     )
     topics, base_warnings = _scan_topics(resolution, path_filter=path_filter)
     research_parts = tuple(resolution.relative_dir.split("/"))
-    index_parts = (*research_parts, INDEX_FILENAME)
-    index_rel = f"{resolution.relative_dir}/{INDEX_FILENAME}"
+    index_leaf = _resolve_existing_index_leaf(resolution.workspace_root, research_parts)
+    index_parts = (*research_parts, index_leaf)
+    index_rel = f"{resolution.relative_dir}/{index_leaf}"
     block = _render_index_block(topics)
 
-    def _read_existing_index() -> tuple[bool, bytes | None, tuple[int, int, int, int] | None, str | None]:
+    def _read_existing_index() -> tuple[bool, bytes | None, tuple[int, int, int, int, int] | None, str | None]:
         try:
             fd, info = open_regular_contained_nofollow(resolution.workspace_root, index_parts)
         except FileNotFoundError:
@@ -2540,6 +2600,7 @@ def sync_index(
         try:
             if info.st_size > MAX_RESEARCH_FILE_BYTES:
                 raise ResearchPathError(f"Index file exceeds size cap: {index_rel}")
+            before_st = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
             chunks: list[bytes] = []
             total = 0
             while True:
@@ -2550,17 +2611,28 @@ def sync_index(
                 if total > MAX_RESEARCH_FILE_BYTES:
                     raise ResearchPathError(f"Index file exceeded size cap while reading: {index_rel}")
                 chunks.append(chunk)
+            after_info = os.fstat(fd)
+            after_st = (
+                after_info.st_dev,
+                after_info.st_ino,
+                after_info.st_size,
+                after_info.st_mtime_ns,
+                after_info.st_ctime_ns,
+            )
+            if after_st != before_st:
+                raise ResearchConflictError(f"Index file changed concurrently while reading: {index_rel}")
             raw_bytes = b"".join(chunks)
-            prior_st = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-            return True, raw_bytes, prior_st, raw_bytes.decode("utf-8", errors="replace")
+            # Use surrogateescape so non-UTF-8 handwritten bytes outside sentinels round-trip verbatim.
+            return True, raw_bytes, before_st, raw_bytes.decode("utf-8", errors="surrogateescape")
         finally:
             os.close(fd)
 
     if check_only or dry_run:
         warnings = list(base_warnings)
-        _, _, _, existing = _read_existing_index()
+        _, prior_bytes, _, existing = _read_existing_index()
         rendered = _splice_index_document(existing, block, warnings)
-        changed = existing != rendered
+        rendered_bytes = rendered.encode("utf-8", errors="surrogateescape")
+        changed = prior_bytes != rendered_bytes
         if check_only:
             return {
                 "ok": not changed,
@@ -2597,21 +2669,30 @@ def sync_index(
     updated = False
     changed = False
     event_id = ""
-    written_stat: tuple[int, int, int, int] | None = None
+    written_stat: tuple[int, int, int, int, int] | None = None
     written_sha256 = ""
     warnings = list(base_warnings)
     for attempt_no in range(3):
         warnings = list(base_warnings)
-        had_before, prior_bytes, prior_stat, existing = _read_existing_index()
+        index_leaf = _resolve_existing_index_leaf(resolution.workspace_root, research_parts)
+        index_parts = (*research_parts, index_leaf)
+        index_rel = f"{resolution.relative_dir}/{index_leaf}"
+        try:
+            had_before, prior_bytes, prior_stat, existing = _read_existing_index()
+        except ResearchConflictError:
+            if attempt_no >= 2:
+                raise
+            continue
         rendered = _splice_index_document(existing, block, warnings)
-        changed = existing != rendered
+        rendered_bytes = rendered.encode("utf-8", errors="surrogateescape")
+        changed = prior_bytes != rendered_bytes
         if not changed:
             break
         try:
             _, written_stat, written_sha256 = _atomic_write_contained_with_stat(
                 resolution.workspace_root,
                 index_parts,
-                rendered,
+                rendered_bytes,
                 exclusive=not had_before,
                 expected_prior_stat=prior_stat if had_before else None,
             )
@@ -2625,6 +2706,7 @@ def sync_index(
             snapshot_out["prior_bytes"] = prior_bytes
             snapshot_out["written_stat"] = written_stat
             snapshot_out["written_sha256"] = written_sha256
+            snapshot_out["index_name"] = index_leaf
         if emit_event:
             event_id = _emit_research_event(
                 ledger,

@@ -247,8 +247,18 @@ def _matches_promoted_destination(repo_root: str, dest_rel: str, expected_sha: s
                 digest.update(chunk)
             if digest.hexdigest() != expected_sha:
                 return False
-            # Re-verify the live path after hashing so a concurrent atomic replace
-            # during hashing cannot authorize deleting the last surviving copy.
+            # Re-verify both the open fd and live path (including ctime) after hashing so neither
+            # a concurrent atomic replace nor an in-place edit preserving size/mtime can authorize
+            # deleting the last surviving copy.
+            st_after_open = os.fstat(stream.fileno())
+            if (
+                st_after_open.st_dev != st_open.st_dev
+                or st_after_open.st_ino != st_open.st_ino
+                or st_after_open.st_size != st_open.st_size
+                or st_after_open.st_mtime_ns != st_open.st_mtime_ns
+                or st_after_open.st_ctime_ns != st_open.st_ctime_ns
+            ):
+                return False
             try:
                 live_fd, st_live = research_mod.open_regular_contained_nofollow(repo_resolved, tuple(parts))
             except Exception:
@@ -259,6 +269,7 @@ def _matches_promoted_destination(repo_root: str, dest_rel: str, expected_sha: s
                     or st_live.st_ino != st_open.st_ino
                     or st_live.st_size != st_open.st_size
                     or st_live.st_mtime_ns != st_open.st_mtime_ns
+                    or st_live.st_ctime_ns != st_open.st_ctime_ns
                 ):
                     return False
             finally:
