@@ -1697,32 +1697,32 @@ def _render_index_block(topics: Sequence[TopicRecord]) -> str:
     return "\n".join(lines)
 
 
-def _strip_inline_code_spans(line: str) -> str:
-    """Remove Markdown inline backtick code spans so documentation examples aren't misread as markers."""
-    out: list[str] = []
+def _inline_code_span_ranges(text: str) -> list[tuple[int, int]]:
+    """Return CommonMark inline backtick code-span ``[start, end)`` ranges within a paragraph."""
+    ranges: list[tuple[int, int]] = []
     i = 0
-    n = len(line)
+    n = len(text)
     while i < n:
-        if line[i] == "`":
+        if text[i] == "`":
             j = i
-            while j < n and line[j] == "`":
+            while j < n and text[j] == "`":
                 j += 1
-            ticks = line[i:j]
-            close = line.find(ticks, j)
+            ticks = text[i:j]
+            close = text.find(ticks, j)
             while close != -1:
                 end_close = close + len(ticks)
-                if (close == j or line[close - 1] != "`") and (end_close == n or line[end_close] != "`"):
+                if (close == j or text[close - 1] != "`") and (end_close == n or text[end_close] != "`"):
                     break
-                close = line.find(ticks, end_close)
+                close = text.find(ticks, end_close)
             if close != -1:
-                i = close + len(ticks)
+                end_span = close + len(ticks)
+                ranges.append((i, end_span))
+                i = end_span
                 continue
-            out.append(ticks)
             i = j
         else:
-            out.append(line[i])
             i += 1
-    return "".join(out)
+    return ranges
 
 
 def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
@@ -1732,6 +1732,42 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
     fence_char = ""
     fence_len = 0
     offset = 0
+    paragraph_lines: list[tuple[int, str, str]] = []  # (line_offset, raw_line, stripped_line)
+
+    def _flush_paragraph() -> None:
+        if not paragraph_lines:
+            return
+        para_start = paragraph_lines[0][0]
+        para_text = "".join(raw for _, raw, _ in paragraph_lines)
+        code_ranges = _inline_code_span_ranges(para_text)
+        for line_off, raw_line, line in paragraph_lines:
+            rel_start = line_off - para_start
+            rel_end = rel_start + len(line)
+            # Extract non-code portions of this line
+            non_code_parts: list[str] = []
+            cursor = rel_start
+            any_code_on_line = False
+            for c_start, c_end in code_ranges:
+                if c_end <= rel_start:
+                    continue
+                if c_start >= rel_end:
+                    break
+                any_code_on_line = True
+                if c_start > cursor:
+                    non_code_parts.append(para_text[cursor:c_start])
+                cursor = max(cursor, min(c_end, rel_end))
+            if cursor < rel_end:
+                non_code_parts.append(para_text[cursor:rel_end])
+            outside_code = "".join(non_code_parts)
+            stripped = line.strip()
+            if not any_code_on_line and stripped == INDEX_START_MARKER:
+                starts.append(line_off + line.index(INDEX_START_MARKER))
+            elif not any_code_on_line and stripped == INDEX_END_MARKER:
+                ends.append(line_off + line.index(INDEX_END_MARKER))
+            elif INDEX_START_MARKER in outside_code or INDEX_END_MARKER in outside_code:
+                raise ResearchError("Malformed research index sentinel markers in INDEX.md")
+        paragraph_lines.clear()
+
     for raw_line in existing.splitlines(keepends=True):
         line = raw_line.rstrip("\r\n")
         stripped = line.strip()
@@ -1746,20 +1782,21 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
             marker = open_match.group(1)
             rest = line[open_match.end():]
             if marker[0] != "`" or "`" not in rest:
+                _flush_paragraph()
                 fence_char = marker[0]
                 fence_len = len(marker)
                 offset += len(raw_line)
                 continue
-        if stripped == INDEX_START_MARKER:
-            starts.append(offset + line.index(INDEX_START_MARKER))
-        elif stripped == INDEX_END_MARKER:
-            ends.append(offset + line.index(INDEX_END_MARKER))
-        else:
-            outside_code = _strip_inline_code_spans(line)
-            if INDEX_START_MARKER in outside_code or INDEX_END_MARKER in outside_code:
-                raise ResearchError("Malformed research index sentinel markers in INDEX.md")
+        if not stripped:
+            _flush_paragraph()
+            offset += len(raw_line)
+            continue
+        paragraph_lines.append((offset, raw_line, line))
         offset += len(raw_line)
 
+    _flush_paragraph()
+    if fence_char:
+        raise ResearchError("Malformed research index sentinel markers in INDEX.md")
     if not starts and not ends:
         return None
     if len(starts) != 1 or len(ends) != 1 or ends[0] < starts[0] + len(INDEX_START_MARKER):
@@ -2391,6 +2428,8 @@ def _walk_dir_fd_nofollow(
                 finally:
                     os.close(sub_fd)
             elif stat.S_ISREG(st.st_mode):
+                if strip_research_dir and is_root_index_rel(rel_posix, strip_research_dir):
+                    continue
                 if len(candidates) >= MAX_PROMOTE_FILES:
                     raise ResearchPathError(
                         f"Promotion exceeds maximum file count ({MAX_PROMOTE_FILES})"
@@ -2593,6 +2632,8 @@ def _collect_from_worktree(
         for raw_rel in worktree_paths:
             parts = _validate_topic_subpath(raw_rel, allow_nested=True, forbid_summary=False)
             rel_posix = "/".join(parts)
+            if is_root_index_rel(rel_posix, research_dir):
+                raise ResearchPathError(f"Refusing to promote generated root index: {rel_posix}")
             if _is_sensitive_source_path(rel_posix):
                 raise ResearchPathError(f"Refusing to promote sensitive worktree path: {rel_posix}")
             try:
@@ -2656,7 +2697,7 @@ def _collect_from_worktree(
                         continue
                     code = entry[:2]
                     rel = entry[3:].replace("\\", "/").lstrip("/")
-                    if rel.startswith(".hflow/"):
+                    if rel.startswith(".hflow/") or is_root_index_rel(rel, research_dir):
                         continue
                     if rel.endswith("/"):
                         if code == "!!" and include_ignored:
@@ -2665,7 +2706,11 @@ def _collect_from_worktree(
                                 try:
                                     for sub in _walk_contained_rel_files_nofollow(wt, dir_parts, skip_hidden=False):
                                         full_sub = f"{'/'.join(dir_parts)}/{sub}"
-                                        if full_sub.lower().endswith(".md") and full_sub not in seen:
+                                        if (
+                                            full_sub.lower().endswith(".md")
+                                            and not is_root_index_rel(full_sub, research_dir)
+                                            and full_sub not in seen
+                                        ):
                                             seen.add(full_sub)
                                             rel_targets.append(full_sub)
                                 except ResearchPathError:
@@ -3153,6 +3198,9 @@ def promote_research(
                 for prev_idx in active_by_dest.get(dest_key, ()):
                     planned_writes[prev_idx].status = "superseded"
                     planned_writes[prev_idx].superseded = True
+                if dest_key in existing_disk_cf:
+                    # Reuse the existing on-disk casing so overwrite replaces one file on case-sensitive FS too.
+                    dest_rel = existing_disk_cf[dest_key]
                 active_by_dest[dest_key] = [idx]
                 status = "would_overwrite" if dry_run else "overwritten"
             else:
@@ -3280,17 +3328,42 @@ def promote_research(
     ) or "active"
     if prosp_status not in VALID_TOPIC_STATUSES:
         prosp_status = "active"
-    prosp_title = _clean_single_line(
-        (_scalar_str(updated_fm.get("title")) if (has_sum or topic_created) else "") or topic_title_str,
-        max_len=160,
-    )
+    prosp_fm_title = _scalar_str(updated_fm.get("title")) if (has_sum or topic_created) else ""
     prosp_fm_summary = _scalar_str(updated_fm.get("summary")) if (has_sum or topic_created) else ""
-    if prosp_fm_summary:
-        prosp_summary = _clean_single_line(prosp_fm_summary)
-    elif has_sum or topic_created:
-        _, prosp_summary = _extract_markdown_heading_and_excerpt(summary_body)
-    else:
-        prosp_summary = existing_topic.summary if existing_topic else ""
+    prosp_derived_title, prosp_derived_summary = (
+        _extract_markdown_heading_and_excerpt(summary_body)
+        if (has_sum or topic_created) and summary_body
+        else ("", "")
+    )
+    if not prosp_derived_title:
+        first_md = next((d for d in prospective_docs if d.lower().endswith(".md")), "")
+        if first_md:
+            planned_first = next(
+                (p for p in reversed(planned_writes) if not p.superseded and p.dest_rel == first_md),
+                None,
+            )
+            raw_md = ""
+            if planned_first is not None:
+                raw_md = planned_first.cand.data.decode("utf-8", errors="replace")
+            else:
+                try:
+                    raw_md = read_regular_contained(
+                        resolution.workspace_root, (*topic_parts, *first_md.split("/")),
+                        max_bytes=256 * 1024,
+                    ).decode("utf-8", errors="replace")
+                except (FileNotFoundError, ResearchPathError):
+                    raw_md = ""
+            if raw_md:
+                md_fm, md_body = parse_frontmatter(raw_md)
+                prosp_derived_title = _clean_single_line(_scalar_str(md_fm.get("title")), max_len=160)
+                if not prosp_derived_title:
+                    prosp_derived_title, fallback_sum = _extract_markdown_heading_and_excerpt(md_body)
+                    if not prosp_derived_summary:
+                        prosp_derived_summary = fallback_sum
+    if not prosp_derived_title:
+        prosp_derived_title = topic_slug.replace("-", " ").replace("_", " ").title()
+    prosp_title = _clean_single_line(prosp_fm_title or prosp_derived_title or topic_title_str, max_len=160)
+    prosp_summary = _clean_single_line(prosp_fm_summary) if prosp_fm_summary else prosp_derived_summary
     prosp_tags = _dedup_str_list(
         updated_fm.get("tags") if (has_sum or topic_created) else (existing_topic.tags if existing_topic else ()),
         lowercase=True,
@@ -3542,26 +3615,17 @@ def _classify_research_write_scope(
         memory_mod = None
 
     def _covers_full_research_root(pattern: str) -> bool:
-        if pattern in ("*", "**") or pattern == target or pattern in (f"{target}/*", f"{target}/**"):
+        if pattern in ("*", "**") or pattern == target or pattern == f"{target}/**":
             return True
         if target.startswith(f"{pattern}/") and not any(ch in pattern for ch in "*?["):
             return True
         if pattern.endswith("/**"):
             prefix = pattern[:-3].rstrip("/")
-            if not prefix or prefix == target or target.startswith(f"{prefix}/"):
+            if not prefix or (
+                not any(ch in prefix for ch in "*?[")
+                and (prefix == target or target.startswith(f"{prefix}/"))
+            ):
                 return True
-        if memory_mod is not None:
-            try:
-                sample_nested = f"{target}/2027-01-01-sample/nested/report.md"
-                sample_alt = f"{target}/2027-01-02-other/SUMMARY.md"
-                sample_root = f"{target}/SUMMARY.md"
-                return (
-                    bool(memory_mod.path_matches_scope(sample_nested, [pattern]))
-                    and bool(memory_mod.path_matches_scope(sample_alt, [pattern]))
-                    and bool(memory_mod.path_matches_scope(sample_root, [pattern]))
-                )
-            except Exception:
-                pass
         return False
 
     def _overlaps_target(pattern: str) -> bool:

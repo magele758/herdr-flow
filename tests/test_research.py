@@ -1057,8 +1057,28 @@ class ResearchRetentionTests(ResearchLifecycleFixture):
         entries = self.old_artifact(run, ["report", "research_salvage"])
         promoted = entries["report"]
         pending = entries["research_salvage"]
+
+        # Digest-only promotion record without a live destination must fail closed (still protected)
         self.ledger.append_event(
             run_id, "research.promoted", "coordinator", payload={"sha256s": [promoted.sha256]},
+        )
+        blocked_preview = prune.run_prune(self.prune_policy(), ledger=self.ledger)
+        self.assertTrue(blocked_preview.ok, blocked_preview.errors)
+        self.assertEqual(blocked_preview.items, [])
+        self.assertEqual(blocked_preview.to_dict()["unpromoted_research"][0]["count"], 2)
+
+        # Backing the promoted digest with a real on-disk file in repo authorizes reclamation
+        dest_rel = "docs/research/2027-01-01-advisory/assets/report.png"
+        dest_path = self.repo / dest_rel
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        dest_path.write_bytes(Path(promoted.uri).read_bytes())
+        self.ledger.append_event(
+            run_id, "research.promoted", "coordinator",
+            payload={
+                "repo_root": str(self.repo),
+                "promoted_files": [dest_rel],
+                "sha256s": [promoted.sha256],
+            },
         )
         preview = prune.run_prune(self.prune_policy(), ledger=self.ledger)
         self.assertTrue(preview.ok, preview.errors)
@@ -1316,3 +1336,103 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         self.assertEqual(mocked_closeout.call_args.kwargs.get("allowed_paths"), ["src/only.py"])
         self.assertIs(mocked_closeout.call_args.kwargs.get("ledger"), self.ledger)
         self.assertEqual(mocked_closeout.call_args.kwargs.get("base_sha"), self.base)
+
+    def test_promote_block_mode_checks_first_doc_excerpt_fallback_on_summaryless_topic(self):
+        private_sample = "/" + "Users" + "/bob/secret-trace.log"
+        # Existing summary-less topic whose first markdown document has a private path excerpt
+        self.write(
+            self.repo / "docs/research/2027-01-01-nosum/01-notes.md",
+            f"Observed sensitive path {private_sample} during trace.\n",
+        )
+        clean_src = self.write(self.root / "02-clean.md", "# Clean Addendum\n\nSafe content.\n")
+        with patch.object(research, "atomic_write_contained", wraps=research.atomic_write_contained) as write:
+            with self.assertRaisesRegex(research.ResearchPrivacyError, "unsafe metadata"):
+                research.promote_research(
+                    self.repo, topic_ref="nosum", from_paths=[clean_src], privacy_check="block",
+                )
+        write.assert_not_called()
+        self.assertFalse((self.repo / "docs/research/2027-01-01-nosum/02-clean.md").exists())
+
+    def test_worktree_promote_rejects_root_index_via_explicit_path_and_git_fallback(self):
+        wt = self._branch_worktree("hf-root-idx-only")
+        self.write(wt / "docs/research/INDEX.md", "# Generated Root Index\n")
+        # Explicit root INDEX.md path rejected
+        with self.assertRaisesRegex(research.ResearchPathError, "root index"):
+            research.promote_research(
+                self.repo, topic_ref="idx-guard", create_topic=True, date="2027-01-01",
+                from_worktree=wt, worktree_paths=["docs/research/INDEX.md"],
+            )
+        # Automatic fallback when root INDEX.md is the only modified .md ingests zero files
+        res = research.promote_research(
+            self.repo, topic_ref="idx-guard", create_topic=True, date="2027-01-01",
+            from_worktree=wt,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["items"], [])
+        self.assertFalse(res["topic_created"])
+        self.assertFalse((self.repo / "docs/research/2027-01-01-idx-guard").exists())
+
+        # Directory walk under worktree_paths=["docs/research"] skips root INDEX.md while keeping nested topic INDEX.md
+        self.write(wt / "docs/research/2027-01-01-topic/INDEX.md", "# Nested Topic Index\n")
+        walk_res = research.promote_research(
+            self.repo, topic_ref="idx-guard", create_topic=True, date="2027-01-01",
+            from_worktree=wt, worktree_paths=["docs/research"], dry_run=True,
+        )
+        self.assertEqual(
+            [item["dest"] for item in walk_res["items"]],
+            ["docs/research/2027-01-01-idx-guard/INDEX.md"],
+        )
+        self.assertEqual(
+            [Path(item["source"]).relative_to(wt.resolve()).as_posix() for item in walk_res["items"]],
+            ["docs/research/2027-01-01-topic/INDEX.md"],
+        )
+
+    def test_sentinel_handles_multiline_inline_code_span_and_unclosed_fence(self):
+        index_path = self.repo / "docs/research/INDEX.md"
+        multiline_code = (
+            "# Maintainer Guide\n\n"
+            f"See `example\n{research.INDEX_START_MARKER}\nkept example body\n{research.INDEX_END_MARKER}\nend` here.\n"
+        )
+        self.write(index_path, multiline_code)
+        research.init_topic(self.repo, slug="multiline-safe", date="2027-01-01", title="Multiline Safe")
+        updated = index_path.read_text(encoding="utf-8")
+        self.assertIn("kept example body", updated)
+        self.assertIn("multiline-safe", updated)
+
+        # Unclosed fenced code block must fail closed instead of appending duplicate blocks on repeat syncs
+        self.write(index_path, "# Broken Fence\n\n```markdown\nunclosed fence\n")
+        with self.assertRaisesRegex(research.ResearchError, "Malformed research index sentinel"):
+            research.sync_index(self.repo)
+
+    def test_worker_directive_does_not_overbroaden_restricted_globs(self):
+        for pattern in (
+            "docs/research/*",
+            "docs/research/**/SUMMARY.md",
+            "docs/research/**/[Sr]*",
+        ):
+            with self.subTest(pattern=pattern):
+                directive = research.build_worker_research_persistence_directive(
+                    research_dir="docs/research", runner="codex", allowed_paths=[pattern],
+                )
+                self.assertIn(f"`{pattern}`", directive)
+                self.assertNotIn("docs/research/<YYYY-MM-DD>-<slug>/", directive)
+
+    def test_closeout_preserves_primary_worktree_when_research_root_resolution_fails(self):
+        wt = self._branch_worktree("hf-bad-research-cfg")
+        self.write(wt / ".hflow/research.json", '{"rootDir": "/etc/passwd"}\n')
+        self.write(wt / "feature.txt", "ok\n")
+        self.git("add", "feature.txt", cwd=wt)
+        self.git("commit", "-qm", "Feature commit", cwd=wt)
+        closeout_spec = ExecutionSpec(
+            self.spec.task_id, self.spec.project, str(self.repo), "Bad cfg closeout", "Fail closed on bad root",
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=True),
+            target_branch="main",
+        )
+        res = run_closeout(
+            closeout_spec, repo_path=str(self.repo), work_dir=str(wt),
+            work_branch="hf-bad-research-cfg", target_branch="main", apply=True,
+        )
+        self.assertTrue(res.ok, res.summary)
+        self.assertFalse(res.cleaned_worktrees)
+        self.assertTrue(wt.is_dir())
+        self.assertIn("unable to resolve research root", res.summary)

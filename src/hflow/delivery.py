@@ -317,19 +317,25 @@ def _path_in_allowed(rel_path: str, allowed_paths: list[str]) -> bool:
     norm_path = _normalize_rel_posix(rel_path)
     if not norm_path:
         return True
-    p_obj = PurePosixPath(norm_path)
-    for raw_allowed in allowed_paths:
-        allowed = _normalize_rel_posix(raw_allowed)
-        if not allowed:
-            continue
-        if any(ch in allowed for ch in ("*", "?", "[")):
-            if fnmatchcase(norm_path, allowed):
+    if not allowed_paths:
+        return False
+    try:
+        from . import memory
+        return bool(memory.path_matches_scope(norm_path, allowed_paths))
+    except Exception:
+        p_obj = PurePosixPath(norm_path)
+        for raw_allowed in allowed_paths:
+            allowed = _normalize_rel_posix(raw_allowed)
+            if not allowed:
+                continue
+            if any(ch in allowed for ch in ("*", "?", "[")):
+                if fnmatchcase(norm_path, allowed):
+                    return True
+                continue
+            a_obj = PurePosixPath(allowed)
+            if p_obj == a_obj or p_obj.is_relative_to(a_obj):
                 return True
-            continue
-        a_obj = PurePosixPath(allowed)
-        if p_obj == a_obj or p_obj.is_relative_to(a_obj):
-            return True
-    return False
+        return False
 
 
 def _added_diff_lines(diff_text: str) -> list[str]:
@@ -2423,7 +2429,7 @@ class DeliveryEngine:
         if status_proc.returncode != 0:
             return False, (status_proc.stderr or status_proc.stdout or "git status failed").strip()
         dirty = qa_closeout._closeout_dirty_paths(status_proc.stdout)
-        research_dir, research_enabled = qa_closeout._research_root_and_policy(Path(work), spec)
+        research_dir, research_enabled, _ = qa_closeout._research_root_and_policy(Path(work), spec)
         index_path = f"{research_dir}/INDEX.md"
         index_protected = False
         outside: list[str] = []
@@ -2436,12 +2442,18 @@ class DeliveryEngine:
                 del dirty[path]
         if research_dir and research_enabled and not index_protected:
             target = result.target_branch or spec.target_branch
-            diff_base = target if target and target != result.branch else ""
+            head_sha = self._git_stdout(work, "rev-parse", "--verify", "HEAD")
+            target_sha = ""
+            if target:
+                target_sha = (
+                    self._git_stdout(work, "rev-parse", "--verify", f"refs/heads/{target}^{{commit}}")
+                    or self._git_stdout(work, "rev-parse", "--verify", f"{target}^{{commit}}")
+                )
+            diff_base = target_sha if (target_sha and target_sha != head_sha) else ""
             if not diff_base and self.ledger is not None and result.run_id:
                 try:
                     run_row = self.ledger.get_run(result.run_id)
                     cand_base = str((run_row or {}).get("base_sha") or "").strip() if isinstance(run_row, dict) else ""
-                    head_sha = self._git_stdout(work, "rev-parse", "--verify", "HEAD")
                     if cand_base and cand_base != head_sha:
                         if self._cmd(["git", "cat-file", "-e", f"{cand_base}^{{commit}}"], cwd=work, timeout=15).returncode == 0:
                             diff_base = cand_base
@@ -3251,24 +3263,40 @@ class DeliveryEngine:
                 ),
             )
             try:
-                plan_res = qa_closeout.run_closeout(
-                    plan_spec,
-                    repo_path=repo,
-                    work_dir=work,
-                    work_branch=work_branch,
-                    target_branch=effective_target_branch,
-                    run_cmd=self.run_cmd,
-                    emitter=self.emitter,
-                    apply=False,
-                    allowed_paths=spec.paths or None,
-                    expected_verified_sha=None,
-                    cleanup_terminals_fn=cleanup_terminals_fn,
-                    cleanup_ui_fn=cleanup_ui_fn,
-                    comms=comms,
-                    run_id=result.run_id,
-                    included_tasks=included_tasks,
-                    ui_gate=ui_gate,
-                )
+                plan_run_base = ""
+                if self.ledger is not None and result.run_id:
+                    try:
+                        run_row = self.ledger.get_run(result.run_id)
+                        if isinstance(run_row, dict):
+                            plan_run_base = str(run_row.get("base_sha") or "").strip()
+                    except Exception:
+                        plan_run_base = ""
+                plan_kwargs: dict[str, Any] = {
+                    "repo_path": repo,
+                    "work_dir": work,
+                    "work_branch": work_branch,
+                    "target_branch": effective_target_branch,
+                    "run_cmd": self.run_cmd,
+                    "emitter": self.emitter,
+                    "apply": False,
+                    "allowed_paths": spec.paths or None,
+                    "expected_verified_sha": None,
+                    "cleanup_terminals_fn": cleanup_terminals_fn,
+                    "cleanup_ui_fn": cleanup_ui_fn,
+                    "comms": comms,
+                    "run_id": result.run_id,
+                    "included_tasks": included_tasks,
+                    "ui_gate": ui_gate,
+                    "research_note": lambda text: _append_delivery_note(result, text),
+                    "ledger": self.ledger,
+                    "base_sha": plan_run_base,
+                }
+                plan_params = inspect.signature(qa_closeout.run_closeout).parameters
+                if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in plan_params.values()):
+                    for opt_key in ("ledger", "base_sha", "research_note"):
+                        if opt_key not in plan_params:
+                            plan_kwargs.pop(opt_key, None)
+                plan_res = qa_closeout.run_closeout(plan_spec, **plan_kwargs)
                 result.closeout = plan_res.to_dict()
                 plan_summary = plan_res.summary
             except Exception as exc:

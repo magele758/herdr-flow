@@ -1376,15 +1376,17 @@ def _allowed_research_path(rel_path: str, allowed_paths: list[str]) -> bool:
         return False
 
 
-def _research_root_and_policy(work: Path, spec: ExecutionSpec) -> tuple[str, bool]:
+def _research_root_and_policy(work: Path, spec: ExecutionSpec) -> tuple[str, bool, str]:
     try:
         resolution = research.resolve_research_root(
             work, spec_policy=getattr(spec, "research", None), strict_config=False,
         )
-    except Exception:
-        return "", False
-    return resolution.relative_dir.strip("/"), bool(
-        resolution.effective_policy.get("auto_index_on_closeout", True)
+    except Exception as exc:
+        return "", False, str(exc) or exc.__class__.__name__
+    return (
+        resolution.relative_dir.strip("/"),
+        bool(resolution.effective_policy.get("auto_index_on_closeout", True)),
+        "",
     )
 
 
@@ -1470,6 +1472,7 @@ def run_closeout(
     preserved_worktrees: set[Path] = set()
     salvaged_worktrees: set[Path] = set()
     research_dir = ""
+    research_root_err = ""
     emitter.emit("closeout_started", task_id=spec.task_id, policy=result.policy)
 
     def record_research_note(text: str) -> None:
@@ -1532,6 +1535,11 @@ def run_closeout(
             return False
         if work in salvaged_worktrees:
             return True
+        if research_root_err:
+            record_research_note(
+                f"Preserved primary worktree {work}: unable to resolve research root ({research_root_err})"
+            )
+            return False
         if not research_dir:
             return True
         try:
@@ -1664,7 +1672,7 @@ def run_closeout(
             "--untracked-files=all", "--ignore-submodules=none", cwd=work, strip=False,
         )
         dirty = _closeout_dirty_paths(status)
-        research_dir, auto_index = _research_root_and_policy(work, spec)
+        research_dir, auto_index, research_root_err = _research_root_and_policy(work, spec)
         normalized_allowed: list[str] | None = None
         if allowed_paths is not None:
             normalized_allowed = []

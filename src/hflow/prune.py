@@ -181,42 +181,39 @@ def _research_manifest_entries(
 
 
 _PromotionTarget = tuple[str, str, str]  # (repo_root, dest_rel, sha256)
-_PromotionTargets = dict[tuple[str, str], _PromotionTarget]  # (repo_key, dest_cf) -> target
+_ShaDestinations = dict[str, list[tuple[str, str]]]  # sha256 -> [(repo_root, dest_rel), ...]
 
 
 def _parse_promotion_payload(
     payload: Any,
     fallback_repo: str = "",
-) -> tuple[list[_PromotionTarget], list[str]]:
-    """Parse ``research.promoted`` payload into live destination records or legacy digest-only entries."""
+) -> list[_PromotionTarget]:
+    """Parse ``research.promoted`` payload into live destination records.
+
+    Digest-only records without concrete destinations are rejected fail-closed so
+    prune never authorizes deletion without verifying a live copy on disk.
+    """
     if not isinstance(payload, dict) or payload.get("truncated"):
-        return [], []
+        return []
     values = payload.get("sha256s")
     if not isinstance(values, list) or not all(isinstance(v, str) and _SHA256.fullmatch(v) for v in values):
-        return [], []
-    # Legacy events may contain just sha256s. When destinations are present,
-    # repeated (including case-insensitive) destinations are ambiguous and rejected.
-    if "promoted_files" not in payload:
-        return [], list(values)
-    files = payload["promoted_files"]
+        return []
+    files = payload.get("promoted_files")
     if not isinstance(files, list) or len(files) != len(values):
-        return [], []
+        return []
     if not all(isinstance(f, str) and f.strip() for f in files):
-        return [], []
+        return []
     if len({f.replace("\\", "/").strip("/").casefold() for f in files}) != len(files):
-        return [], []
+        return []
     repo_root = str(payload.get("repo_root") or fallback_repo or "").strip()
     if not repo_root:
-        return [], []
-    return [(repo_root, f.replace("\\", "/").strip("/"), sha) for f, sha in zip(files, values)], []
+        return []
+    return [(repo_root, f.replace("\\", "/").strip("/"), sha) for f, sha in zip(files, values)]
 
 
 def _promotion_digests(payload: Any) -> list[str]:
-    """Only the producer's surviving SHA list is evidence, never a source URI."""
-    targets, legacy = _parse_promotion_payload(payload, fallback_repo="__any__")
-    if targets:
-        return [sha for _repo, _dest, sha in targets]
-    return legacy
+    """Only the producer's surviving SHA list backed by concrete destinations is valid."""
+    return [sha for _repo, _dest, sha in _parse_promotion_payload(payload, fallback_repo="__any__")]
 
 
 def _matches_promoted_destination(repo_root: str, dest_rel: str, expected_sha: str) -> bool:
@@ -252,21 +249,28 @@ def _matches_promoted_destination(repo_root: str, dest_rel: str, expected_sha: s
         return False
 
 
-def _verified_promoted_digests(
-    targets: _PromotionTargets,
-    legacy: set[str],
-    *,
-    global_latest: _PromotionTargets | None = None,
-) -> set[str]:
-    """Return digests currently backed by a surviving, matching copy on disk (or legacy digest record)."""
-    verified: set[str] = set(legacy)
-    for dest_key, (repo_root, dest_rel, sha) in targets.items():
-        if global_latest is not None:
-            latest = global_latest.get(dest_key)
-            if latest is not None and latest[2] != sha:
-                continue
-        if _matches_promoted_destination(repo_root, dest_rel, sha):
-            verified.add(sha)
+def _record_promoted_targets(
+    bucket: _ShaDestinations,
+    targets: list[_PromotionTarget],
+) -> None:
+    for repo_root, dest_rel, sha in targets:
+        dest_list = bucket.setdefault(sha, [])
+        pair = (repo_root, dest_rel)
+        if pair not in dest_list:
+            dest_list.append(pair)
+
+
+def _verified_promoted_targets(targets_by_sha: _ShaDestinations) -> _ShaDestinations:
+    """Return only digests currently backed by a surviving, matching regular file on disk."""
+    verified: _ShaDestinations = {}
+    for sha, dests in targets_by_sha.items():
+        live = [
+            (repo_root, dest_rel)
+            for repo_root, dest_rel in dests
+            if _matches_promoted_destination(repo_root, dest_rel, sha)
+        ]
+        if live:
+            verified[sha] = live
     return verified
 
 
@@ -2186,16 +2190,12 @@ class _LedgerView:
         attempts: dict[str, list[dict[str, Any]]],
         sources: tuple[str, ...] = (),
         manifests: dict[str, _ManifestIndex] | None = None,
-        promoted: dict[str, set[str]] | None = None,
-        promoted_targets: dict[str, _PromotionTargets] | None = None,
-        global_promoted_latest: _PromotionTargets | None = None,
+        promoted_targets: dict[str, _ShaDestinations] | None = None,
     ) -> None:
         self._runs = runs
         self._attempts = attempts
         self._manifests = manifests or {}
-        self._promoted = promoted or {}
         self._promoted_targets = promoted_targets or {}
-        self._global_promoted_latest = global_promoted_latest or {}
         self.sources = sources
 
     def list_runs(self, limit: int | None = None, **_kwargs: Any) -> list[dict[str, Any]]:
@@ -2223,9 +2223,7 @@ class _LedgerView:
         self._runs = merged._runs
         self._attempts = merged._attempts
         self._manifests = merged._manifests
-        self._promoted = merged._promoted
         self._promoted_targets = merged._promoted_targets
-        self._global_promoted_latest = merged._global_promoted_latest
         return errors, False
 
 
@@ -2301,9 +2299,7 @@ def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
                     rec[extra_col] = str(row[extra_col] or "")
             attempts.setdefault(run_id, []).append(rec)
         manifests: dict[str, _ManifestIndex] = {}
-        promoted: dict[str, set[str]] = {}
-        promoted_targets: dict[str, _PromotionTargets] = {}
-        global_promoted_latest: _PromotionTargets = {}
+        promoted_targets: dict[str, _ShaDestinations] = {}
         run_repo_by_id = {
             str(r.get("run_id") or ""): str(r.get("repo_path") or "")
             for r in runs if r.get("run_id")
@@ -2318,13 +2314,8 @@ def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
                     data = None
                 manifests.setdefault(run_id, {})[manifest_id] = _manifest_entries(data, run_id, manifest_id)
         if "events" in table_names:
-            evt_cols = {
-                str(r["name"])
-                for r in connection.execute("PRAGMA table_info(events)").fetchall()
-            }
-            order_sql = "ORDER BY rowid ASC" if "seq" not in evt_cols else "ORDER BY seq ASC, rowid ASC"
             for run_id, raw in connection.execute(
-                f"SELECT run_id, envelope FROM events WHERE type='research.promoted' {order_sql}"
+                "SELECT run_id, envelope FROM events WHERE type='research.promoted'"
             ):
                 run_id = str(run_id or "")
                 try:
@@ -2334,18 +2325,11 @@ def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
                 if not isinstance(event, dict) or event.get("run_id", run_id) != run_id:
                     continue
                 if event.get("type", "research.promoted") == "research.promoted":
-                    targets, legacy = _parse_promotion_payload(
+                    targets = _parse_promotion_payload(
                         event.get("payload"), fallback_repo=run_repo_by_id.get(run_id, ""),
                     )
-                    if legacy:
-                        promoted.setdefault(run_id, set()).update(legacy)
                     if targets:
-                        run_bucket = promoted_targets.setdefault(run_id, {})
-                        for repo_root, dest_rel, sha in targets:
-                            dest_key = (_path_key(Path(repo_root)), dest_rel.casefold())
-                            rec = (repo_root, dest_rel, sha)
-                            run_bucket[dest_key] = rec
-                            global_promoted_latest[dest_key] = rec
+                        _record_promoted_targets(promoted_targets.setdefault(run_id, {}), targets)
     except (OSError, sqlite3.Error) as exc:
         return None, [f"ledger open failed: {db_path}: {exc}"], True
     finally:
@@ -2356,9 +2340,7 @@ def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
         runs,
         attempts,
         manifests=manifests,
-        promoted=promoted,
         promoted_targets=promoted_targets,
-        global_promoted_latest=global_promoted_latest,
     ), [], False
 
 
@@ -2375,20 +2357,20 @@ def _combine_ledger_views(views: list[_LedgerView]) -> _LedgerView:
     index_by_id: dict[str, int] = {}
     attempts: dict[str, list[dict[str, Any]]] = {}
     manifests: dict[str, _ManifestIndex] = {}
-    promoted: dict[str, set[str]] = {}
-    promoted_targets: dict[str, _PromotionTargets] = {}
-    global_promoted_latest: _PromotionTargets = {}
+    promoted_targets: dict[str, _ShaDestinations] = {}
     extra_work_dirs: dict[str, list[str]] = {}
     for view in views:
         for run_id, index in view._manifests.items():
             combined = manifests.setdefault(run_id, {})
             for manifest_id, entries in index.items():
                 combined[manifest_id] = entries if combined.get(manifest_id, entries) == entries else None
-        for run_id, digests in view._promoted.items():
-            promoted.setdefault(run_id, set()).update(digests)
-        for run_id, targets in view._promoted_targets.items():
-            promoted_targets.setdefault(run_id, {}).update(targets)
-        global_promoted_latest.update(view._global_promoted_latest)
+        for run_id, sha_map in view._promoted_targets.items():
+            dest_bucket = promoted_targets.setdefault(run_id, {})
+            for sha, pairs in sha_map.items():
+                dest_list = dest_bucket.setdefault(sha, [])
+                for pair in pairs:
+                    if pair not in dest_list:
+                        dest_list.append(pair)
         for run in view.list_runs():
             run_id = str(run.get("run_id") or "").strip()
             if not run_id:
@@ -2421,9 +2403,7 @@ def _combine_ledger_views(views: list[_LedgerView]) -> _LedgerView:
         runs,
         attempts,
         manifests=manifests,
-        promoted=promoted,
         promoted_targets=promoted_targets,
-        global_promoted_latest=global_promoted_latest,
     )
 
 
@@ -2608,17 +2588,12 @@ def _iter_child_dirs(root: Path, errors: list[str]) -> list[Path]:
     return found
 
 
-def _research_run_state(ledger: Any, run_id: str) -> tuple[set[str], _ManifestIndex | None, int]:
+def _research_run_state(ledger: Any, run_id: str) -> tuple[_ShaDestinations, _ManifestIndex | None, int]:
     if isinstance(ledger, _LedgerView):
-        promoted = _verified_promoted_digests(
-            ledger._promoted_targets.get(run_id, {}),
-            ledger._promoted.get(run_id, set()),
-            global_latest=ledger._global_promoted_latest,
-        )
+        verified = _verified_promoted_targets(ledger._promoted_targets.get(run_id, {}))
         manifests = ledger._manifests.get(run_id, {})
     else:
-        legacy: set[str] = set()
-        targets: _PromotionTargets = {}
+        targets_by_sha: _ShaDestinations = {}
         manifests = {}
         run_repo = ""
         try:
@@ -2630,27 +2605,24 @@ def _research_run_state(ledger: Any, run_id: str) -> tuple[set[str], _ManifestIn
         try:
             for event in ledger.list_events(run_id, event_types=["research.promoted"], limit=-1):
                 if event.type == "research.promoted" and event.run_id == run_id:
-                    ev_targets, ev_legacy = _parse_promotion_payload(event.payload, fallback_repo=run_repo)
-                    legacy.update(ev_legacy)
-                    for repo_root, dest_rel, sha in ev_targets:
-                        dest_key = (_path_key(Path(repo_root)), dest_rel.casefold())
-                        targets[dest_key] = (repo_root, dest_rel, sha)
+                    ev_targets = _parse_promotion_payload(event.payload, fallback_repo=run_repo)
+                    if ev_targets:
+                        _record_promoted_targets(targets_by_sha, ev_targets)
         except Exception:
-            legacy.clear()
-            targets.clear()
-        promoted = _verified_promoted_digests(targets, legacy)
+            targets_by_sha.clear()
+        verified = _verified_promoted_targets(targets_by_sha)
         try:
             for manifest in ledger.list_manifests(run_id):
                 mid = manifest.manifest_id
                 manifests[mid] = _manifest_entries(manifest.to_dict(), run_id, mid)
         except Exception:
             # Unavailable ownership is not an empty manifest table.
-            return promoted, None, 0
+            return verified, None, 0
     unpromoted = sum(
         1 for entries in manifests.values() if entries is not None
-        for kind, sha in entries.values() if kind in _research_kinds() and sha not in promoted
+        for kind, sha in entries.values() if kind in _research_kinds() and sha not in verified
     )
-    return promoted, manifests, unpromoted
+    return verified, manifests, unpromoted
 
 
 def _scan_media(
@@ -3240,6 +3212,7 @@ def _apply_run_items(
     items: list[PruneItem], *, evolve_homes: tuple[Path, ...] = (),
     policy: PrunePolicy | None = None,
     research_digests: dict[str, str] | None = None,
+    research_destinations: dict[str, list[tuple[str, str]]] | None = None,
 ) -> tuple[int, int, list[str]]:
     deleted = 0
     reclaimed = 0
@@ -3314,8 +3287,13 @@ def _apply_run_items(
                 if not path.is_file():
                     raise OSError("media file missing")
                 if research_digests and item.path in research_digests:
-                    if not _matches_research_digest(path, research_digests[item.path]):
+                    expected_sha = research_digests[item.path]
+                    if not _matches_research_digest(path, expected_sha):
                         raise OSError("research media changed since planning")
+                    if not (policy is not None and policy.include_research_artifacts):
+                        dests = (research_destinations or {}).get(item.path) or []
+                        if not any(_matches_promoted_destination(r, d, expected_sha) for r, d in dests):
+                            raise OSError("promoted research destination no longer matches digest")
                 path.unlink()
                 note_dir = _note_dir(path)
                 notes.setdefault(note_dir, []).append(path.name)
@@ -4077,6 +4055,7 @@ def _collect(
     items: list[PruneItem] = []
     media: list[_Media] = []
     unpromoted_research: list[dict[str, Any]] = []
+    research_targets_by_run: dict[str, _ShaDestinations] = {}
     for runs_dir in runs_dirs:
         if runs_dir.is_symlink():
             errors.append(f"skip symlink: {runs_dir}")
@@ -4112,7 +4091,8 @@ def _collect(
                             ))
                         except OSError as exc:
                             errors.append(f"stat failed: {scratch}: {exc}")
-            promoted_sha256s, manifests, unpromoted_count = _research_run_state(opened, run_id)
+            promoted_targets_map, manifests, unpromoted_count = _research_run_state(opened, run_id)
+            research_targets_by_run[run_id] = promoted_targets_map
             if unpromoted_count:
                 unpromoted_research.append({
                     "run_id": run_id,
@@ -4122,7 +4102,7 @@ def _collect(
             if policy.include_media:
                 media.extend(_scan_media(
                     run_dir, run_id, keep_verdicts=policy.keep_verdicts, errors=errors,
-                    promoted_sha256s=promoted_sha256s,
+                    promoted_sha256s=set(promoted_targets_map.keys()),
                     manifests=manifests,
                     include_research_artifacts=policy.include_research_artifacts,
                 ))
@@ -4259,6 +4239,11 @@ def _collect(
             items, evolve_homes=evolve_homes, policy=policy,
             research_digests={
                 str(item.path): item.research_sha256 for item in media
+                if item.research_kind in _research_kinds()
+            },
+            research_destinations={
+                str(item.path): list(research_targets_by_run.get(item.run_id, {}).get(item.research_sha256, ()))
+                for item in media
                 if item.research_kind in _research_kinds()
             },
         )

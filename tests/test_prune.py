@@ -2588,6 +2588,32 @@ class PruneRealGitTests(_IsolatedPruneCase):
             [("superseded", False), ("overwritten", True)],
         )
 
+    def test_apply_rechecks_promoted_destination_before_deleting_media(self) -> None:
+        from hflow.prune import PruneItem, _apply_run_items
+
+        run_id = "run-media-toctou"
+        run_dir = self.completed_media_run(run_id)
+        payload = b"promoted payload"
+        entry, = self.publish_aged_media(run_id, [
+            ("figure", _write(run_dir / "fig" / "figure.png", payload)),
+        ]).entries
+        dest_rel = "docs/research/2027-01-01-toctou/assets/figure.png"
+        dest_file = _write(self.repo / dest_rel, payload)
+        # Destination overwritten between planning and deletion
+        dest_file.write_bytes(b"overwritten payload")
+
+        item = PruneItem("media", entry.uri, len(payload), 86400.0, "age_expired", run_id=run_id)
+        policy = _isolated_policy(self.root, include_research_artifacts=False)
+        deleted, _reclaimed, apply_errors = _apply_run_items(
+            [item],
+            policy=policy,
+            research_digests={entry.uri: entry.sha256},
+            research_destinations={entry.uri: [(str(self.repo), dest_rel)]},
+        )
+        self.assertEqual(deleted, 0)
+        self.assertTrue(any("promoted research destination no longer matches digest" in e for e in apply_errors))
+        self.assertEqual(Path(entry.uri).read_bytes(), payload)
+
     def test_stop_and_snapshot_prune_keep_ignored_research_from_spec_root(self) -> None:
         run_id, branch = "run-spec-research", "hf-spec-research"
         research_dir = "internal/findings"

@@ -1164,6 +1164,38 @@ class DeliveryEngineTests(unittest.TestCase):
             self.assertIn("Allowed Study", index_text)
             self.assertNotIn("Secret Ignored Study", index_text)
 
+            # (c) Component-scoped glob does NOT allow * to cross directory boundaries
+            self.assertTrue(delivery._path_in_allowed("docs/research/topic/SUMMARY.md", ["docs/research/*/SUMMARY.md"]))
+            self.assertFalse(delivery._path_in_allowed("docs/research/topic/sub/SUMMARY.md", ["docs/research/*/SUMMARY.md"]))
+
+            # (d) Feature branch pointing at target tip still falls back to run.base_sha for committed research auto-index
+            subprocess.run(["git", "checkout", "-qb", "hf-deliver-tip"], cwd=repo, check=True)
+            (repo / "docs/research/INDEX.md").unlink()
+            subprocess.run(["git", "add", "-A", "docs/research/INDEX.md"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "Remove index before PR"], cwd=repo, check=True)
+            subprocess.run(["git", "branch", "-f", "main", "HEAD"], cwd=repo, check=True)
+            result3 = DeliveryResult(delivery_id="dlv-pr-tip", run_id="run-scoped-dlv", branch="hf-deliver-tip", target_branch="main")
+            ok3, err3 = engine._commit_worktree(spec, str(repo), result3, selective=True)
+            self.assertTrue(ok3, err3)
+            self.assertTrue((repo / "docs/research/INDEX.md").is_file())
+            self.assertIn("Allowed Study", (repo / "docs/research/INDEX.md").read_text(encoding="utf-8"))
+
+            # (e) Plan-only delivery passes ledger & base_sha to run_closeout so unpromoted artifacts appear in plan
+            from hflow.memory import SharedMemory
+            art_src = ledger.run_dir("run-scoped-dlv") / "plan-finding.md"
+            art_src.parent.mkdir(parents=True, exist_ok=True)
+            art_src.write_text("# Unpromoted finding\n", encoding="utf-8")
+            manifest = SharedMemory(ledger).publish_artifact(
+                "run-scoped-dlv", spec.task_id, "att-plan", base_sha=base_sha, subject_sha=base_sha,
+                files=[("report", art_src)],
+            )
+            plan_res = engine.deliver(
+                spec, repo_path=str(repo), work_dir=str(repo), work_branch="hf-deliver-tip",
+                target_branch="main", run_id="run-scoped-dlv", plan_only=True,
+            )
+            self.assertTrue(plan_res.ok)
+            self.assertTrue(any(manifest.entries[0].uri in n for n in plan_res.notes))
+
     def test_judge_timeout_uses_config_env_rule_pack_and_explicit_spec_precedence(self) -> None:
         cases = (
             ("default", None, "", None, None, 300),

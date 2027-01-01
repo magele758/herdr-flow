@@ -107,12 +107,20 @@ class CliTests(unittest.TestCase):
         return path
 
     def test_worker_blocks_all_control_commands_before_parsing_or_side_effects(self):
+        literal_blocked_subcommands = [
+            ("board", "apply"),
+            ("verdict", "compare"),
+            ("research", "init"),
+            ("research", "index"),
+            ("research", "promote"),
+        ]
+        self.assertEqual(set(literal_blocked_subcommands), set(WORKER_BLOCKED_SUBCOMMANDS))
         extra = [
             ("wait", "--batch", "legacy"), ("wait",), ("wait", "--run", "run-1"),
             ("wait", "--for", "mention", "--batch", "legacy"),
         ]
         commands = [(command,) for command in sorted(CONTROL_PLANE_COMMANDS)]
-        for args in commands + sorted(WORKER_BLOCKED_SUBCOMMANDS) + extra:
+        for args in commands + literal_blocked_subcommands + extra:
             with self.subTest(args=args), patch.object(cli.v1_driver, "setup_env") as setup, \
                     patch.object(cli.os, "chdir") as chdir, patch.object(cli, "Ledger") as ledger:
                 code, out, err = self.call("-C", "missing-directory", *args, worker=True)
