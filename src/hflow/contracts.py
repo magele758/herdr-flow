@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -178,6 +179,10 @@ EVENT_TYPES: tuple[str, ...] = (
     "closeout_started",
     "closeout_completed",
     "execution_finished",
+    "research.initialized",
+    "research.indexed",
+    "research.promoted",
+    "research.salvaged",
 )
 
 # Worker boundary enforcement (global main() entrypoint guard)
@@ -229,6 +234,15 @@ WORKER_DATA_PLANE_COMMANDS: frozenset[str] = frozenset({
     "verdict",
     "board",
     "status",
+    "research",
+})
+
+WORKER_BLOCKED_SUBCOMMANDS: frozenset[tuple[str, str]] = frozenset({
+    ("board", "apply"),
+    ("verdict", "compare"),
+    ("research", "init"),
+    ("research", "index"),
+    ("research", "promote"),
 })
 
 # Standard exit codes
@@ -297,6 +311,22 @@ ENV_HFLOW_SOUND_FILE = "HFLOW_SOUND_FILE"
 ENV_HFLOW_SOUND_TRIGGERS = "HFLOW_SOUND_TRIGGERS"
 ENV_HFLOW_REVIEW_WORKER = "HFLOW_REVIEW_WORKER"
 ENV_HFLOW_SELFTEST = "HFLOW_SELFTEST"
+ENV_HFLOW_RESEARCH_DIR = "HFLOW_RESEARCH_DIR"
+ENV_HFLOW_RESEARCH_CONTEXT = "HFLOW_RESEARCH_CONTEXT"
+
+DEFAULT_RESEARCH_DIR = "docs/research"
+RESEARCH_PRIVACY_MODES: tuple[str, ...] = ("block", "warn", "off")
+DEFAULT_RESEARCH_INJECT_DIRECTIVE = True
+DEFAULT_RESEARCH_INJECT_CONTEXT = True
+DEFAULT_RESEARCH_MAX_CONTEXT_TOPICS = 8
+DEFAULT_RESEARCH_MAX_CONTEXT_CHARS = 1600
+DEFAULT_RESEARCH_AUTO_INDEX_ON_CLOSEOUT = True
+DEFAULT_RESEARCH_PRIVACY_CHECK = "block"
+DEFAULT_RESEARCH_PRESERVE_RACE_LOSERS = True
+FORBIDDEN_RESEARCH_ROOTS: frozenset[str] = frozenset({
+    ".git", ".hflow", ".claude", ".codex", ".cursor", ".gemini", ".agent-state",
+    "node_modules", ".venv", "venv", "__pycache__", "dist", "build",
+})
 
 EVOLVE_NOTIFY_MODES: tuple[str, ...] = ("inbox", "terminal", "off")
 DEFAULT_EVOLVE_NOTIFY = "inbox"
@@ -864,6 +894,92 @@ def _clamp_float(value: Any, *, low: float, high: float, fallback: float) -> flo
     if parsed != parsed or parsed == float("inf") or parsed == float("-inf"):  # NaN / Inf
         return fallback
     return max(low, min(high, parsed))
+
+
+def normalize_research_root_dir(raw: Any) -> str:
+    """Return a safe repo-relative research directory, or '' when the value is unusable."""
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip()
+    if not text or "\0" in text or any(ord(char) < 32 for char in text):
+        return ""
+    if text.startswith(("/", "\\")):
+        return ""
+    drive, _ = ntpath.splitdrive(text)
+    if drive or text.startswith(("//", "\\\\")):
+        return ""
+    parts: list[str] = []
+    for part in text.replace("\\", "/").split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return ""
+        parts.append(part)
+    if not parts:
+        return ""
+    if any(part.lower() in FORBIDDEN_RESEARCH_ROOTS for part in parts):
+        return ""
+    return "/".join(parts)
+
+
+def research_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Read validated machine-local project research persistence settings."""
+    cfg = config if isinstance(config, dict) else load_user_config()
+    raw = cfg.get("research")
+    data = raw if isinstance(raw, dict) else {}
+
+    default_dir = DEFAULT_RESEARCH_DIR
+    raw_dir = data.get(
+        "default_dir",
+        data.get("defaultDir", data.get("root_dir", data.get("rootDir", DEFAULT_RESEARCH_DIR))),
+    )
+    normalized = normalize_research_root_dir(raw_dir) if isinstance(raw_dir, str) else ""
+    if normalized:
+        default_dir = normalized
+
+    inject_directive = data.get("inject_directive", data.get("injectDirective", DEFAULT_RESEARCH_INJECT_DIRECTIVE))
+    if not isinstance(inject_directive, bool):
+        inject_directive = DEFAULT_RESEARCH_INJECT_DIRECTIVE
+    inject_context = data.get("inject_context", data.get("injectContext", DEFAULT_RESEARCH_INJECT_CONTEXT))
+    if not isinstance(inject_context, bool):
+        inject_context = DEFAULT_RESEARCH_INJECT_CONTEXT
+    auto_index = data.get(
+        "auto_index_on_closeout",
+        data.get("autoIndexOnCloseout", DEFAULT_RESEARCH_AUTO_INDEX_ON_CLOSEOUT),
+    )
+    if not isinstance(auto_index, bool):
+        auto_index = DEFAULT_RESEARCH_AUTO_INDEX_ON_CLOSEOUT
+    preserve_losers = data.get(
+        "preserve_race_losers",
+        data.get("preserveRaceLosers", DEFAULT_RESEARCH_PRESERVE_RACE_LOSERS),
+    )
+    if not isinstance(preserve_losers, bool):
+        preserve_losers = DEFAULT_RESEARCH_PRESERVE_RACE_LOSERS
+
+    max_topics = _clamp_int(
+        data.get("max_context_topics", data.get("maxContextTopics", DEFAULT_RESEARCH_MAX_CONTEXT_TOPICS)),
+        low=0, high=50, fallback=DEFAULT_RESEARCH_MAX_CONTEXT_TOPICS,
+    )
+    max_chars = _clamp_int(
+        data.get("max_context_chars", data.get("maxContextChars", DEFAULT_RESEARCH_MAX_CONTEXT_CHARS)),
+        low=0, high=8000, fallback=DEFAULT_RESEARCH_MAX_CONTEXT_CHARS,
+    )
+    privacy_check = str(
+        data.get("privacy_check", data.get("privacyCheck", DEFAULT_RESEARCH_PRIVACY_CHECK))
+        or DEFAULT_RESEARCH_PRIVACY_CHECK
+    ).strip().lower()
+    if privacy_check not in RESEARCH_PRIVACY_MODES:
+        privacy_check = DEFAULT_RESEARCH_PRIVACY_CHECK
+    return {
+        "default_dir": default_dir,
+        "inject_directive": inject_directive,
+        "inject_context": inject_context,
+        "max_context_topics": max_topics,
+        "max_context_chars": max_chars,
+        "auto_index_on_closeout": auto_index,
+        "privacy_check": privacy_check,
+        "preserve_race_losers": preserve_losers,
+    }
 
 
 def ui_verify_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -2179,6 +2295,146 @@ class UiVerifyPolicy:
 
 
 @dataclass
+class ResearchPolicy:
+    """Project-scoped research persistence policy (machine, repo-rule, or spec level)."""
+
+    root_dir: str = ""
+    topic_slug: str = ""
+    inject_directive: bool | None = None
+    inject_context: bool | None = None
+    max_context_topics: int | None = None
+    max_context_chars: int | None = None
+    auto_index_on_closeout: bool | None = None
+    privacy_check: str = ""
+    preserve_race_losers: bool | None = None
+    source_pack: str = ""
+    _explicit_fields: tuple[str, ...] = field(default=(), repr=False, compare=False)
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> "ResearchPolicy":
+        if isinstance(raw, cls):
+            return raw
+        if isinstance(raw, str):
+            root_dir = normalize_research_root_dir(raw)
+            if not root_dir:
+                return cls()
+            return cls(root_dir=root_dir, _explicit_fields=("root_dir",))
+        if not isinstance(raw, dict) or not raw:
+            return cls()
+        data = dict(raw)
+        explicit: set[str] = set()
+        if isinstance(data.get("_explicit_fields"), (list, tuple, set, frozenset)):
+            explicit.update(str(item) for item in data["_explicit_fields"] if str(item))
+
+        def _present(*keys: str) -> bool:
+            return any(key in data and data[key] is not None for key in keys)
+
+        def _first(*keys: str) -> Any:
+            for key in keys:
+                if key in data and data[key] is not None:
+                    return data[key]
+            return None
+
+        root_dir = ""
+        if _present("rootDir", "root_dir", "researchDir", "research_dir", "defaultDir", "default_dir"):
+            raw_root = _first("rootDir", "root_dir", "researchDir", "research_dir", "defaultDir", "default_dir")
+            if isinstance(raw_root, str):
+                root_dir = normalize_research_root_dir(raw_root) or raw_root.strip()
+            explicit.add("root_dir")
+
+        topic_slug = ""
+        if _present("topicSlug", "topic_slug"):
+            raw_slug = _first("topicSlug", "topic_slug")
+            topic_slug = str(raw_slug).strip() if isinstance(raw_slug, str) else ""
+            explicit.add("topic_slug")
+
+        inject_directive: bool | None = None
+        if _present("injectDirective", "inject_directive"):
+            raw_directive = _first("injectDirective", "inject_directive")
+            if isinstance(raw_directive, bool):
+                inject_directive = raw_directive
+                explicit.add("inject_directive")
+
+        inject_context: bool | None = None
+        if _present("injectContext", "inject_context"):
+            raw_context = _first("injectContext", "inject_context")
+            if isinstance(raw_context, bool):
+                inject_context = raw_context
+                explicit.add("inject_context")
+
+        max_context_topics: int | None = None
+        if _present("maxContextTopics", "max_context_topics"):
+            raw_topics = _first("maxContextTopics", "max_context_topics")
+            if raw_topics is not None and not isinstance(raw_topics, bool):
+                max_context_topics = _clamp_int(
+                    raw_topics, low=0, high=50, fallback=DEFAULT_RESEARCH_MAX_CONTEXT_TOPICS,
+                )
+                explicit.add("max_context_topics")
+
+        max_context_chars: int | None = None
+        if _present("maxContextChars", "max_context_chars"):
+            raw_chars = _first("maxContextChars", "max_context_chars")
+            if raw_chars is not None and not isinstance(raw_chars, bool):
+                max_context_chars = _clamp_int(
+                    raw_chars, low=0, high=8000, fallback=DEFAULT_RESEARCH_MAX_CONTEXT_CHARS,
+                )
+                explicit.add("max_context_chars")
+
+        auto_index_on_closeout: bool | None = None
+        if _present("autoIndexOnCloseout", "auto_index_on_closeout"):
+            raw_auto = _first("autoIndexOnCloseout", "auto_index_on_closeout")
+            if isinstance(raw_auto, bool):
+                auto_index_on_closeout = raw_auto
+                explicit.add("auto_index_on_closeout")
+
+        privacy_check = ""
+        if _present("privacyCheck", "privacy_check"):
+            raw_privacy = _first("privacyCheck", "privacy_check")
+            if isinstance(raw_privacy, str):
+                candidate = raw_privacy.strip().lower()
+                privacy_check = candidate if candidate in RESEARCH_PRIVACY_MODES else ""
+            explicit.add("privacy_check")
+
+        preserve_race_losers: bool | None = None
+        if _present("preserveRaceLosers", "preserve_race_losers"):
+            raw_preserve = _first("preserveRaceLosers", "preserve_race_losers")
+            if isinstance(raw_preserve, bool):
+                preserve_race_losers = raw_preserve
+                explicit.add("preserve_race_losers")
+
+        source_pack = str(data.get("sourcePack", data.get("source_pack", "")) or "").strip()
+        return cls(
+            root_dir=root_dir,
+            topic_slug=topic_slug,
+            inject_directive=inject_directive,
+            inject_context=inject_context,
+            max_context_topics=max_context_topics,
+            max_context_chars=max_context_chars,
+            auto_index_on_closeout=auto_index_on_closeout,
+            privacy_check=privacy_check,
+            preserve_race_losers=preserve_race_losers,
+            source_pack=source_pack,
+            _explicit_fields=tuple(sorted(explicit)),
+        )
+
+    def explicit_fields(self) -> frozenset[str]:
+        raw = getattr(self, "_explicit_fields", ())
+        return (
+            frozenset(str(item) for item in raw if str(item))
+            if isinstance(raw, (set, frozenset, list, tuple))
+            else frozenset()
+        )
+
+    def is_default(self) -> bool:
+        return self == ResearchPolicy() and not self.explicit_fields()
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["_explicit_fields"] = sorted(self.explicit_fields())
+        return data
+
+
+@dataclass
 class UiVerifyGateResult:
     """Read-only closeout gate evaluation for UI visual verification."""
 
@@ -2249,6 +2505,7 @@ class ExecutionSpec:
     post_formations: list[str] = field(default_factory=list)
     allow_same_family_race: bool = False
     verify_digest: str = ""
+    research: ResearchPolicy = field(default_factory=ResearchPolicy)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any], *, strict_formation: bool = False) -> "ExecutionSpec":
@@ -2286,6 +2543,13 @@ class ExecutionSpec:
             raw_profile = "auto"
         if raw_profile == "auto" and bool(raw.get("turbo", False)):
             raw_profile = "turbo"
+        research = ResearchPolicy.from_dict(
+            raw.get("research", raw.get("researchPolicy", raw.get("research_policy")))
+        )
+        shorthand_dir = raw.get("researchDir", raw.get("research_dir"))
+        if isinstance(shorthand_dir, str) and shorthand_dir.strip():
+            research.root_dir = normalize_research_root_dir(shorthand_dir) or shorthand_dir.strip()
+            research._explicit_fields = tuple(sorted(set(research.explicit_fields()) | {"root_dir"}))
         return cls(
             task_id=str(raw.get("taskId", raw.get("task_id", f"task-{int(time.time())}"))),
             project=str(raw.get("project", "default")),
@@ -2302,6 +2566,7 @@ class ExecutionSpec:
             qa_policy=qa,
             closeout_policy=closeout,
             delivery=DeliveryPolicy.from_dict(raw.get("delivery", raw.get("deliveryPolicy", raw.get("delivery_policy")))),
+            research=research,
             fleet=fleet,
             runners=list(raw.get("runners") or []),
             subtasks=list(raw.get("subtasks") or []),
@@ -2345,6 +2610,10 @@ class ExecutionSpec:
             data.pop("delivery", None)
         else:
             data["delivery"]["_explicit_fields"] = sorted(self.delivery.explicit_fields())
+        if self.research.is_default():
+            data.pop("research", None)
+        else:
+            data["research"]["_explicit_fields"] = sorted(self.research.explicit_fields())
         return data
 
 
@@ -2388,6 +2657,7 @@ class Briefing:
     replay_after: int = 0
     constraints: list[str] = field(default_factory=list)
     schema_version: int = SCHEMA_VERSION
+    research_context: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -2404,6 +2674,10 @@ class Briefing:
             "## 目标",
             self.objective or "(未指定)",
             "",
+        ]
+        if self.research_context.strip():
+            lines.extend(["## 项目已有研究上下文", self.research_context.strip(), ""])
+        lines.extend([
             "## 非目标",
             *([f"- {x}" for x in self.non_goals] if self.non_goals else ["- 禁止修改未声明范围与外部仓"]),
             "",
@@ -2413,7 +2687,7 @@ class Briefing:
             "## 验收标准与硬检命令",
             *([f"- 命令: `{c}`" for c in self.verify_commands] if self.verify_commands else ["- (无显式验证命令)"]),
             *([f"- 标准: {c}" for c in self.acceptance_criteria]),
-        ]
+        ])
         if self.dependency_refs:
             lines.extend(["", "## 上游依赖产物", *[f"- {json.dumps(d, ensure_ascii=False)}" for d in self.dependency_refs]])
         if self.next_checkpoint_ref:
@@ -2755,11 +3029,14 @@ class CloseoutResult:
     plan_only: bool = False
     verified_sha: str | None = None
     ui_verify: dict[str, Any] | None = None
+    research_summary: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         if self.ui_verify is None:
             data.pop("ui_verify", None)
+        if not self.research_summary:
+            data.pop("research_summary", None)
         return data
 
 
