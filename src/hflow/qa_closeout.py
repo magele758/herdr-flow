@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -1363,30 +1364,36 @@ def _closeout_digest_material(spec: ExecutionSpec) -> str:
 
 
 def _allowed_research_path(rel_path: str, allowed_paths: list[str]) -> bool:
-    """Match a changed Git path against write scope without translating literal backslashes."""
+    """Match a changed Git path against write scope without translating literal backslashes or literal brackets."""
     if not allowed_paths:
         return False
     raw = str(rel_path or "")
     normalized = raw.lstrip("/")
-    non_bs_patterns: list[str] = []
+    literal_patterns: list[str] = []
+    glob_patterns: list[str] = []
     for raw_pat in allowed_paths:
         pat = str(raw_pat or "")
         if not pat:
             continue
-        if "\\" in pat:
-            # Literal POSIX backslash scope: match strictly via Path.is_relative_to (never translate \ -> /).
-            try:
-                if Path(normalized).is_relative_to(Path(pat)):
-                    return True
-            except ValueError:
-                pass
-            continue
-        non_bs_patterns.append(pat)
-    if not non_bs_patterns:
+        if "\0" in pat or pat.startswith("/") or ".." in Path(pat).parts:
+            return False
+        if "\\" in pat or not any(ch in pat for ch in "*?"):
+            literal_patterns.append(pat)
+        else:
+            glob_patterns.append(pat)
+    for pat in literal_patterns:
+        # Literal POSIX path (including Next.js/SvelteKit routes like 'web/[id].tsx'
+        # and backslash filenames like 'a\\b.md'): match strictly via Path.is_relative_to.
+        try:
+            if Path(normalized).is_relative_to(Path(pat)):
+                return True
+        except ValueError:
+            pass
+    if not glob_patterns:
         return False
     from . import memory
     try:
-        return bool(memory.path_matches_scope(normalized, non_bs_patterns))
+        return bool(memory.path_matches_scope(normalized, glob_patterns))
     except Exception:
         return False
 
@@ -1410,42 +1417,82 @@ def _sync_research_index(
     *, base: str, in_scope: Callable[[str], bool], git: Callable[..., Any],
     note: Callable[[str], None], run_id: str, ledger: Any = None,
     excluded_dirty: Sequence[str] = (),
+    emit_event: bool = True,
 ) -> str | None:
     """Return only an index actually written by this sync. Excludes Git-ignored and out-of-scope files."""
     prefix = research_dir + "/"
     try:
-        if any(path.startswith(prefix) for path in excluded_dirty):
+        work_res = work.expanduser().resolve()
+        rel_parts = tuple(research_dir.split("/"))
+        ondisk_parts = research._resolve_ondisk_dir_casing_nofollow(work_res, rel_parts)
+        ondisk_dir = "/".join(ondisk_parts)
+        ondisk_prefix = ondisk_dir + "/"
+        n_parts = len(rel_parts)
+        rel_cf = research_dir.casefold()
+        ondisk_inode: tuple[int, int] | None = None
+        try:
+            st_r = os.lstat(work_res.joinpath(*ondisk_parts))
+            if stat.S_ISDIR(st_r.st_mode):
+                ondisk_inode = (st_r.st_dev, st_r.st_ino)
+        except OSError:
+            ondisk_inode = None
+
+        def _strip_alias_prefix(path_str: str) -> str | None:
+            if path_str.startswith(prefix):
+                return path_str[len(prefix) :]
+            if path_str.startswith(ondisk_prefix):
+                return path_str[len(ondisk_prefix) :]
+            segs = path_str.split("/")
+            if len(segs) > n_parts and "/".join(segs[:n_parts]).casefold() == rel_cf:
+                if ondisk_inode is not None:
+                    try:
+                        cst = os.lstat(work_res.joinpath(*segs[:n_parts]))
+                        if stat.S_ISDIR(cst.st_mode) and (cst.st_dev, cst.st_ino) == ondisk_inode:
+                            return "/".join(segs[n_parts:])
+                    except OSError:
+                        pass
+            return None
+
+        if any(_strip_alias_prefix(path) is not None for path in excluded_dirty):
             note(f"Research index skipped: excluded uncommitted changes under {research_dir}/")
             return None
-        if not any(path.startswith(prefix) for path in dirty):
+        has_dirty_research = any(_strip_alias_prefix(path) is not None for path in dirty)
+        if not has_dirty_research:
             if not base:
                 return None
-            diff = git("git", "diff", "--name-only", "-z", "--no-renames", f"{base}..HEAD",
-                       "--", f":(top,literal){research_dir}")
-            if diff.returncode or not any(
-                path.startswith(prefix) and in_scope(path) for path in diff.stdout.split("\0")
-            ):
+            disc = research.discover_worktree_research(work_res, research_dir=research_dir, base_sha=base)
+            committed = disc.get("committed_new") or ()
+            if not any(in_scope(path) for path in committed):
                 return None
-        ls_proc = git("git", "ls-files", "-z", "--", f":(top,literal){research_dir}")
+        ls_proc = git("git", "ls-files", "-z")
         if ls_proc.returncode:
             note(f"Research index skipped: unable to enumerate tracked files under {research_dir}/")
             return None
-        allowed_files = {p for p in ls_proc.stdout.split("\0") if p}
-        for path, xy in dirty.items():
-            if not path.startswith(prefix):
+        allowed_files: set[str] = set()
+        for raw_p in ls_proc.stdout.split("\0"):
+            if not raw_p:
                 continue
-            if "D" in xy and not (work / path).exists():
-                allowed_files.discard(path)
+            rest = _strip_alias_prefix(raw_p)
+            if rest is not None:
+                allowed_files.add(prefix + rest)
+        for path, xy in dirty.items():
+            rest = _strip_alias_prefix(path)
+            if rest is None:
+                continue
+            canon_rel = prefix + rest
+            if "D" in xy and not (work_res / path).exists():
+                allowed_files.discard(canon_rel)
             else:
-                allowed_files.add(path)
+                allowed_files.add(canon_rel)
         synced = research.sync_index(
             work, cli_research_dir=research_dir, spec_policy=getattr(spec, "research", None),
             run_id=run_id, ledger=ledger, path_filter=lambda rel: rel in allowed_files,
+            emit_event=emit_event,
         )
         for warning in synced.get("warnings") or []:
             note(f"Research index: {warning}")
         if synced.get("ok") is True and synced.get("updated") is True:
-            return prefix + "INDEX.md"
+            return ondisk_prefix + "INDEX.md"
     except Exception as exc:
         note(f"Research index: {exc}")
     return None
@@ -1732,13 +1779,64 @@ def run_closeout(
             raise RuntimeError(str(gate.get("reason") or "").strip() or "UI verification blocked closeout")
 
         if apply and auto_index and research_dir:
+            index_parts = (*tuple(research_dir.split("/")), research.INDEX_FILENAME)
+            had_index_before = False
+            prior_index_bytes: bytes | None = None
+            try:
+                prior_index_bytes = research.read_regular_contained(work, index_parts)
+                had_index_before = True
+            except FileNotFoundError:
+                had_index_before = False
+            except Exception:
+                had_index_before = False
+
             generated = _sync_research_index(
                 work, spec, research_dir, dirty, base=diff_base,
                 in_scope=lambda p: normalized_allowed is None or _allowed_research_path(p, normalized_allowed),
                 git=lambda *args: command(*args, cwd=work), note=record_research_note,
                 run_id=announcement_run_id, ledger=eff_ledger,
+                emit_event=False,
             )
             if generated:
+                def _rollback_generated_index() -> None:
+                    try:
+                        if had_index_before and prior_index_bytes is not None:
+                            research.atomic_write_contained(work, index_parts, prior_index_bytes)
+                        else:
+                            idx_file = work.joinpath(*generated.split("/"))
+                            if idx_file.exists() and not idx_file.is_symlink():
+                                idx_file.unlink()
+                    except Exception:
+                        pass
+
+                # Re-evaluate repository rules with the generated INDEX.md present on disk so a
+                # rule that rejects INDEX.md cannot be bypassed; roll back cleanly on denial.
+                try:
+                    post_rule_report = repo_rules.evaluate_repo_rules(
+                        repo, stage="closeout", work_dir=work, target_sha=head, base_sha=target_sha,
+                        apply=apply, run_id=announcement_run_id, repo_hint=repo,
+                    )
+                except ValueError as exc:
+                    _rollback_generated_index()
+                    raise RuntimeError(f"Repository rules: {exc}") from exc
+                if post_rule_report.blocked or not post_rule_report.passed:
+                    _rollback_generated_index()
+                    raise RuntimeError(post_rule_report.summary or "Blocked by repository rules")
+
+                if announcement_run_id:
+                    try:
+                        research._emit_research_event(
+                            eff_ledger,
+                            announcement_run_id,
+                            "research.indexed",
+                            {
+                                "research_dir": research_dir,
+                                "index_path": f"{research_dir}/{research.INDEX_FILENAME}",
+                            },
+                        )
+                    except Exception:
+                        pass
+
                 # Refresh only the generated path, never widen the validated snapshot.
                 status = require(
                     "git", "--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames",

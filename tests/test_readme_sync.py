@@ -190,19 +190,44 @@ class ReadmeSyncTests(unittest.TestCase):
                     re.MULTILINE,
                 )
                 self.assertEqual(len(research_rows), 1, f"{filename} needs one Reference row for hflow research")
+                research_cell = research_rows[0]
                 research_subparsers = self._cli_choices(self._cli_choices(cli.build_parser())["research"])
-                expected_research_flags = sorted({
-                    opt
-                    for subp in research_subparsers.values()
-                    for action in subp._actions
-                    for opt in action.option_strings
-                    if opt.startswith("--") and opt != "--help"
-                })
-                documented_research_flags = sorted(set(re.findall(r"`(--[a-z][a-z0-9-]*)`", research_rows[0])))
+                shared_flags = {"--repo", "--research-dir", "--json"}
+                self._assert_documented(
+                    f"{filename} hflow research shared flags",
+                    (f"`{flag}`" for flag in sorted(shared_flags)),
+                    research_cell,
+                )
+                sub_pattern = (
+                    r"`([a-z][a-z-]*)`\s*\(([^)]+)\)"
+                    if filename == "README.md"
+                    else r"`([a-z][a-z-]*)`（([^）]+)）"
+                )
+                sub_blocks = dict(re.findall(sub_pattern, research_cell))
                 self.assertCountEqual(
-                    documented_research_flags,
-                    expected_research_flags,
-                    f"{filename} hflow research flags must match parser exactly",
+                    list(sub_blocks.keys()),
+                    list(research_subparsers.keys()),
+                    f"{filename} hflow research subcommands must match parser exactly",
+                )
+                for sub_name, sub_parser in research_subparsers.items():
+                    expected_sub_flags = sorted({
+                        opt
+                        for action in sub_parser._actions
+                        for opt in action.option_strings
+                        if opt.startswith("--") and opt != "--help"
+                    })
+                    documented_sub_flags = sorted(
+                        set(re.findall(r"`(--[a-z][a-z0-9-]*)`", sub_blocks[sub_name])) | shared_flags
+                    )
+                    self.assertCountEqual(
+                        documented_sub_flags,
+                        expected_sub_flags,
+                        f"{filename} hflow research {sub_name} flags must match parser exactly",
+                    )
+                req_topic_token = "required `--topic`" if filename == "README.md" else "必填 `--topic`"
+                self.assertIn(req_topic_token, sub_blocks["promote"])
+                self._assert_documented(
+                    filename, ("`research.topic_slug`", "`topicSlug`"), self.readmes[filename],
                 )
                 env_section = self._details(filename, env_summary)
                 for variable in (contracts.ENV_HFLOW_RESEARCH_DIR, contracts.ENV_HFLOW_RESEARCH_CONTEXT):

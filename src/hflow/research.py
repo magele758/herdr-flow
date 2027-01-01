@@ -655,19 +655,75 @@ _REPO_LOCKS: dict[tuple[int, int] | str, threading.Lock] = {}
 
 
 def _resolve_repo_lock_path(workspace_root: Path, eff_home: Path | None) -> Path:
-    """Resolve a TMPDIR-independent, APFS-alias-invariant lockfile path for ``workspace_root``."""
-    git_dir_res = _run_git(workspace_root, "rev-parse", "--absolute-git-dir")
-    if git_dir_res.returncode == 0 and git_dir_res.stdout.strip():
-        git_dir = Path(git_dir_res.stdout.strip())
-        if git_dir.is_dir() and not git_dir.is_symlink():
-            return git_dir / "hflow-research.lock"
+    """Resolve a TMPDIR-independent, APFS-alias-invariant lockfile path for ``workspace_root``.
+
+    Resolves ``.git`` directly via filesystem traversal without spawning a subprocess so a
+    Git command timeout can never silently fall back to a split-brain lock in ``HFLOW_HOME``.
+    Fails closed (raises ``ResearchError``) whenever a ``.git`` entry or ``GIT_DIR`` exists
+    but cannot be resolved to a real directory.
+    """
+    resolved = workspace_root.expanduser().resolve()
+    cur = resolved
+    while True:
+        dotgit = cur / ".git"
+        try:
+            st = os.lstat(dotgit)
+        except FileNotFoundError:
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+            continue
+        except OSError as exc:
+            raise ResearchError(f"Unable to inspect .git metadata at {dotgit}: {exc}") from exc
+
+        if stat.S_ISDIR(st.st_mode):
+            return dotgit / "hflow-research.lock"
+        if stat.S_ISREG(st.st_mode):
+            try:
+                raw_ptr = dotgit.read_text(encoding="utf-8", errors="surrogateescape")
+            except OSError as exc:
+                raise ResearchError(f"Unable to read .git pointer file {dotgit}: {exc}") from exc
+            first_line = raw_ptr.splitlines()[0].strip() if raw_ptr.splitlines() else ""
+            if not first_line.startswith("gitdir:"):
+                raise ResearchError(f"Malformed .git pointer file: {dotgit}")
+            target_str = first_line[len("gitdir:") :].strip()
+            if not target_str:
+                raise ResearchError(f"Empty gitdir target in {dotgit}")
+            target_path = Path(target_str)
+            if not target_path.is_absolute():
+                target_path = (cur / target_path).resolve()
+            else:
+                target_path = target_path.resolve()
+            try:
+                tst = os.lstat(target_path)
+            except OSError as exc:
+                raise ResearchError(f"Unreachable gitdir {target_path} referenced by {dotgit}: {exc}") from exc
+            if not stat.S_ISDIR(tst.st_mode):
+                raise ResearchError(f"gitdir target is not a directory: {target_path}")
+            return target_path / "hflow-research.lock"
+        raise ResearchError(f"Unsupported .git entry type (symlink/special) at {dotgit}")
+
+    env_git_dir = str(os.environ.get("GIT_DIR") or "").strip()
+    if env_git_dir:
+        git_dir = Path(env_git_dir).expanduser()
+        if not git_dir.is_absolute():
+            git_dir = (resolved / git_dir).resolve()
+        else:
+            git_dir = git_dir.resolve()
+        try:
+            gst = os.lstat(git_dir)
+        except OSError as exc:
+            raise ResearchError(f"Unreachable GIT_DIR {git_dir}: {exc}") from exc
+        if not stat.S_ISDIR(gst.st_mode):
+            raise ResearchError(f"GIT_DIR is not a directory: {git_dir}")
+        return git_dir / "hflow-research.lock"
+
     try:
-        st = os.stat(workspace_root)
+        st = os.stat(resolved)
         tag = f"{st.st_dev}-{st.st_ino}"
-    except OSError:
-        tag = hashlib.sha256(
-            str(workspace_root.expanduser().resolve()).casefold().encode("utf-8", errors="surrogateescape")
-        ).hexdigest()[:24]
+    except OSError as exc:
+        raise ResearchError(f"Unable to stat workspace root {resolved}: {exc}") from exc
     base_dir = (Path(eff_home).expanduser().resolve() / "locks") if eff_home is not None else (
         Path.home() / ".herdr" / "hflow" / "locks"
     )
@@ -822,7 +878,10 @@ def atomic_write_contained(
                             f"Destination file was created concurrently: {'/'.join(parts)}"
                         ) from fexc
                     completed = False
+                    excl_inode: tuple[int, int] | None = None
                     try:
+                        fst = os.fstat(excl_fd)
+                        excl_inode = (fst.st_dev, fst.st_ino)
                         view = memoryview(payload)
                         written = 0
                         while written < len(view):
@@ -831,12 +890,29 @@ def atomic_write_contained(
                         os.fsync(excl_fd)
                         completed = True
                     finally:
-                        os.close(excl_fd)
-                        if not completed:
+                        close_err: OSError | None = None
+                        try:
+                            if not completed and excl_inode is not None:
+                                try:
+                                    cur_st = os.lstat(leaf, dir_fd=dir_fd)
+                                    if (cur_st.st_dev, cur_st.st_ino) == excl_inode:
+                                        os.unlink(leaf, dir_fd=dir_fd)
+                                except OSError:
+                                    pass
+                        finally:
                             try:
-                                os.unlink(leaf, dir_fd=dir_fd)
-                            except OSError:
-                                pass
+                                os.close(excl_fd)
+                            except OSError as cexc:
+                                close_err = cexc
+                        if close_err is not None and completed:
+                            if excl_inode is not None:
+                                try:
+                                    cur_st = os.lstat(leaf, dir_fd=dir_fd)
+                                    if (cur_st.st_dev, cur_st.st_ino) == excl_inode:
+                                        os.unlink(leaf, dir_fd=dir_fd)
+                                except OSError:
+                                    pass
+                            raise close_err
             else:
                 os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 tmp_name = None
@@ -996,7 +1072,13 @@ def _read_repo_research_config(
     return parsed
 
 
-def _apply_policy_layer(policy: dict[str, Any], raw: Mapping[str, Any], *, strict_paths: bool) -> str:
+def _apply_policy_layer(
+    policy: dict[str, Any],
+    raw: Mapping[str, Any],
+    *,
+    strict_paths: bool,
+    strict_slug: bool = False,
+) -> str:
     """Merge non-empty policy fields from one config layer; return validated root_dir or ''."""
     found_dir = ""
     for dir_key in ("root_dir", "default_dir", "research_dir", "rootDir", "defaultDir", "researchDir"):
@@ -1043,9 +1125,35 @@ def _apply_policy_layer(policy: dict[str, Any], raw: Mapping[str, Any], *, stric
 
     raw_slug = raw.get("topic_slug", raw.get("topicSlug"))
     if isinstance(raw_slug, str) and raw_slug.strip():
-        policy["topic_slug"] = raw_slug.strip()
+        try:
+            policy["topic_slug"] = validate_topic_slug_hint(raw_slug)
+        except ResearchPathError as exc:
+            if strict_slug:
+                raise ResearchConfigError(f"Invalid research.topic_slug {raw_slug!r}: {exc}") from exc
+            policy["topic_slug"] = ""
 
     return found_dir
+
+
+def validate_topic_slug_hint(raw: str) -> str:
+    """Validate an optional ``research.topic_slug`` hint as a single contained directory segment."""
+    if not isinstance(raw, str):
+        raise ResearchPathError(f"Topic slug must be a string, got {type(raw).__name__}")
+    text = raw.strip()
+    if not text:
+        return ""
+    if (
+        text in (".", "..")
+        or text.startswith(".")
+        or "/" in text
+        or "\\" in text
+        or "\0" in text
+        or any(ord(ch) < 32 for ch in text)
+        or ntpath.splitdrive(text)[0]
+        or text.lower() in FORBIDDEN_RESEARCH_ROOTS
+    ):
+        raise ResearchPathError(f"Invalid topic_slug (must be a single safe directory name): {raw!r}")
+    return text
 
 
 def resolve_research_root(
@@ -1101,7 +1209,9 @@ def resolve_research_root(
             "auto_index_on_closeout", "privacy_check", "preserve_race_losers",
         ):
             effective_policy[key] = validated_cfg[key]
-        user_dir = _apply_policy_layer(effective_policy, raw_user_research, strict_paths=True)
+        user_dir = _apply_policy_layer(
+            effective_policy, raw_user_research, strict_paths=True, strict_slug=strict_config,
+        )
         if user_dir:
             relative_dir = user_dir
             source = "user_config"
@@ -1125,7 +1235,9 @@ def resolve_research_root(
         if not pack.research:
             continue
         pack_research_by_id[pack.pack_id] = dict(pack.research)
-        pack_dir = _apply_policy_layer(effective_policy, pack.research, strict_paths=True)
+        pack_dir = _apply_policy_layer(
+            effective_policy, pack.research, strict_paths=True, strict_slug=strict_config,
+        )
         effective_policy["source_pack"] = pack.pack_id
         if pack_dir:
             rule_dir_chosen = pack_dir
@@ -1142,7 +1254,9 @@ def resolve_research_root(
             and val != ""
         }
         if inherited_pack_map:
-            pack_dir = _apply_policy_layer(effective_policy, inherited_pack_map, strict_paths=True)
+            pack_dir = _apply_policy_layer(
+                effective_policy, inherited_pack_map, strict_paths=True, strict_slug=strict_config,
+            )
             effective_policy.setdefault("source_pack", spec_obj.source_pack)
             if pack_dir and not rule_dir_chosen:
                 rule_dir_chosen = pack_dir
@@ -1167,7 +1281,9 @@ def resolve_research_root(
             and val != ""
         }
         if inherited_pack_map:
-            pack_dir = _apply_policy_layer(effective_policy, inherited_pack_map, strict_paths=True)
+            pack_dir = _apply_policy_layer(
+                effective_policy, inherited_pack_map, strict_paths=True, strict_slug=strict_config,
+            )
             effective_policy.setdefault("source_pack", str(spec_obj["source_pack"]))
             if pack_dir and not rule_dir_chosen:
                 rule_dir_chosen = pack_dir
@@ -1178,7 +1294,9 @@ def resolve_research_root(
     # Layer 4: Project repo config (<workspace_root>/.hflow/research.json)
     repo_cfg = _read_repo_research_config(workspace_root, strict_config=strict_config, warnings=warnings)
     if repo_cfg:
-        repo_dir = _apply_policy_layer(effective_policy, repo_cfg, strict_paths=True)
+        repo_dir = _apply_policy_layer(
+            effective_policy, repo_cfg, strict_paths=True, strict_slug=strict_config,
+        )
         if repo_dir:
             relative_dir = repo_dir
             source = "repo_config"
@@ -1226,7 +1344,9 @@ def resolve_research_root(
                 if k not in ("_explicit_fields", "source_pack") and v is not None and v != ""
             }
     if spec_map:
-        spec_dir = _apply_policy_layer(effective_policy, spec_map, strict_paths=True)
+        spec_dir = _apply_policy_layer(
+            effective_policy, spec_map, strict_paths=True, strict_slug=strict_config,
+        )
         if spec_dir:
             relative_dir = spec_dir
             source = "spec"
@@ -1624,8 +1744,8 @@ def _walk_contained_rel_files_nofollow(
 
 def is_root_index_rel(rel: str, research_dir: str) -> bool:
     """Return True only for the top-level ``<research_dir>/INDEX.md`` path (case-insensitively), never nested files."""
-    norm_rel = str(rel or "").replace("\\", "/").strip("/")
-    norm_root = str(research_dir or "").replace("\\", "/").strip("/")
+    norm_rel = str(rel or "").strip("/")
+    norm_root = str(research_dir or "").strip("/")
     if not norm_root:
         return norm_rel.casefold() == INDEX_FILENAME.casefold()
     return norm_rel.casefold() == f"{norm_root}/{INDEX_FILENAME}".casefold()
@@ -2131,6 +2251,7 @@ def sync_index(
     run_id: str = "",
     ledger: Any = None,
     path_filter: Callable[[str], bool] | None = None,
+    emit_event: bool = True,
 ) -> dict[str, Any]:
     """Deterministically rebuild or drift-check ``<research_dir>/INDEX.md``."""
     resolution = resolve_research_root(
@@ -2196,17 +2317,18 @@ def sync_index(
     if changed:
         atomic_write_contained(resolution.workspace_root, index_parts, rendered)
         updated = True
-        event_id = _emit_research_event(
-            ledger,
-            run_id,
-            "research.indexed",
-            {
-                "research_dir": resolution.relative_dir,
-                "index_path": index_rel,
-                "topic_count": len(topics),
-            },
-            home=home,
-        )
+        if emit_event:
+            event_id = _emit_research_event(
+                ledger,
+                run_id,
+                "research.indexed",
+                {
+                    "research_dir": resolution.relative_dir,
+                    "index_path": index_rel,
+                    "topic_count": len(topics),
+                },
+                home=home,
+            )
 
     return {
         "ok": True,
@@ -3541,10 +3663,10 @@ def _execute_promote_phases_2_and_3(
             return False
         cand_body_norm = _norm_summary_body(cand_body)
         disk_body_norm = _norm_summary_body(disk_body)
-        if cand_body_norm:
+        if cand_body_norm.strip():
             if disk_body_norm != cand_body_norm:
                 return False
-        elif cand_fm:
+        else:
             expected_title = _clean_single_line(
                 title
                 or _scalar_str(cand_fm.get("title"))
@@ -3557,8 +3679,6 @@ def _execute_promote_phases_2_and_3(
             )
             if disk_body_norm != expected_stub:
                 return False
-        else:
-            return False
         if cand_fm:
             for key, val in cand_fm.items():
                 if key in _auto_rewritten_summary_keys:
@@ -4152,7 +4272,24 @@ def build_worker_research_persistence_directive(
 
     scope_mode, matched_files = _classify_research_write_scope(allowed_paths, norm_dir)
     if scope_mode == "dir":
-        safe_topic_dir = _clean_single_line(topic_dir, max_len=200).replace("`", "")
+        safe_topic_dir = ""
+        raw_td = str(topic_dir or "").strip()
+        if raw_td and "\\" not in raw_td and "\0" not in raw_td and not any(ord(c) < 32 for c in raw_td):
+            cleaned_td = raw_td.strip("/")
+            prefix_td = f"{norm_dir}/"
+            if cleaned_td.startswith(prefix_td):
+                rest_td = cleaned_td[len(prefix_td) :]
+                rest_segs = [s for s in rest_td.split("/") if s]
+                if (
+                    rest_segs
+                    and all(
+                        s not in (".", "..")
+                        and not s.startswith(".")
+                        and s.lower() not in FORBIDDEN_RESEARCH_ROOTS
+                        for s in rest_segs
+                    )
+                ):
+                    safe_topic_dir = _clean_single_line(f"{norm_dir}/{'/'.join(rest_segs)}/", max_len=200).replace("`", "")
         dest_hint = safe_topic_dir or f"{norm_dir}/<YYYY-MM-DD>-<slug>/"
         return (
             f"{WORKER_RESEARCH_PERSISTENCE_HEADER}\n"
@@ -4642,7 +4779,7 @@ def discover_worktree_research(
             "diff",
             "--name-only",
             "-z",
-            "--diff-filter=ACMR",
+            "--diff-filter=ACMRT",
             f"{clean_base}..HEAD",
         )
         if diff_res.returncode == 0 and diff_res.stdout:

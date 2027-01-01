@@ -2918,7 +2918,11 @@ def _build_launch_research_directive(
         return ""
     if not bool(resolution.effective_policy.get("inject_directive", True)):
         return ""
-    topic_slug = str(resolution.effective_policy.get("topic_slug") or "").strip()
+    raw_slug = str(resolution.effective_policy.get("topic_slug") or "").strip()
+    try:
+        topic_slug = research_mod.validate_topic_slug_hint(raw_slug) if raw_slug else ""
+    except Exception:
+        topic_slug = ""
     topic_dir = f"{resolution.relative_dir}/{topic_slug}/" if topic_slug else ""
     try:
         return research_mod.build_worker_research_persistence_directive(

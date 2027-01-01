@@ -2544,3 +2544,274 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             ev for ev in self.ledger.list_events(gate_run_id) if ev.type == "research.indexed"
         ]
         self.assertEqual(indexed_events, [])
+
+    def test_vrd_5dfec_literal_brackets_lock_no_fallback_excl_cleanup_typechange_index_bs_post_rule_and_topic_slug(self):
+        import errno as _errno
+        from hflow import delivery, qa_closeout, repo_rules, v1_driver
+        from hflow.executor import HerdrFleetWorkerExecutor
+
+        # P0 #1: Literal paths containing brackets (e.g. 'web/[id].tsx') must match literally,
+        # never as a character-class glob authorizing 'web/i.tsx'.
+        self.assertTrue(qa_closeout._allowed_research_path("web/[id].tsx", ["web/[id].tsx"]))
+        self.assertFalse(qa_closeout._allowed_research_path("web/i.tsx", ["web/[id].tsx"]))
+        self.assertTrue(delivery._path_in_allowed("web/[id].tsx", ["web/[id].tsx"]))
+        self.assertFalse(delivery._path_in_allowed("web/i.tsx", ["web/[id].tsx"]))
+
+        wt_br = self._branch_worktree("hf-bracket-literal")
+        self.write(wt_br / "web/i.tsx", "export const x = 1;\n")
+        br_spec = ExecutionSpec(
+            self.spec.task_id, self.spec.project, str(self.repo), "Bracket literal scope", "Reject web/i.tsx",
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=False),
+            target_branch="main",
+        )
+        res_br_reject = run_closeout(
+            br_spec, repo_path=str(self.repo), work_dir=str(wt_br),
+            work_branch="hf-bracket-literal", target_branch="main", apply=True,
+            allowed_paths=["web/[id].tsx"],
+        )
+        self.assertFalse(res_br_reject.ok)
+        self.assertIn("outside allowed_paths", res_br_reject.summary)
+
+        # P0 #2: _resolve_repo_lock_path resolves .git directly without spawning git (immune to git timeouts)
+        # and fails closed on corrupt .git pointer files without falling back to HFLOW_HOME/locks.
+        with patch.object(research, "_run_git", side_effect=AssertionError("must not shell out to git")):
+            lock_main = research._resolve_repo_lock_path(self.repo, self.home)
+            lock_wt = research._resolve_repo_lock_path(wt_br, self.home)
+        self.assertEqual(lock_main, (self.repo / ".git" / "hflow-research.lock").resolve())
+        self.assertTrue(str(lock_wt).endswith("hflow-research.lock"))
+        self.assertIn(".git", str(lock_wt))
+        broken_git_dir = self.root / "broken-git-repo"
+        broken_git_dir.mkdir()
+        (broken_git_dir / ".git").write_text("not a gitdir pointer\n", encoding="utf-8")
+        with self.assertRaisesRegex(research.ResearchError, "Malformed .git"):
+            research._resolve_repo_lock_path(broken_git_dir, self.home)
+
+        # P0 #3: Exclusive O_EXCL fallback must (a) preserve a concurrent replacement file (different inode)
+        # and (b) still unlink its own partial file if os.close raises OSError.
+        research.init_topic(self.repo, slug="excl-safety", date="2027-01-01", title="Exclusive Safety")
+        excl_topic_dir = self.repo / "docs/research/2027-01-01-excl-safety"
+        real_write = os.write
+        real_close = os.close
+
+        # (a) Concurrent writer replaces leaf before cleanup runs -> replacement must NOT be deleted
+        replaced = {"done": False}
+        write_count = {"n": 0}
+
+        def replace_and_fail(fd, buf):
+            write_count["n"] += 1
+            if write_count["n"] == 2 and not replaced["done"]:
+                replaced["done"] = True
+                tmp_rep = excl_topic_dir / ".rep-tmp"
+                tmp_rep.write_bytes(b"# Replacement Winner\n")
+                os.replace(tmp_rep, excl_topic_dir / "race-rep.md")
+                raise OSError(_errno.ENOSPC, "disk full")
+            return real_write(fd, buf)
+
+        with (
+            patch.object(os, "link", side_effect=OSError(_errno.EPERM, "no hard links")),
+            patch.object(os, "write", side_effect=replace_and_fail),
+        ):
+            with self.assertRaises(OSError):
+                research.atomic_write_contained(
+                    self.repo,
+                    ("docs", "research", "2027-01-01-excl-safety", "race-rep.md"),
+                    b"# Original Attempt\n",
+                    exclusive=True,
+                )
+        self.assertEqual((excl_topic_dir / "race-rep.md").read_bytes(), b"# Replacement Winner\n")
+
+        # (b) os.close error after write must still clean up our own file
+        close_failed = {"done": False}
+        seen_excl_fd = {"fd": None}
+        real_open = os.open
+
+        def track_excl_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if path == "close-err.md" and (flags & os.O_EXCL):
+                seen_excl_fd["fd"] = fd
+            return fd
+
+        def fail_excl_close(fd):
+            real_close(fd)
+            if fd == seen_excl_fd["fd"] and not close_failed["done"]:
+                close_failed["done"] = True
+                raise OSError(_errno.EIO, "delayed close I/O error")
+
+        with (
+            patch.object(os, "link", side_effect=OSError(_errno.EPERM, "no hard links")),
+            patch.object(os, "open", side_effect=track_excl_open),
+            patch.object(os, "close", side_effect=fail_excl_close),
+        ):
+            with self.assertRaises(OSError):
+                research.atomic_write_contained(
+                    self.repo,
+                    ("docs", "research", "2027-01-01-excl-safety", "close-err.md"),
+                    b"# Partial Close Err\n",
+                    exclusive=True,
+                )
+        self.assertFalse((excl_topic_dir / "close-err.md").exists())
+
+        # P0 #4: Committed Git type-change (tracked symlink -> regular Markdown file) discovered
+        if os.sep == "/":
+            self.write(self.repo / "docs/research/2027-01-01-tc/target.txt", "target\n")
+            os.symlink("target.txt", self.repo / "docs/research/2027-01-01-tc/report.md")
+            self.git("add", "-f", "docs/research/2027-01-01-tc", cwd=self.repo)
+            self.git("commit", "-qm", "Track symlink under research dir")
+            tc_base = self.git("rev-parse", "HEAD")
+
+            wt_tc = self._branch_worktree("hf-typechange-doc")
+            (wt_tc / "docs/research/2027-01-01-tc/report.md").unlink()
+            self.write(wt_tc / "docs/research/2027-01-01-tc/report.md", "# Regular Markdown Now\n")
+            self.git("add", "-f", "docs/research/2027-01-01-tc/report.md", cwd=wt_tc)
+            self.git("commit", "-qm", "Replace symlink with regular research doc", cwd=wt_tc)
+            disc_tc = research.discover_worktree_research(wt_tc, research_dir="docs/research", base_sha=tc_base)
+            self.assertIn("docs/research/2027-01-01-tc/report.md", disc_tc["committed_new"])
+            self.assertTrue(
+                v1_driver._worktree_unmerged_research_reason(wt_tc, str(self.repo), "hf-typechange-doc", tc_base)
+            )
+
+            # P0 #5: POSIX file named 'INDEX.md\' is NOT treated as generated root INDEX.md
+            self.assertFalse(research.is_root_index_rel("docs/research/INDEX.md\\", "docs/research"))
+            wt_idx_bs = self._branch_worktree("hf-index-bs")
+            idx_bs_path = wt_idx_bs / "docs/research" / "INDEX.md\\"
+            idx_bs_path.parent.mkdir(parents=True, exist_ok=True)
+            idx_bs_path.write_bytes(b"# Distinct Backslash Index File\n")
+            run_ibs = self.record_run("run-index-bs")
+            self.ledger.register_attempt(
+                run_ibs["run_id"], self.spec.task_id, "att-ibs", runner="mock",
+                work_dir=str(wt_idx_bs), branch="hf-index-bs", status="completed",
+            )
+            salvage_ibs = research.salvage_worktree_research(
+                wt_idx_bs, ledger=self.ledger, run_id=run_ibs["run_id"],
+                task_id=self.spec.task_id, attempt_id="att-ibs",
+                research_dir="docs/research", base_sha=tc_base,
+            )
+            self.assertTrue(salvage_ibs["salvaged"], salvage_ibs)
+            self.assertEqual(salvage_ibs["count"], 1)
+            self.assertEqual(Path(salvage_ibs["uris"][0]).read_bytes(), b"# Distinct Backslash Index File\n")
+
+        # P0 #6: Post-index repository rule check rejects generated INDEX.md and rolls it back cleanly
+        wt_pr = self._branch_worktree("hf-post-index-rule")
+        self.write(
+            wt_pr / "docs/research/2027-01-01-postrule/SUMMARY.md",
+            "---\ntopic_id: 2027-01-01-postrule\ntitle: Post Rule\ndate: 2027-01-01\nstatus: active\n---\n# Post Rule\n",
+        )
+        self.git("add", "-f", "docs/research/2027-01-01-postrule/SUMMARY.md", cwd=wt_pr)
+        self.git("commit", "-qm", "Add post-rule research doc", cwd=wt_pr)
+        pr_index = wt_pr / "docs/research/INDEX.md"
+        if pr_index.exists():
+            pr_index.unlink()
+        pr_run_id = self.record_run("run-post-index-rule")["run_id"]
+        pr_spec = ExecutionSpec(
+            self.spec.task_id, self.spec.project, str(self.repo), "Post-index rule", "Reject generated index",
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=False),
+            target_branch="main",
+        )
+
+        def reject_if_index_exists(_repo, **kwargs):
+            from types import SimpleNamespace
+            wdir = Path(kwargs["work_dir"])
+            if (wdir / "docs/research/INDEX.md").exists():
+                return SimpleNamespace(
+                    stage="closeout", passed=False, blocked=True,
+                    summary="INDEX.md forbidden by repo rule", matched_packs=[], results=[],
+                )
+            return SimpleNamespace(
+                stage="closeout", passed=True, blocked=False,
+                summary="ok", matched_packs=[], results=[],
+            )
+
+        with patch.object(repo_rules, "evaluate_repo_rules", side_effect=reject_if_index_exists):
+            res_post_rule = run_closeout(
+                pr_spec, repo_path=str(self.repo), work_dir=str(wt_pr),
+                work_branch="hf-post-index-rule", target_branch="main", apply=True,
+                run_id=pr_run_id, ledger=self.ledger,
+            )
+        self.assertFalse(res_post_rule.ok)
+        self.assertIn("INDEX.md forbidden by repo rule", res_post_rule.summary)
+        self.assertFalse(pr_index.exists(), "Generated INDEX.md must be rolled back on post-index rule denial")
+        self.assertEqual(
+            [ev for ev in self.ledger.list_events(pr_run_id) if ev.type == "research.indexed"],
+            [],
+        )
+
+        # P0 #7: Frontmatter-only summary.md with trailing whitespace AND comment-only frontmatter retry idempotently
+        ws_fm_src = self.root / "ws_fm/summary.md"
+        ws_fm_src.parent.mkdir(parents=True, exist_ok=True)
+        ws_fm_src.write_bytes(b"---\ntitle: Trailing WS Frontmatter\n---\n   \t  \n")
+        self.assertEqual(
+            research.promote_research(
+                self.repo, topic_ref="ws-fm-retry", create_topic=True, date="2027-01-01",
+                from_paths=[ws_fm_src], on_conflict="fail",
+            )["items"][0]["status"],
+            "created",
+        )
+        self.assertEqual(
+            research.promote_research(
+                self.repo, topic_ref="ws-fm-retry", create_topic=True, date="2027-01-01",
+                from_paths=[ws_fm_src], on_conflict="fail",
+            )["items"][0]["status"],
+            "unchanged",
+        )
+
+        cmt_fm_src = self.root / "cmt_fm/summary.md"
+        cmt_fm_src.parent.mkdir(parents=True, exist_ok=True)
+        cmt_fm_src.write_bytes(b"---\n# only a comment\n---\n")
+        self.assertEqual(
+            research.promote_research(
+                self.repo, topic_ref="cmt-fm-retry", create_topic=True, date="2027-01-01",
+                from_paths=[cmt_fm_src], on_conflict="fail",
+            )["items"][0]["status"],
+            "created",
+        )
+        self.assertEqual(
+            research.promote_research(
+                self.repo, topic_ref="cmt-fm-retry", create_topic=True, date="2027-01-01",
+                from_paths=[cmt_fm_src], on_conflict="fail",
+            )["items"][0]["status"],
+            "unchanged",
+        )
+
+        # P1 #8: qa_closeout._sync_research_index syncs INDEX.md for APFS case-alias committed files
+        wt_ai = self._branch_worktree("hf-apfs-auto-index")
+        self.write(
+            wt_ai / "DOCS/RESEARCH/2027-01-01-apfsidx/SUMMARY.md",
+            "---\ntopic_id: 2027-01-01-apfsidx\ntitle: APFS Auto Index\ndate: 2027-01-01\nstatus: active\n---\n# APFS\n",
+        )
+        is_ci_fs = (wt_ai / "docs/research/2027-01-01-apfsidx/SUMMARY.md").exists()
+        if is_ci_fs:
+            ai_base = self.git("rev-parse", "HEAD", cwd=wt_ai)
+            self.git("add", "-f", "DOCS/RESEARCH/2027-01-01-apfsidx/SUMMARY.md", cwd=wt_ai)
+            self.git("commit", "-qm", "Commit APFS uppercase research", cwd=wt_ai)
+            ai_notes: list[str] = []
+            gen_idx = qa_closeout._sync_research_index(
+                wt_ai, self.spec, "docs/research", {},
+                base=ai_base, in_scope=lambda _p: True,
+                git=lambda *args: qa_closeout._default_closeout_cmd(list(args), cwd=str(wt_ai)),
+                note=ai_notes.append, run_id="",
+            )
+            self.assertIsNotNone(gen_idx, ai_notes)
+            self.assertTrue((wt_ai / "docs/research/INDEX.md").is_file())
+            self.assertIn("APFS Auto Index", (wt_ai / "docs/research/INDEX.md").read_text(encoding="utf-8"))
+
+        # P1 #10: research.topic_slug traversal '../other-notes' fails strict config and never escapes in worker briefing
+        bad_slug_policy = ResearchPolicy.from_dict({"topicSlug": "../other-notes"})
+        with self.assertRaises(research.ResearchConfigError):
+            research.resolve_research_root(self.repo, spec_policy=bad_slug_policy, strict_config=True)
+        bad_spec = ExecutionSpec(
+            "task-bad-slug", "proj", str(self.repo), "Bad slug", "Do not escape",
+            research=bad_slug_policy,
+        )
+        ex_bs = HerdrFleetWorkerExecutor(bad_spec, ledger=self.ledger)
+        dir_text = ex_bs._research_persistence_directive(
+            "", runner="codex", role="worker", readonly=False,
+            allowed_paths=["docs/research/**"], work_dir=str(self.repo),
+        )
+        self.assertIn("docs/research/<YYYY-MM-DD>-<slug>/", dir_text)
+        self.assertNotIn("../other-notes", dir_text)
+        direct_bad = research.build_worker_research_persistence_directive(
+            research_dir="docs/research", runner="codex",
+            allowed_paths=["docs/research/**"], topic_dir="docs/research/../other-notes/",
+        )
+        self.assertIn("docs/research/<YYYY-MM-DD>-<slug>/", direct_bad)
+        self.assertNotIn("../other-notes", direct_bad)

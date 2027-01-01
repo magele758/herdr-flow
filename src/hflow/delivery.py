@@ -363,24 +363,29 @@ def _path_in_allowed(rel_path: str, allowed_paths: list[str]) -> bool:
         return True
     if not allowed_paths:
         return False
-    non_bs_patterns: list[str] = []
+    literal_patterns: list[str] = []
+    glob_patterns: list[str] = []
     for raw_pat in allowed_paths:
         pat = str(raw_pat or "")
         if not pat:
             continue
-        if "\\" in pat:
-            try:
-                if Path(norm_path).is_relative_to(Path(pat)):
-                    return True
-            except ValueError:
-                pass
-            continue
-        non_bs_patterns.append(pat)
-    if not non_bs_patterns:
+        if "\0" in pat or pat.startswith("/") or ".." in Path(pat).parts:
+            return False
+        if "\\" in pat or not any(ch in pat for ch in "*?"):
+            literal_patterns.append(pat)
+        else:
+            glob_patterns.append(pat)
+    for pat in literal_patterns:
+        try:
+            if Path(norm_path).is_relative_to(Path(pat)):
+                return True
+        except ValueError:
+            pass
+    if not glob_patterns:
         return False
     from . import memory
     try:
-        return bool(memory.path_matches_scope(norm_path, non_bs_patterns))
+        return bool(memory.path_matches_scope(norm_path, glob_patterns))
     except Exception:
         # Fail closed on malformed scope patterns instead of falling back to slash-crossing fnmatch.
         return False
@@ -2481,14 +2486,15 @@ class DeliveryEngine:
             return False, (status_proc.stderr or status_proc.stdout or "git status failed").strip()
         dirty = qa_closeout._closeout_dirty_paths(status_proc.stdout)
         research_dir, research_enabled, _ = qa_closeout._research_root_and_policy(Path(work), spec)
-        index_path = f"{research_dir}/INDEX.md"
         index_protected = False
         outside: list[str] = []
         if spec.paths:
             outside = [p for p in dirty if not _path_in_allowed(p, spec.paths)]
             if outside and not selective:
                 return False, "Uncommitted changes outside allowed_paths: " + ", ".join(map(repr, outside))
-            index_protected = index_path in outside
+            index_protected = bool(research_dir) and any(
+                research.is_root_index_rel(p, research_dir) for p in outside
+            )
             for path in outside:
                 del dirty[path]
         if research_dir and research_enabled and not index_protected:
@@ -2510,15 +2516,67 @@ class DeliveryEngine:
                             diff_base = cand_base
                 except Exception:
                     diff_base = ""
+            work_path = Path(work)
+            index_parts = (*tuple(research_dir.split("/")), research.INDEX_FILENAME)
+            had_index_before = False
+            prior_index_bytes: bytes | None = None
+            try:
+                prior_index_bytes = research.read_regular_contained(work_path, index_parts)
+                had_index_before = True
+            except Exception:
+                had_index_before = False
             generated = qa_closeout._sync_research_index(
-                Path(work), spec, research_dir, dirty,
+                work_path, spec, research_dir, dirty,
                 base=diff_base,
                 in_scope=lambda p: not spec.paths or _path_in_allowed(p, spec.paths),
                 git=lambda *args: self._cmd(list(args), cwd=work, timeout=15),
                 note=lambda text: _append_delivery_note(result, text), run_id=result.run_id, ledger=self.ledger,
                 excluded_dirty=outside,
+                emit_event=False,
             )
             if generated:
+                def _rollback_delivery_index() -> None:
+                    try:
+                        if had_index_before and prior_index_bytes is not None:
+                            research.atomic_write_contained(work_path, index_parts, prior_index_bytes)
+                        else:
+                            idx_file = work_path.joinpath(*generated.split("/"))
+                            if idx_file.exists() and not idx_file.is_symlink():
+                                idx_file.unlink()
+                    except Exception:
+                        pass
+
+                repo_target = Path(result.repo_path or work)
+                try:
+                    post_rules = repo_rules.evaluate_repo_rules(
+                        repo_target,
+                        stage="release",
+                        work_dir=work_path,
+                        target_sha=head_sha,
+                        base_sha=target_sha or diff_base,
+                        apply=True,
+                        run_id=result.run_id,
+                        repo_hint=repo_target,
+                    )
+                except ValueError as exc:
+                    _rollback_delivery_index()
+                    return False, f"Repository rules: {exc}"
+                if post_rules.blocked or not post_rules.passed:
+                    _rollback_delivery_index()
+                    return False, post_rules.summary or "Blocked by repository rules"
+                if result.run_id:
+                    try:
+                        research._emit_research_event(
+                            self.ledger,
+                            result.run_id,
+                            "research.indexed",
+                            {
+                                "research_dir": research_dir,
+                                "index_path": f"{research_dir}/{research.INDEX_FILENAME}",
+                            },
+                        )
+                    except Exception:
+                        pass
                 status_proc = self._cmd(
                     [*status_args, "--", f":(top,literal){generated}"], cwd=work, timeout=15,
                 )

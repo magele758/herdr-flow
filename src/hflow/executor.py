@@ -1372,7 +1372,11 @@ class HerdrFleetWorkerExecutor:
             return ""
         if not bool(resolution.effective_policy.get("inject_directive", True)):
             return ""
-        topic_slug = str(resolution.effective_policy.get("topic_slug") or "").strip()
+        raw_slug = str(resolution.effective_policy.get("topic_slug") or "").strip()
+        try:
+            topic_slug = research.validate_topic_slug_hint(raw_slug) if raw_slug else ""
+        except research.ResearchError:
+            topic_slug = ""
         topic_dir = f"{resolution.relative_dir}/{topic_slug}/" if topic_slug else ""
         try:
             return research.build_worker_research_persistence_directive(
