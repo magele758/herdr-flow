@@ -97,6 +97,8 @@ MAX_PROMOTE_FILES = 200
 MAX_PROMOTE_TOTAL_BYTES = 256 * 1024 * 1024  # 256 MiB
 MAX_TEXT_READ_BYTES = 16 * 1024 * 1024       # 16 MiB
 _PROMOTE_EVENT_CHUNK_SIZE = 25
+_PROMOTE_EVENT_MAX_PAYLOAD_BYTES = 12 * 1024  # Safely under ledger.MAX_EVENT_PAYLOAD_BYTES (16 KiB)
+_PROMOTE_EVENT_HARD_PAYLOAD_BYTES = 16 * 1024
 _GIT_TIMEOUT_SECS = 10
 _GIT_STRIP_ENV = frozenset({"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"})
 
@@ -906,6 +908,127 @@ def _rename_exclusive_at(dir_fd: int, src_name: str, dst_name: str) -> bool:
     raise OSError(err, os.strerror(err), dst_name)
 
 
+def _rename_swap_at(dir_fd: int, src_name: str, dst_name: str) -> bool:
+    """Atomically exchange ``src_name`` and ``dst_name`` inside ``dir_fd`` without destroying either inode.
+
+    Uses ``renameatx_np(..., RENAME_SWAP)`` on macOS and ``renameat2(..., RENAME_EXCHANGE)`` on Linux
+    so callers can inspect the displaced inode in private ``src_name`` after publication and restore
+    it atomically if a concurrent save intervened.
+    Returns ``True`` on success, raises ``FileNotFoundError`` on ``ENOENT``, raises ``OSError`` on
+    hard filesystem errors, and returns ``False`` only when the syscall is unavailable.
+    """
+    if os.sep != "/":
+        return False
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        src_b = os.fsencode(src_name)
+        dst_b = os.fsencode(dst_name)
+        if sys.platform == "darwin":
+            fn = getattr(libc, "renameatx_np", None)
+            if fn is None:
+                return False
+            fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+            rc = fn(dir_fd, src_b, dir_fd, dst_b, 0x00000002)  # RENAME_SWAP
+        elif sys.platform.startswith("linux"):
+            fn = getattr(libc, "renameat2", None)
+            if fn is None:
+                return False
+            fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+            rc = fn(dir_fd, src_b, dir_fd, dst_b, 0x00000002)  # RENAME_EXCHANGE
+        else:
+            return False
+    except OSError:
+        return False
+    if rc == 0:
+        return True
+    err = ctypes.get_errno()
+    if err == errno.ENOENT:
+        raise FileNotFoundError(err, os.strerror(err), dst_name)
+    if err in (errno.ENOSYS, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), errno.EINVAL):
+        return False
+    raise OSError(err, os.strerror(err), dst_name)
+
+
+def _verify_fd_matches_quad_and_sha(
+    dir_fd: int,
+    name: str,
+    expected_quad: tuple[int, int, int, int],
+    expected_sha256: str,
+) -> bool:
+    """Verify a parked private entry matches ``(st_dev, st_ino, st_size, st_mtime_ns)`` and SHA-256."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError:
+        return False
+    try:
+        st1 = os.fstat(fd)
+        if not stat.S_ISREG(st1.st_mode):
+            return False
+        if (st1.st_dev, st1.st_ino, st1.st_size, st1.st_mtime_ns) != expected_quad:
+            return False
+        if expected_sha256:
+            digest = hashlib.sha256()
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                digest.update(chunk)
+            if digest.hexdigest() != expected_sha256:
+                return False
+        st2 = os.fstat(fd)
+        return (
+            (st2.st_dev, st2.st_ino, st2.st_size, st2.st_mtime_ns) == expected_quad
+            and st2.st_ctime_ns == st1.st_ctime_ns
+        )
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _restore_displaced_after_swap(
+    dir_fd: int,
+    displaced_name: str,
+    leaf_name: str,
+    *,
+    staged_quad: tuple[int, int, int, int],
+    staged_sha256: str,
+) -> None:
+    """Restore an unexpectedly modified file parked at ``displaced_name`` back to ``leaf_name``.
+
+    Only unlinks ``displaced_name`` after proving it now holds our own staged inode, so neither
+    the first nor a second concurrent save can ever be lost.
+    """
+    try:
+        swapped_back = _rename_swap_at(dir_fd, displaced_name, leaf_name)
+    except FileNotFoundError:
+        try:
+            moved = _rename_exclusive_at(dir_fd, displaced_name, leaf_name)
+            if not moved:
+                os.link(displaced_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                os.unlink(displaced_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        return
+    except OSError:
+        return
+    if not swapped_back:
+        return
+    if _verify_fd_matches_quad_and_sha(dir_fd, displaced_name, staged_quad, staged_sha256):
+        try:
+            os.unlink(displaced_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        return
+    # A second concurrent writer replaced ``leaf_name`` between swaps: put the newer save back.
+    try:
+        _rename_swap_at(dir_fd, displaced_name, leaf_name)
+    except OSError:
+        pass
+
+
 def _atomic_write_contained_with_stat(
     root: Path | str,
     rel_parts: Sequence[str] | str | Path,
@@ -913,6 +1036,7 @@ def _atomic_write_contained_with_stat(
     *,
     exclusive: bool = False,
     expected_prior_stat: tuple[int, int, int, int, int] | None = None,
+    expected_prior_sha256: str | None = None,
     preserve_mode: int | None = None,
 ) -> tuple[Path, tuple[int, int, int, int, int], str]:
     """Atomically write ``data`` and return ``(target, (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns), sha256)``.
@@ -1062,8 +1186,64 @@ def _atomic_write_contained_with_stat(
                         raise ResearchConflictError(
                             f"Destination file changed concurrently before replace: {'/'.join(parts)}"
                         )
-                os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                tmp_name = None
+                    # Atomically swap staging file with target so the displaced inode is preserved
+                    # in private tmp_name and verified against expected quad + SHA-256 before unlink.
+                    try:
+                        swapped = _rename_swap_at(dir_fd, tmp_name, leaf)
+                    except FileNotFoundError as exc:
+                        raise ResearchConflictError(
+                            f"Destination file changed concurrently before replace: {'/'.join(parts)}"
+                        ) from exc
+                    except OSError as exc:
+                        raise ResearchPathError(
+                            f"Cannot atomically swap target {'/'.join(parts)}: {exc}"
+                        ) from exc
+                    if swapped:
+                        if not _verify_fd_matches_quad_and_sha(
+                            dir_fd,
+                            tmp_name,
+                            expected_prior_stat[:4],
+                            expected_prior_sha256 or "",
+                        ):
+                            displaced_name = tmp_name
+                            tmp_name = None
+                            _restore_displaced_after_swap(
+                                dir_fd,
+                                displaced_name,
+                                leaf,
+                                staged_quad=pre_pub_quad,
+                                staged_sha256=payload_sha256,
+                            )
+                            raise ResearchConflictError(
+                                f"Destination file changed concurrently during atomic swap: {'/'.join(parts)}"
+                            )
+                        try:
+                            os.unlink(tmp_name, dir_fd=dir_fd)
+                        except OSError:
+                            pass
+                        tmp_name = None
+                    else:
+                        try:
+                            cur_st2 = os.lstat(leaf, dir_fd=dir_fd)
+                        except FileNotFoundError as exc:
+                            raise ResearchConflictError(
+                                f"Destination file changed concurrently before replace: {'/'.join(parts)}"
+                            ) from exc
+                        if (
+                            cur_st2.st_dev,
+                            cur_st2.st_ino,
+                            cur_st2.st_size,
+                            cur_st2.st_mtime_ns,
+                            cur_st2.st_ctime_ns,
+                        ) != expected_prior_stat:
+                            raise ResearchConflictError(
+                                f"Destination file changed concurrently before replace: {'/'.join(parts)}"
+                            )
+                        os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                        tmp_name = None
+                else:
+                    os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    tmp_name = None
 
             # Record post-publication ctime only if the published entry still matches our staging inode.
             try:
@@ -1406,8 +1586,10 @@ def _rollback_index_if_unchanged(
             if had_before and prior_bytes is not None:
                 restore_mode = stat.S_IMODE(prior_mode) if prior_mode is not None else stat.S_IMODE(os.fstat(cur_fd).st_mode)
                 rb_open_mode = 0o000 if os.sep == "/" else 0o600
+                prior_sha256 = hashlib.sha256(prior_bytes).hexdigest()
                 tmp_name: str | None = None
                 tmp_fd: int | None = None
+                rb_quad: tuple[int, int, int, int] = (0, 0, 0, 0)
                 try:
                     for _ in range(16):
                         cand = f".hflow-rollback-{os.getpid()}-{uuid.uuid4().hex[:12]}"
@@ -1428,15 +1610,40 @@ def _rollback_index_if_unchanged(
                             written += os.write(tmp_fd, view[written:])
                         os.fchmod(tmp_fd, restore_mode)
                         os.fsync(tmp_fd)
+                        rb_st = os.fstat(tmp_fd)
+                        rb_quad = (rb_st.st_dev, rb_st.st_ino, rb_st.st_size, rb_st.st_mtime_ns)
                     finally:
                         os.close(tmp_fd)
                         tmp_fd = None
-                    # Final stat/ctime + full content recheck immediately before atomic replace.
+                    # Fast pre-check before kernel swap.
                     if not _matches_written():
                         return False
-                    os.replace(tmp_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    # Atomically swap staged rollback with live leaf so any intervening save is
+                    # parked safely in tmp_name instead of destroyed, verified by quad + SHA-256,
+                    # and restored atomically if it changed right up to the swap boundary.
+                    try:
+                        swapped = _rename_swap_at(dir_fd, tmp_name, leaf_name)
+                    except FileNotFoundError:
+                        return False
+                    if not swapped:
+                        return False
+                    if _verify_fd_matches_quad_and_sha(dir_fd, tmp_name, written_stat[:4], written_sha256):
+                        try:
+                            os.unlink(tmp_name, dir_fd=dir_fd)
+                        except OSError:
+                            pass
+                        tmp_name = None
+                        return True
+                    displaced_name = tmp_name
                     tmp_name = None
-                    return True
+                    _restore_displaced_after_swap(
+                        dir_fd,
+                        displaced_name,
+                        leaf_name,
+                        staged_quad=rb_quad,
+                        staged_sha256=prior_sha256,
+                    )
+                    return False
                 finally:
                     if tmp_fd is not None:
                         os.close(tmp_fd)
@@ -1448,8 +1655,47 @@ def _rollback_index_if_unchanged(
             else:
                 if not _matches_written():
                     return False
-                os.unlink(leaf_name, dir_fd=dir_fd)
-                return True
+                # Atomically move leaf_name to a private trash name BEFORE unlinking so any
+                # intervening save is verified by quad + SHA-256 and restored via exclusive rename
+                # instead of being deleted.
+                trash_name: str | None = None
+                for _ in range(16):
+                    cand_trash = f".hflow-rollback-trash-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+                    try:
+                        moved_excl = _rename_exclusive_at(dir_fd, leaf_name, cand_trash)
+                    except FileExistsError:
+                        continue
+                    except FileNotFoundError:
+                        return False
+                    if moved_excl:
+                        trash_name = cand_trash
+                        break
+                    try:
+                        os.lstat(cand_trash, dir_fd=dir_fd)
+                        continue
+                    except FileNotFoundError:
+                        pass
+                    os.rename(leaf_name, cand_trash, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    trash_name = cand_trash
+                    break
+                if trash_name is None:
+                    return False
+                if _verify_fd_matches_quad_and_sha(dir_fd, trash_name, written_stat[:4], written_sha256):
+                    try:
+                        os.unlink(trash_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                    return True
+                # Intervening save was moved to trash_name: restore it atomically without clobbering
+                # any newer concurrent creation at leaf_name.
+                try:
+                    restored = _rename_exclusive_at(dir_fd, trash_name, leaf_name)
+                    if not restored:
+                        os.link(trash_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                        os.unlink(trash_name, dir_fd=dir_fd)
+                except (FileExistsError, OSError):
+                    pass
+                return False
         except OSError:
             return False
         finally:
@@ -1477,6 +1723,48 @@ _HOST_CLI_HOME_ENV_VARS: tuple[str, ...] = (
 )
 
 
+def _paths_overlap_fs(a: Path, b: Path) -> bool:
+    """Return True if ``a`` and ``b`` are equal or nested, honoring APFS/Windows case-insensitivity and live inodes."""
+    if a == b or a.is_relative_to(b) or b.is_relative_to(a):
+        return True
+    if sys.platform in ("darwin", "win32"):
+        a_parts = tuple(p.casefold() for p in a.parts)
+        b_parts = tuple(p.casefold() for p in b.parts)
+        n = min(len(a_parts), len(b_parts))
+        if n > 0 and a_parts[:n] == b_parts[:n]:
+            return True
+
+    def _existing_ancestor_inodes(p: Path) -> set[tuple[int, int]]:
+        inodes: set[tuple[int, int]] = set()
+        cur = p
+        while True:
+            if cur == Path(cur.anchor):
+                break
+            try:
+                st = os.stat(cur)
+                inodes.add((st.st_dev, st.st_ino))
+            except OSError:
+                pass
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        return inodes
+
+    try:
+        st_b = os.stat(b)
+        if (st_b.st_dev, st_b.st_ino) in _existing_ancestor_inodes(a):
+            return True
+    except OSError:
+        pass
+    try:
+        st_a = os.stat(a)
+        if (st_a.st_dev, st_a.st_ino) in _existing_ancestor_inodes(b):
+            return True
+    except OSError:
+        pass
+    return False
+
+
 def _assert_not_host_cli_home(research_root: Path, environ: Mapping[str, str]) -> None:
     """Reject any research root overlapping a host coding-CLI home or config directory."""
     resolved_target = research_root.resolve(strict=False)
@@ -1498,12 +1786,12 @@ def _assert_not_host_cli_home(research_root: Path, environ: Mapping[str, str]) -
             cand = Path(raw_val).expanduser().resolve(strict=False)
         except (OSError, ValueError):
             continue
-        if cand == Path(cand.anchor) or cand == user_home:
+        if cand == Path(cand.anchor):
             continue
         candidates.append((env_key, cand))
 
     for label, cli_home in candidates:
-        if resolved_target == cli_home or resolved_target.is_relative_to(cli_home) or cli_home.is_relative_to(resolved_target):
+        if _paths_overlap_fs(resolved_target, cli_home):
             raise ResearchPathError(
                 f"Research directory must not overlap host coding-CLI home ({label}={cli_home}): {resolved_target}"
             )
@@ -2550,13 +2838,13 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
                 raise ResearchError("Malformed research index sentinel markers in INDEX.md")
         paragraph_lines.clear()
 
-    # CommonMark line endings are strictly CRLF, LF, or CR — never split on U+2028/U+2029/etc.
-    # Strip optional CommonMark container prefixes (blockquotes and list item markers) when
-    # checking raw HTML block openers so list/blockquote-contained <pre> or multiline HTML
-    # comments never expose sentinel examples as top-level generated markers.
-    _container_prefix_re = re.compile(
-        r"^(?: {0,3}>[ \t]?| {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)*"
-    )
+    # CommonMark 0.31.2 line endings are strictly CRLF, LF, or CR — never split on U+2028/U+2029.
+    # Track active CommonMark block containers (blockquotes and list items with their exact content
+    # column indentation) so container-nested <pre>/comments/declarations/fences with continuation
+    # indentation are parsed accurately AND automatically terminate when their enclosing container ends.
+    _thematic_break_re = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
+    _list_marker_re = re.compile(r"^( {0,3})([-+*]|(\d{1,9})[.)])(?:([ \t]+)|$)")
+    _bq_marker_re = re.compile(r"^ {0,3}>")
     # CommonMark §4.6 Rule 1: ANY of </pre>, </script>, </style>, </textarea> terminates Type 1.
     _html_type1_end_re = re.compile(r"</(?:pre|script|style|textarea)>", re.IGNORECASE)
     _html_type1_open_re = re.compile(r"^ {0,3}<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.IGNORECASE)
@@ -2564,102 +2852,304 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
     _html_type3_end_re = re.compile(r"\?>")
     _html_type4_end_re = re.compile(r">")
     _html_type5_end_re = re.compile(r"]]>")
+    _html_type6_open_re = re.compile(
+        r"^ {0,3}</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup"
+        r"|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset"
+        r"|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol"
+        r"|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr"
+        r"|track|ul)(?:[ \t>]|/>|$)",
+        re.IGNORECASE,
+    )
 
-    html_block_end_re: re.Pattern[str] | None = None
+    def _strip_cols(text: str, base_col: int, target_cols: int) -> tuple[bool, str, int]:
+        """Consume exactly ``target_cols`` leading whitespace columns (expanding tabs to 4-col stops)."""
+        col = base_col
+        consumed = 0
+        idx = 0
+        n = len(text)
+        while idx < n and consumed < target_cols:
+            ch = text[idx]
+            if ch == " ":
+                col += 1
+                consumed += 1
+                idx += 1
+            elif ch == "\t":
+                step = 4 - (col % 4)
+                if consumed + step > target_cols:
+                    leftover = (consumed + step) - target_cols
+                    return True, (" " * leftover) + text[idx + 1 :], base_col + target_cols
+                col += step
+                consumed += step
+                idx += 1
+            else:
+                return False, text, base_col
+        if consumed < target_cols:
+            return False, text, base_col
+        return True, text[idx:], base_col + target_cols
+
+    def _match_bq(text: str, base_col: int) -> tuple[bool, str, int]:
+        m = _bq_marker_re.match(text)
+        if not m:
+            return False, text, base_col
+        after = text[m.end() :]
+        col = base_col + m.end()
+        if after.startswith(" "):
+            return True, after[1:], col + 1
+        if after.startswith("\t"):
+            step = 4 - (col % 4)
+            return True, (" " * (step - 1)) + after[1:], col + 1
+        return True, after, col
+
+    def _match_list_open(text: str, base_col: int, *, in_para: bool) -> tuple[bool, int, str, int]:
+        if _thematic_break_re.match(text):
+            return False, 0, text, base_col
+        m = _list_marker_re.match(text)
+        if not m:
+            return False, 0, text, base_col
+        lead = len(m.group(1))
+        marker = m.group(2)
+        digits = m.group(3)
+        ws = m.group(4) or ""
+        after_marker = text[m.end(2) :]
+        is_empty_item = not after_marker.strip(" \t")
+        if in_para:
+            # CommonMark §5.2: only non-empty unordered items or ordered items starting at 1 interrupt paragraphs.
+            if is_empty_item:
+                return False, 0, text, base_col
+            if digits is not None and int(digits) != 1:
+                return False, 0, text, base_col
+        marker_end_col = base_col + lead + len(marker)
+        if is_empty_item:
+            return True, lead + len(marker) + 1, "", marker_end_col + 1
+        # Measure whitespace columns after the marker.
+        ws_cols = 0
+        c = marker_end_col
+        for ch in ws:
+            step = (4 - (c % 4)) if ch == "\t" else 1
+            ws_cols += step
+            c += step
+        if ws_cols >= 5:
+            # CommonMark indented-code-after-marker rule: only 1 column belongs to the marker.
+            _, rest_after_one, new_col = _strip_cols(after_marker, marker_end_col, 1)
+            return True, lead + len(marker) + 1, rest_after_one, new_col
+        return True, lead + len(marker) + ws_cols, text[m.end() :], marker_end_col + ws_cols
+
+    containers: list[tuple[str, int]] = []  # ("bq", 0) or ("list", req_indent_cols)
+    active_block: tuple[str, Any, int] | None = None
+    in_indented_code_depth: int | None = None
+    in_container_para = False
+
     for raw_line in (m.group(0) for m in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", existing) if m.group(0)):
         line = raw_line.rstrip("\r\n")
         stripped = line.strip(" \t\r\n")
-        if fence_char:
-            if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
-                fence_char = ""
-                fence_len = 0
-            offset += len(raw_line)
-            continue
-        if html_block_end_re is not None:
-            if html_block_end_re.search(line):
-                html_block_end_re = None
-            offset += len(raw_line)
-            continue
-        if in_indented_code:
-            if not stripped or _is_indented_code_line(line):
+
+        # Step 1: Match continuing open containers from outermost to innermost.
+        rest = line
+        cur_col = 0
+        matched_depth = 0
+        for kind, req_indent in containers:
+            if kind == "bq":
+                ok_bq, next_rest, next_col = _match_bq(rest, cur_col)
+                if not ok_bq:
+                    break
+                rest, cur_col = next_rest, next_col
+                matched_depth += 1
+            else:
+                if not rest.strip(" \t"):
+                    # Blank line stays inside an open list item (until next non-blank line checks indent).
+                    rest = ""
+                    matched_depth += 1
+                else:
+                    ok_ind, next_rest, next_col = _strip_cols(rest, cur_col, req_indent)
+                    if not ok_ind:
+                        break
+                    rest, cur_col = next_rest, next_col
+                    matched_depth += 1
+
+        rest_stripped = rest.strip(" \t\r\n")
+        has_closed_bq = any(kind == "bq" for kind, _ in containers[matched_depth:])
+
+        # Step 2: Close container-scoped blocks when their enclosing container ended.
+        if active_block is not None:
+            b_kind, b_arg, b_depth = active_block
+            if matched_depth < b_depth and (rest_stripped or has_closed_bq):
+                active_block = None
+            elif b_kind == "html_blank" and not rest_stripped:
+                active_block = None
+        if in_indented_code_depth is not None:
+            if matched_depth < in_indented_code_depth and (rest_stripped or has_closed_bq):
+                in_indented_code_depth = None
+
+        # Step 3: If an active fence or HTML block continues on this line, consume it.
+        if active_block is not None:
+            b_kind, b_arg, b_depth = active_block
+            if b_kind == "fence":
+                f_char, f_len = b_arg
+                if re.match(rf"^ {{0,3}}{re.escape(f_char)}{{{f_len},}}[ \t]*$", rest):
+                    active_block = None
                 offset += len(raw_line)
                 continue
-            in_indented_code = False
-        if not paragraph_lines and stripped and _is_indented_code_line(line):
-            in_indented_code = True
+            if b_kind == "html":
+                if b_arg.search(rest):
+                    active_block = None
+                offset += len(raw_line)
+                continue
+            if b_kind == "html_blank":
+                offset += len(raw_line)
+                continue
+
+        # Step 4: Drop containers that ended on this line.
+        if matched_depth < len(containers):
+            if rest_stripped or has_closed_bq:
+                if not containers[:matched_depth]:
+                    in_container_para = False
+                elif len(containers) != matched_depth:
+                    in_container_para = False
+                if paragraph_lines:
+                    _flush_paragraph()
+                containers = containers[:matched_depth]
+
+        # Step 5: Handle active indented code block.
+        if in_indented_code_depth is not None:
+            if not rest_stripped or _is_indented_code_line(rest):
+                offset += len(raw_line)
+                continue
+            in_indented_code_depth = None
+
+        # Step 6: Blank lines flush paragraphs and end container paragraphs.
+        if not rest_stripped:
+            _flush_paragraph()
+            in_container_para = False
             offset += len(raw_line)
             continue
-        open_match = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+
+        # Step 7: Open any new nested containers (blockquotes / list items) on this line.
+        opened_container = False
+        while True:
+            in_para_now = bool(paragraph_lines) if not containers else in_container_para
+            ok_bq, next_rest, next_col = _match_bq(rest, cur_col)
+            if ok_bq:
+                if not opened_container:
+                    _flush_paragraph()
+                    in_container_para = False
+                    opened_container = True
+                containers.append(("bq", 0))
+                rest, cur_col = next_rest, next_col
+                if not rest.strip(" \t"):
+                    break
+                continue
+            ok_li, req_ind, next_rest, next_col = _match_list_open(rest, cur_col, in_para=in_para_now)
+            if ok_li:
+                if not opened_container:
+                    _flush_paragraph()
+                    in_container_para = False
+                    opened_container = True
+                containers.append(("list", req_ind))
+                rest, cur_col = next_rest, next_col
+                if not rest.strip(" \t"):
+                    break
+                continue
+            break
+
+        rest_stripped = rest.strip(" \t\r\n")
+        if not rest_stripped:
+            offset += len(raw_line)
+            continue
+
+        in_para_now = bool(paragraph_lines) if not containers else in_container_para
+        # Step 8: Indented code block (cannot interrupt a paragraph).
+        if not in_para_now and _is_indented_code_line(rest):
+            in_indented_code_depth = len(containers)
+            offset += len(raw_line)
+            continue
+
+        # Step 9: Fenced code block opener (``` or ~~~).
+        open_match = re.match(r"^ {0,3}(`{3,}|~{3,})", rest)
         if open_match:
             marker = open_match.group(1)
-            rest = line[open_match.end():]
-            if marker[0] != "`" or "`" not in rest:
+            after_fence = rest[open_match.end() :]
+            if marker[0] != "`" or "`" not in after_fence:
                 _flush_paragraph()
-                fence_char = marker[0]
-                fence_len = len(marker)
+                in_container_para = False
+                active_block = ("fence", (marker[0], len(marker)), len(containers))
                 offset += len(raw_line)
                 continue
-        inner_line = _container_prefix_re.sub("", line)
-        inner_stripped = inner_line.strip(" \t\r\n")
-        # CommonMark §4.6 HTML block Type 1 (<pre>, <script>, <style>, <textarea>)
-        if _html_type1_open_re.match(inner_line):
+
+        # Step 10: CommonMark 0.31.2 §4.6 Raw HTML Blocks (Types 1–6).
+        # Type 1: <pre>, <script>, <style>, <textarea>
+        if _html_type1_open_re.match(rest):
             _flush_paragraph()
-            if not _html_type1_end_re.search(inner_line):
-                html_block_end_re = _html_type1_end_re
+            in_container_para = False
+            if not _html_type1_end_re.search(rest):
+                active_block = ("html", _html_type1_end_re, len(containers))
             offset += len(raw_line)
             continue
-        # CommonMark §4.6 HTML block Type 2 multi-line HTML comment (excluding top-level sentinels)
-        if (
-            re.match(r"^ {0,3}<!--", inner_line)
-            and not (line == inner_line and stripped in (INDEX_START_MARKER, INDEX_END_MARKER))
-            and "-->" not in inner_line[inner_line.index("<!--") + 4 :]
-        ):
+        # Type 2: <!-- ... -->
+        if re.match(r"^ {0,3}<!--", rest):
+            if containers:
+                # Inside a list item or blockquote: never a valid top-level generated sentinel.
+                _flush_paragraph()
+                in_container_para = False
+                if not _html_type2_end_re.search(rest):
+                    active_block = ("html", _html_type2_end_re, len(containers))
+                offset += len(raw_line)
+                continue
+            # Top-level multi-line HTML comment (excluding standalone sentinels and single-line malformed markers).
+            if stripped not in (INDEX_START_MARKER, INDEX_END_MARKER) and not _html_type2_end_re.search(rest):
+                _flush_paragraph()
+                active_block = ("html", _html_type2_end_re, 0)
+                offset += len(raw_line)
+                continue
+        # Type 3: <? ... ?>
+        if re.match(r"^ {0,3}<\?", rest):
             _flush_paragraph()
-            html_block_end_re = _html_type2_end_re
+            in_container_para = False
+            if not _html_type3_end_re.search(rest):
+                active_block = ("html", _html_type3_end_re, len(containers))
             offset += len(raw_line)
             continue
-        # CommonMark §4.6 HTML block Types 3 (<?), 4 (<![A-Z]), 5 (<![CDATA[)
-        if re.match(r"^ {0,3}<\?", inner_line):
+        # Type 5: <![CDATA[ ... ]]>
+        if re.match(r"^ {0,3}<!\[CDATA\[", rest):
             _flush_paragraph()
-            if not _html_type3_end_re.search(inner_line):
-                html_block_end_re = _html_type3_end_re
+            in_container_para = False
+            if not _html_type5_end_re.search(rest):
+                active_block = ("html", _html_type5_end_re, len(containers))
             offset += len(raw_line)
             continue
-        if re.match(r"^ {0,3}<!\[CDATA\[", inner_line):
+        # Type 4: <![A-Za-z] ... > (CommonMark 0.31.2 allows any ASCII letter, including <!doctype)
+        if re.match(r"^ {0,3}<![A-Za-z]", rest):
             _flush_paragraph()
-            if not _html_type5_end_re.search(inner_line):
-                html_block_end_re = _html_type5_end_re
+            in_container_para = False
+            if not _html_type4_end_re.search(rest):
+                active_block = ("html", _html_type4_end_re, len(containers))
             offset += len(raw_line)
             continue
-        if re.match(r"^ {0,3}<![A-Z]", inner_line):
+        # Type 6: standard block HTML tags (terminated by blank line or container exit)
+        if _html_type6_open_re.match(rest):
             _flush_paragraph()
-            if not _html_type4_end_re.search(inner_line):
-                html_block_end_re = _html_type4_end_re
+            in_container_para = False
+            active_block = ("html_blank", None, len(containers))
             offset += len(raw_line)
             continue
-        # Container-prefixed single-line sentinel (e.g. `- <!-- hflow-research-index:start -->`)
-        # is never a valid top-level generated marker; skip single-line container HTML comments.
-        if line != inner_line and inner_stripped.startswith("<!--") and inner_stripped.endswith("-->"):
+
+        # Step 11: ATX heading or thematic break leaf blocks.
+        if re.match(r"^ {0,3}#{1,6}(?:[ \t]|$)", rest) or _thematic_break_re.match(rest):
             _flush_paragraph()
+            in_container_para = False
+            if not containers:
+                paragraph_lines.append((offset, raw_line, line))
+                _flush_paragraph()
             offset += len(raw_line)
             continue
-        if not stripped:
-            _flush_paragraph()
-            offset += len(raw_line)
-            continue
-        if re.match(r"^ {0,3}#{1,6}(?:[ \t]|$)", line):
-            # CommonMark ATX heading is a leaf block; flush before and after so a following
-            # indented code block is not treated as paragraph continuation.
-            _flush_paragraph()
+
+        if containers:
+            in_container_para = True
+        else:
             paragraph_lines.append((offset, raw_line, line))
-            _flush_paragraph()
-            offset += len(raw_line)
-            continue
-        paragraph_lines.append((offset, raw_line, line))
         offset += len(raw_line)
 
     _flush_paragraph()
-    if fence_char:
+    if active_block is not None and active_block[0] == "fence" and active_block[2] == 0:
         raise ResearchError("Malformed research index sentinel markers in INDEX.md")
     if not starts and not ends:
         return None
@@ -2699,6 +3189,7 @@ def _emit_research_event(
     attempt_id: str = "",
     subject_sha: str = "",
     home: Path | None = None,
+    reject_truncated: bool = False,
 ) -> str:
     if not run_id:
         return ""
@@ -2729,9 +3220,16 @@ def _emit_research_event(
             subject_sha=subject_sha,
             payload=payload,
         )
-        return str(getattr(evt, "event_id", "") or "")
     except Exception:
+        if reject_truncated:
+            raise
         return ""
+    stored_payload = getattr(evt, "payload", None)
+    if reject_truncated and isinstance(stored_payload, dict) and stored_payload.get("truncated"):
+        raise ResearchError(
+            f"Ledger truncated {event_type} payload for run {run_id}; refusing to lose promoted destination tracking"
+        )
+    return str(getattr(evt, "event_id", "") or "")
 
 
 def _lstat_contained_exists(root_resolved: Path, parts: tuple[str, ...]) -> tuple[bool, bool]:
@@ -2920,6 +3418,7 @@ def sync_index(
                 rendered_bytes,
                 exclusive=not had_before,
                 expected_prior_stat=prior_stat if had_before else None,
+                expected_prior_sha256=hashlib.sha256(prior_bytes).hexdigest() if (had_before and prior_bytes is not None) else None,
                 preserve_mode=prior_mode if had_before else None,
             )
         except ResearchConflictError:
@@ -4628,6 +5127,59 @@ def _execute_promote_phases_2_and_3(
             for label, vlist in meta_violations_by_source.items():
                 warnings.append(f"Privacy warning in {label}: {', '.join(vlist[:5])}")
 
+    # Deduplicate surviving items per case-folded destination and pre-plan byte-bounded
+    # research.promoted event payloads BEFORE any writes so ledger's 16 KiB cap can never truncate.
+    surviving_by_dest: dict[str, dict[str, Any]] = {}
+    for item in items_out:
+        if item["surviving"]:
+            surviving_by_dest[item["dest"].casefold()] = item
+    surviving_event_items = list(surviving_by_dest.values())
+
+    def _build_promotion_payload(chunk_items: list[dict[str, Any]], *, include_sources: bool = True) -> dict[str, Any]:
+        payload_obj: dict[str, Any] = {
+            "topic_id": topic_id,
+            "repo_root": str(resolution.workspace_root),
+            "research_dir": resolution.relative_dir,
+            "topic_path": f"{resolution.relative_dir}/{topic_id}",
+            "promoted_files": [it["dest"] for it in chunk_items],
+            "sha256s": [it["sha256"] for it in chunk_items],
+        }
+        if include_sources:
+            payload_obj["source_uris"] = [it["source"] for it in chunk_items]
+        return payload_obj
+
+    def _payload_utf8_bytes(obj: dict[str, Any]) -> int:
+        return len(json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+    promotion_payloads: list[dict[str, Any]] = []
+    if run_id_clean and surviving_event_items:
+        cur_chunk: list[dict[str, Any]] = []
+        for item in surviving_event_items:
+            cand_chunk = [*cur_chunk, item]
+            if (
+                len(cand_chunk) <= _PROMOTE_EVENT_CHUNK_SIZE
+                and _payload_utf8_bytes(_build_promotion_payload(cand_chunk, include_sources=True))
+                <= _PROMOTE_EVENT_MAX_PAYLOAD_BYTES
+            ):
+                cur_chunk = cand_chunk
+                continue
+            if cur_chunk:
+                promotion_payloads.append(_build_promotion_payload(cur_chunk, include_sources=True))
+                cur_chunk = []
+            single_with_src = _build_promotion_payload([item], include_sources=True)
+            if _payload_utf8_bytes(single_with_src) <= _PROMOTE_EVENT_MAX_PAYLOAD_BYTES:
+                cur_chunk = [item]
+                continue
+            single_min = _build_promotion_payload([item], include_sources=False)
+            if _payload_utf8_bytes(single_min) <= _PROMOTE_EVENT_HARD_PAYLOAD_BYTES:
+                promotion_payloads.append(single_min)
+                continue
+            raise ResearchError(
+                f"Promoted destination record exceeds ledger 16 KiB payload cap: {item['dest']}"
+            )
+        if cur_chunk:
+            promotion_payloads.append(_build_promotion_payload(cur_chunk, include_sources=True))
+
     if dry_run:
         any_mutation = topic_created or any(
             not plan.superseded and plan.status != "unchanged" for plan in planned_writes
@@ -4700,32 +5252,16 @@ def _execute_promote_phases_2_and_3(
         env=environ,
     )
 
-    # Deduplicate surviving items per case-folded destination so only the final surviving payload is recorded
-    surviving_by_dest: dict[str, dict[str, Any]] = {}
-    for item in items_out:
-        if item["surviving"]:
-            surviving_by_dest[item["dest"].casefold()] = item
-    surviving_event_items = list(surviving_by_dest.values())
-
     event_ids: list[str] = []
     if run_id_clean:
-        # Chunk promotion events so ledger's 16 KiB payload cap never truncates sha256s/source_uris
-        for start in range(0, len(surviving_event_items), _PROMOTE_EVENT_CHUNK_SIZE):
-            chunk = surviving_event_items[start : start + _PROMOTE_EVENT_CHUNK_SIZE]
+        for payload_obj in promotion_payloads:
             eid = _emit_research_event(
                 active_ledger,
                 run_id_clean,
                 "research.promoted",
-                {
-                    "topic_id": topic_id,
-                    "repo_root": str(resolution.workspace_root),
-                    "research_dir": resolution.relative_dir,
-                    "topic_path": f"{resolution.relative_dir}/{topic_id}",
-                    "promoted_files": [item["dest"] for item in chunk],
-                    "source_uris": [item["source"] for item in chunk],
-                    "sha256s": [item["sha256"] for item in chunk],
-                },
+                payload_obj,
                 home=eff_home,
+                reject_truncated=True,
             )
             if eid:
                 event_ids.append(eid)

@@ -2570,8 +2570,17 @@ class DeliveryEngine:
                 )
             except RuntimeError as exc:
                 return False, str(exc)
-            if generated:
+            has_dirty_index = any(
+                research.is_root_index_rel(
+                    qa_closeout._normalize_research_alias_path(work_path_obj, research_dir, p),
+                    research_dir,
+                )
+                for p in dirty
+            )
+            if generated or has_dirty_index:
                 def _rollback_delivery_index() -> None:
+                    if not generated:
+                        return
                     research._rollback_index_if_unchanged(
                         work_path,
                         research_dir,
@@ -2603,28 +2612,29 @@ class DeliveryEngine:
                     if post_rules.blocked or not post_rules.passed:
                         _rollback_delivery_index()
                         return False, post_rules.summary or "Blocked by repository rules"
-                if result.run_id:
-                    try:
-                        research._emit_research_event(
-                            self.ledger,
-                            result.run_id,
-                            "research.indexed",
-                            {
-                                "research_dir": research_dir,
-                                "index_path": generated,
-                            },
-                        )
-                    except Exception:
-                        pass
-                status_proc = self._cmd(
-                    [*status_args, "--", f":(top,literal){generated}"], cwd=work, timeout=15,
-                )
-                if status_proc.returncode != 0:
-                    return False, (status_proc.stderr or status_proc.stdout or "git status failed").strip()
-                dirty.pop(generated, None)
-                refreshed = qa_closeout._closeout_dirty_paths(status_proc.stdout)
-                if generated in refreshed:
-                    dirty[generated] = refreshed[generated]
+                if generated:
+                    if result.run_id:
+                        try:
+                            research._emit_research_event(
+                                self.ledger,
+                                result.run_id,
+                                "research.indexed",
+                                {
+                                    "research_dir": research_dir,
+                                    "index_path": generated,
+                                },
+                            )
+                        except Exception:
+                            pass
+                    status_proc = self._cmd(
+                        [*status_args, "--", f":(top,literal){generated}"], cwd=work, timeout=15,
+                    )
+                    if status_proc.returncode != 0:
+                        return False, (status_proc.stderr or status_proc.stdout or "git status failed").strip()
+                    dirty.pop(generated, None)
+                    refreshed = qa_closeout._closeout_dirty_paths(status_proc.stdout)
+                    if generated in refreshed:
+                        dirty[generated] = refreshed[generated]
         try:
             audit = research.audit_run_research(
                 work, ledger=self.ledger, run_id=result.run_id, work_dir=work,
@@ -3509,6 +3519,23 @@ class DeliveryEngine:
                 self._mark_step(result, "judged", {"decision": "ship", "approved_by_human": True})
             self._emit("delivery.judged", result, decision="ship", approved_by_human=True)
         elif same_judged_sha and result.decision == "ship":
+            # Never reuse a cached 'ship' decision on resume if live hard gates or repo rules
+            # now fail (e.g. a leftover unvetted INDEX.md from a prior failed staging cleanup).
+            resume_blockers: list[str] = list(hard_gate_blockers(merged_gates))
+            for gname in (*(policy.get("required_gates") or ()), *stages_to_eval):
+                gkey = str(gname).strip()
+                if gkey and gkey in merged_gates and _gate_failed(merged_gates[gkey]) and gkey not in resume_blockers:
+                    resume_blockers.append(gkey)
+            if resume_blockers:
+                return self._escalate(
+                    result,
+                    policy,
+                    status="needs_human",
+                    decision="ask_human",
+                    summary="Hard gates failed on delivery resume: " + ", ".join(resume_blockers),
+                    reasons=["hard_gate_failed", *resume_blockers],
+                    project_path=repo,
+                )
             if isinstance(result.verdict, dict):
                 verdict_obj = DeliveryVerdict.from_dict(result.verdict)
         else:

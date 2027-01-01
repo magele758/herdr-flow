@@ -4156,7 +4156,7 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             real_os_open = os.open
 
             def spy_open(path_arg, flags, mode=0o777, **kwargs):
-                if str(path_arg).startswith((".hflow-research-", ".hflow-rollback-")):
+                if (flags & os.O_CREAT) and str(path_arg).startswith((".hflow-research-", ".hflow-rollback-")):
                     opened_modes.append(mode)
                 return real_os_open(path_arg, flags, mode, **kwargs)
 
@@ -4176,6 +4176,7 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             os.chmod(ro_idx, 0o644)
 
     def test_vrd_7b67_all_six_defects(self):
+        import shutil
         import stat
         import time
         from hflow import contracts, memory as hflow_memory, prune as hflow_prune
@@ -4326,6 +4327,9 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                 "sha256s": [hashlib.sha256(orig_bytes).hexdigest()],
             },
         )
+        # Remove the active run's on-disk directory so this truly exercises a directory-less active run!
+        shutil.rmtree(ed_ledger.run_dir(ed_run_active))
+        self.assertFalse(ed_ledger.run_dir(ed_run_active).exists())
         ed_pol = hflow_prune.PrunePolicy(
             max_age_days=0.0, max_total_mb=0.0, runs_dir=ed_home / "runs",
             include_media=True, include_tmp=False, include_scratch=False,
@@ -4392,3 +4396,395 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                 self.assertEqual(stat.S_IMODE(wo_path.stat().st_mode), 0o200)
             finally:
                 os.chmod(wo_path, 0o644)
+
+    def test_vrd_a666_all_nine_defects(self):
+        import json
+        import time
+        from hflow import contracts, delivery as hflow_delivery, memory as hflow_memory, prune as hflow_prune
+
+        # P0 #1: Public sync_index preserves handwritten prose in:
+        # (a) ordered list-contained <pre> with 4-space continuation indent (`10. item\n    <pre>`),
+        # (b) list-contained multiline comment with continuation-indented opener (`- item\n    <!--`),
+        # (c) lowercase CommonMark 0.31.2 Type 4 declarations (`<!doctype ...`),
+        # (d) unclosed <pre> inside a list item DOES NOT leak past the end of the list item
+        #     (real generated block below is updated in place with zero duplicate appends).
+        self.write(
+            self.repo / "docs/research/2027-01-05-cm/SUMMARY.md",
+            "---\ntopic_id: 2027-01-05-cm\ntitle: CommonMark 0312\ndate: 2027-01-05\nstatus: active\n---\n# CM\n",
+        )
+        idx_cm = self.repo / "docs/research/INDEX.md"
+
+        # (a) 10. item + 4-space continuation-indented <pre>
+        idx_cm.write_text(
+            "# Guide\n\n10. Example item\n    <pre>\n"
+            f"    {research.INDEX_START_MARKER}\n"
+            "    keep-10-pre-prose\n"
+            f"    {research.INDEX_END_MARKER}\n"
+            "    </pre>\n",
+            encoding="utf-8",
+        )
+        research.sync_index(self.repo)
+        out_10 = idx_cm.read_text(encoding="utf-8")
+        self.assertIn("keep-10-pre-prose", out_10)
+        self.assertIn("2027-01-05-cm", out_10)
+
+        # (b) Continuation-indented multiline HTML comment inside list item
+        idx_cm.write_text(
+            "# Guide\n\n- Example item\n    <!-- multiline opener with 4-space continuation\n"
+            f"  {research.INDEX_START_MARKER}\n"
+            "  keep-cont-comment-prose\n"
+            f"  {research.INDEX_END_MARKER}\n"
+            "  -->\n",
+            encoding="utf-8",
+        )
+        research.sync_index(self.repo)
+        out_cont = idx_cm.read_text(encoding="utf-8")
+        self.assertIn("keep-cont-comment-prose", out_cont)
+        self.assertIn("2027-01-05-cm", out_cont)
+
+        # (c) Lowercase Type 4 declaration (`<!doctype`)
+        idx_cm.write_text(
+            "# Guide\n\n<!doctype html\n"
+            f"{research.INDEX_START_MARKER}\n"
+            "keep-doctype-prose\n"
+            "<!doctype\n"
+            f"{research.INDEX_END_MARKER}\n",
+            encoding="utf-8",
+        )
+        research.sync_index(self.repo)
+        out_dt = idx_cm.read_text(encoding="utf-8")
+        self.assertIn("keep-doctype-prose", out_dt)
+        self.assertIn("2027-01-05-cm", out_dt)
+
+        # (d) Unclosed <pre> inside list item ends when list item ends; repeated sync_index does not duplicate
+        idx_cm.write_text(
+            "# Guide\n\n- <pre>\n  unclosed inside list item\n\n"
+            f"{research.INDEX_START_MARKER}\nold-generated-row\n{research.INDEX_END_MARKER}\n",
+            encoding="utf-8",
+        )
+        research.sync_index(self.repo)
+        research.sync_index(self.repo)
+        out_leak = idx_cm.read_text(encoding="utf-8")
+        self.assertIn("unclosed inside list item", out_leak)
+        self.assertNotIn("old-generated-row", out_leak)
+        self.assertEqual(out_leak.count(research.INDEX_START_MARKER), 1)
+        self.assertEqual(out_leak.count(research.INDEX_END_MARKER), 1)
+
+        # P0 #2 + P0 #8: Real DeliveryEngine.deliver attempt 1 (fallback staging cleanup failure, NO
+        # sync_index mock!) + resume attempt 2 fails closed despite cached same-SHA 'ship' decision
+        # when a blocking closeout repository rule rejects the leftover INDEX.md.
+        wt_dlv = self._branch_worktree("hf-dlv-resume-block")
+        self.write(
+            wt_dlv / "docs/research/2027-01-05-dlv/SUMMARY.md",
+            "---\ntopic_id: 2027-01-05-dlv\ntitle: Delivery Block\ndate: 2027-01-05\nstatus: active\n---\n# D\n",
+        )
+        self.git("add", "-f", "docs/research/2027-01-05-dlv/SUMMARY.md", cwd=wt_dlv)
+        self.git("commit", "-qm", "Add dlv topic", cwd=wt_dlv)
+        head_before = self.git("rev-parse", "HEAD", cwd=wt_dlv)
+
+        dlv_home = self.root / "dlv-rule-home"
+        rule_dir = dlv_home / "rules" / "no-index-pack"
+        rule_dir.mkdir(parents=True, exist_ok=True)
+        (rule_dir / "rule.json").write_text(
+            json.dumps({
+                "match": {"repo_names": [self.repo.name]},
+                "stages": {
+                    "closeout": {
+                        "commands": [
+                            "python3 -c \"import os, sys; sys.exit(1 if os.path.exists('docs/research/INDEX.md') else 0)\""
+                        ]
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        dlv_ledger = Ledger(db_path=dlv_home / "ledger.db", runs_root=dlv_home / "runs")
+        dlv_spec = ExecutionSpec(
+            "task-dlv-resume", "proj", str(self.repo), "Deliver research", "Check resume fail-closed",
+            target_branch="main",
+            delivery=contracts.DeliveryPolicy.from_dict({
+                "autonomy": "judge",
+                "target": "local_commit",
+                "required_gates": ["closeout"],
+            }),
+        )
+        dlv_run_id = "run-dlv-resume"
+        dlv_ledger.create_run(dlv_spec, run_id=dlv_run_id, base_sha=self.base)
+
+        def _ship_judge(*_args, **_kwargs):
+            return json.dumps({
+                "decision": "ship",
+                "confidence": 0.95,
+                "rationale": "Looks good before index generation",
+                "dirty_tree_isolation": "clean",
+                "escalation_reasons": [],
+            })
+
+        real_unlink = os.unlink
+        injected_staging_err = {"done": False}
+
+        def fail_fallback_staging_unlink(path_arg, *args, **kwargs):
+            if str(path_arg).startswith(".hflow-research-") and not injected_staging_err["done"]:
+                injected_staging_err["done"] = True
+                raise PermissionError("simulated fallback staging unlink error")
+            return real_unlink(path_arg, *args, **kwargs)
+
+        engine = hflow_delivery.DeliveryEngine(
+            ledger=dlv_ledger,
+            invoke_judge_fn=_ship_judge,
+            send_inbox_fn=lambda _r: {"ok": True, "message_id": "msg-dlv"},
+        )
+        with (
+            patch.dict(os.environ, {"HFLOW_HOME": str(dlv_home)}),
+            patch.object(research, "_rename_exclusive_at", return_value=False),
+            patch.object(os, "unlink", side_effect=fail_fallback_staging_unlink),
+        ):
+            res1 = engine.deliver(
+                dlv_spec,
+                repo_path=str(self.repo),
+                work_dir=str(wt_dlv),
+                work_branch="hf-dlv-resume-block",
+                target_branch="main",
+                subject_sha=head_before,
+                run_id=dlv_run_id,
+                available_runners=["claude"],
+            )
+        self.assertTrue(injected_staging_err["done"])
+        self.assertFalse(res1.ok)
+        self.assertEqual(res1.status, "failed")
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=wt_dlv), head_before)
+        self.assertTrue((wt_dlv / "docs/research/INDEX.md").is_file())
+        self.assertIn("judged", res1.completed_steps)
+
+        # Resume attempt 2: MUST fail closed and MUST NOT commit the already-published INDEX.md!
+        with patch.dict(os.environ, {"HFLOW_HOME": str(dlv_home)}):
+            res2 = engine.deliver(
+                dlv_spec,
+                repo_path=str(self.repo),
+                work_dir=str(wt_dlv),
+                work_branch="hf-dlv-resume-block",
+                target_branch="main",
+                subject_sha=head_before,
+                run_id=dlv_run_id,
+                resume_delivery_id=res1.delivery_id,
+                available_runners=["claude"],
+            )
+        self.assertFalse(res2.ok)
+        self.assertEqual(res2.status, "needs_human")
+        self.assertEqual(res2.decision, "ask_human")
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=wt_dlv), head_before)
+        # Direct _commit_worktree also refuses to commit the leftover dirty INDEX.md when blocked by rule.
+        with patch.dict(os.environ, {"HFLOW_HOME": str(dlv_home)}):
+            ok_cw, err_cw = engine._commit_worktree(dlv_spec, str(wt_dlv), res2, rule_stages=("closeout",))
+        self.assertFalse(ok_cw)
+        self.assertTrue(err_cw)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=wt_dlv), head_before)
+
+        # P0 #3: Concurrent saves injected right at the swap/rename boundary are NEVER lost in:
+        # (a) sync_index overwrite (had_before=True),
+        # (b) _rollback_index_if_unchanged restore branch (had_before=True),
+        # (c) _rollback_index_if_unchanged unlink branch (had_before=False).
+        if os.sep == "/" and (sys.platform == "darwin" or sys.platform.startswith("linux")):
+            # (a) Intervening save right before _rename_swap_at inside sync_index overwrite
+            idx_cm.write_text("# Initial Handwritten\n", encoding="utf-8")
+            real_swap = research._rename_swap_at
+            raced_sync = {"done": False}
+
+            def race_before_sync_swap(dfd, src, dst):
+                if dst == "INDEX.md" and not raced_sync["done"]:
+                    raced_sync["done"] = True
+                    tmp_u = idx_cm.with_name(".user-concurrent-save.md")
+                    tmp_u.write_text("# Concurrent User Edit Must Survive\n", encoding="utf-8")
+                    os.replace(tmp_u, idx_cm)
+                return real_swap(dfd, src, dst)
+
+            with patch.object(research, "_rename_swap_at", side_effect=race_before_sync_swap):
+                research.sync_index(self.repo)
+            self.assertTrue(raced_sync["done"])
+            final_synced = idx_cm.read_text(encoding="utf-8")
+            self.assertIn("# Concurrent User Edit Must Survive", final_synced)
+            self.assertIn("2027-01-05-cm", final_synced)
+
+            # (b) Intervening save right before _rename_swap_at inside rollback restore (had_before=True)
+            idx_cm.write_text("# Before Rollback\n", encoding="utf-8")
+            snap_rb1: dict[str, Any] = {}
+            research.sync_index(self.repo, snapshot_out=snap_rb1)
+            raced_rb1 = {"done": False}
+
+            def race_before_rb_swap(dfd, src, dst):
+                if dst == "INDEX.md" and not raced_rb1["done"]:
+                    raced_rb1["done"] = True
+                    tmp_u = idx_cm.with_name(".user-rb1-save.md")
+                    tmp_u.write_text("# Intervening Save During Rollback Restore\n", encoding="utf-8")
+                    os.replace(tmp_u, idx_cm)
+                return real_swap(dfd, src, dst)
+
+            with patch.object(research, "_rename_swap_at", side_effect=race_before_rb_swap):
+                ok_rb1 = research._rollback_index_if_unchanged(
+                    self.repo, "docs/research",
+                    written_stat=snap_rb1["written_stat"], written_sha256=snap_rb1["written_sha256"],
+                    had_before=True, prior_bytes=snap_rb1["prior_bytes"],
+                    index_name=snap_rb1["index_name"], prior_mode=snap_rb1["prior_mode"],
+                )
+            self.assertTrue(raced_rb1["done"])
+            self.assertFalse(ok_rb1)
+            self.assertEqual(idx_cm.read_text(encoding="utf-8"), "# Intervening Save During Rollback Restore\n")
+
+            # (c) Intervening save right before _rename_exclusive_at inside rollback unlink (had_before=False)
+            idx_cm.unlink()
+            snap_rb2: dict[str, Any] = {}
+            research.sync_index(self.repo, snapshot_out=snap_rb2)
+            real_excl = research._rename_exclusive_at
+            raced_rb2 = {"done": False}
+
+            def race_before_rb_unlink(dfd, src, dst):
+                if src == "INDEX.md" and dst.startswith(".hflow-rollback-trash-") and not raced_rb2["done"]:
+                    raced_rb2["done"] = True
+                    tmp_u = idx_cm.with_name(".user-rb2-save.md")
+                    tmp_u.write_text("# Intervening Save During Rollback Unlink\n", encoding="utf-8")
+                    os.replace(tmp_u, idx_cm)
+                return real_excl(dfd, src, dst)
+
+            with patch.object(research, "_rename_exclusive_at", side_effect=race_before_rb_unlink):
+                ok_rb2 = research._rollback_index_if_unchanged(
+                    self.repo, "docs/research",
+                    written_stat=snap_rb2["written_stat"], written_sha256=snap_rb2["written_sha256"],
+                    had_before=False, prior_bytes=None,
+                    index_name=snap_rb2["index_name"],
+                )
+            self.assertTrue(raced_rb2["done"])
+            self.assertFalse(ok_rb2)
+            self.assertTrue(idx_cm.is_file())
+            self.assertEqual(idx_cm.read_text(encoding="utf-8"), "# Intervening Save During Rollback Unlink\n")
+
+        # P0 #4: Host CLI home guard rejects BOTH case aliases on APFS/Windows AND explicit override == HOME
+        with self.assertRaisesRegex(research.ResearchPathError, "host coding-CLI home"):
+            research.init_topic(
+                self.repo, slug="home-override", dry_run=True,
+                env={"HOME": str(self.root), "CODEX_HOME": str(self.root)},
+            )
+        if sys.platform in ("darwin", "win32"):
+            with self.assertRaisesRegex(research.ResearchPathError, "host coding-CLI home"):
+                research.init_topic(
+                    self.repo, slug="apfs-case-alias", cli_research_dir="DOCS/NEW_CASE_RESEARCH", dry_run=True,
+                    env={"CODEX_HOME": str(self.repo / "docs/new_case_research")},
+                )
+
+        # P0 #5: Recursive prune and cleanup_orphaned_tmp protect promoted destinations across APFS
+        # case-variant ancestor spellings via ancestor inodes + case-folded overlap keys.
+        if sys.platform == "darwin":
+            case_home = self.repo / ".hflow-case-prune"
+            case_ledger = Ledger(db_path=case_home / "ledger.db", runs_root=case_home / "runs")
+            case_run = "run-case-promo"
+            case_ledger.create_run(self.spec, run_id=case_run, base_sha=self.base)
+            case_ledger.update_run_status(case_run, "completed")
+            ev_dest_dir = case_home / "rule-evidence" / "pack" / "2027-01-05-topic"
+            ev_dest_dir.mkdir(parents=True, exist_ok=True)
+            ev_dest_file = ev_dest_dir / "fig.png"
+            ev_bytes = b"\x89PNG\r\n\x1a\nCASE-ALIAS-PROTECTED"
+            ev_dest_file.write_bytes(ev_bytes)
+            ev_dest_rel_upper = ".HFLOW-CASE-PRUNE/RULE-EVIDENCE/PACK/2027-01-05-TOPIC/fig.png"
+            case_ledger.append_event(
+                case_run, "research.promoted", "coordinator",
+                payload={
+                    "repo_root": str(self.repo),
+                    "promoted_files": [ev_dest_rel_upper],
+                    "sha256s": [hashlib.sha256(ev_bytes).hexdigest()],
+                },
+            )
+            prot_paths, prot_inodes = hflow_prune._collect_protected_research_destinations(case_ledger, {})
+            self.assertTrue(hflow_prune._overlaps_protected_research(ev_dest_dir, prot_paths, prot_inodes))
+
+            # Also verify cleanup_orphaned_tmp skips a temp dir whose active_paths entry uses uppercase spelling
+            tmp_scan_root = self.root / "case-tmp-root"
+            tmp_child = tmp_scan_root / "hflow-case-dir"
+            (tmp_child / "sub").mkdir(parents=True, exist_ok=True)
+            prot_in_tmp = tmp_scan_root / "HFLOW-CASE-DIR" / "SUB" / "report.png"
+            prot_in_tmp.write_bytes(ev_bytes)
+            old_ts = time.time() - 72 * 3600
+            os.utime(prot_in_tmp, (old_ts, old_ts))
+            os.utime(tmp_child, (old_ts, old_ts))
+            tmp_res = hflow_prune.cleanup_orphaned_tmp(
+                tmp_dirs=[tmp_scan_root], max_age_hours=0.0, dry_run=False,
+                active_paths={str(prot_in_tmp)},
+            )
+            self.assertTrue(tmp_child.is_dir())
+            self.assertTrue(prot_in_tmp.is_file())
+            self.assertFalse(tmp_res["removed"])
+
+        # P0 #6: Batch of 25 long paths (>18 KiB total when unchunked) chunks by UTF-8 JSON byte
+        # budget so ZERO research.promoted ledger events are truncated and ALL 25 remain protected.
+        long_home = self.root / ("long-home-" + "h" * 120) / ("sub-" + "s" * 120)
+        long_ledger = Ledger(db_path=long_home / "ledger.db", runs_root=long_home / "runs")
+        long_mem = hflow_memory.SharedMemory(long_ledger)
+        long_run = "run-long-promo"
+        long_ledger.create_run(self.spec, run_id=long_run, base_sha=self.base)
+        long_ledger.update_run_status(long_run, "completed")
+        long_src_root = long_ledger.run_dir(long_run) / "long-src"
+        long_src_root.mkdir(parents=True, exist_ok=True)
+        art_files: list[tuple[str, Path]] = []
+        for idx_i in range(25):
+            fp = long_src_root / f"finding-{idx_i:02d}-{'x' * 150}.md"
+            fp.write_text(f"# Finding {idx_i}\nUnique body {idx_i}\n", encoding="utf-8")
+            art_files.append(("report", fp))
+        long_mem.publish_artifact(
+            long_run, "task-long", "att-long", base_sha=self.base, subject_sha=self.base,
+            files=art_files,
+        )
+        promo_long = research.promote_research(
+            self.repo, topic_ref="long-batch", create_topic=True, date="2027-01-05",
+            cli_research_dir=f"docs/research/{'nested-' + 'n' * 80}/{'tier-' + 't' * 80}",
+            from_run=long_run, ledger=long_ledger, home=long_home,
+        )
+        self.assertTrue(promo_long["ok"])
+        self.assertGreaterEqual(len(promo_long["event_ids"]), 2)
+        promo_evts = long_ledger.list_events(long_run, event_types=["research.promoted"], limit=-1)
+        self.assertEqual(len(promo_evts), len(promo_long["event_ids"]))
+        parsed_targets = []
+        for ev in promo_evts:
+            self.assertFalse(ev.payload.get("truncated"), ev.payload)
+            parsed_targets.extend(hflow_prune._parse_promotion_payload(ev.payload, fallback_repo=str(self.repo)))
+        self.assertEqual(len(parsed_targets), 25)
+        long_prot_paths, long_prot_inodes = hflow_prune._collect_protected_research_destinations(long_ledger, {})
+        self.assertGreaterEqual(len(long_prot_paths), 25)
+        self.assertTrue(len(long_prot_inodes) >= 25)
+
+        # P0 #7: Applying prune to unrelated media in a directory whose pruned.json is a protected
+        # promoted research destination MUST NOT overwrite pruned.json!
+        pj_home = self.repo / ".hflow-pruned-json-prot"
+        pj_ledger = Ledger(db_path=pj_home / "ledger.db", runs_root=pj_home / "runs")
+        pj_run_promo = "run-pj-promo"
+        pj_run_media = "run-pj-media"
+        pj_ledger.create_run(self.spec, run_id=pj_run_promo, base_sha=self.base)
+        pj_ledger.update_run_status(pj_run_promo, "completed")
+        pj_ledger.create_run(self.spec, run_id=pj_run_media, base_sha=self.base)
+        pj_ledger.update_run_status(pj_run_media, "completed")
+        pj_bucket = pj_ledger.run_dir(pj_run_media) / "artifacts" / "loose-dir"
+        pj_bucket.mkdir(parents=True, exist_ok=True)
+        unrelated_png = pj_bucket / "old-shot.png"
+        unrelated_png.write_bytes(b"\x89PNG\r\n\x1a\nUNRELATED-MEDIA")
+        protected_pj = pj_bucket / "pruned.json"
+        user_pj_bytes = b'{"research_result": "precious user content", "count": 42}\n'
+        protected_pj.write_bytes(user_pj_bytes)
+        old_ts_pj = time.time() - 90 * 86400
+        os.utime(unrelated_png, (old_ts_pj, old_ts_pj))
+        os.utime(protected_pj, (old_ts_pj, old_ts_pj))
+        pj_ledger.append_event(
+            pj_run_promo, "research.promoted", "coordinator",
+            payload={
+                "repo_root": str(self.repo),
+                "promoted_files": [protected_pj.relative_to(self.repo).as_posix()],
+                "sha256s": [hashlib.sha256(user_pj_bytes).hexdigest()],
+            },
+        )
+        pj_pol = hflow_prune.PrunePolicy(
+            max_age_days=0.0, max_total_mb=0.0, runs_dir=pj_home / "runs",
+            include_media=True, include_tmp=False, include_scratch=False,
+            include_rule_evidence=False, include_terminals=False,
+            include_finished_terminals=False, include_evolve=False,
+        )
+        pj_rep = hflow_prune.run_prune(pj_pol, ledger=pj_ledger, apply=True)
+        self.assertTrue(pj_rep.ok, pj_rep.errors)
+        self.assertFalse(unrelated_png.exists())
+        self.assertTrue(protected_pj.is_file())
+        self.assertEqual(protected_pj.read_bytes(), user_pj_bytes)

@@ -42,6 +42,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Callable, Iterable, NamedTuple, Sequence
@@ -558,9 +559,69 @@ def _build_protected_index(protected: list[Path]) -> tuple[set[Path], set[Path]]
     return exact, ancestors
 
 
-def _overlaps_indexed(path: Path, exact: set[Path], ancestors: set[Path]) -> bool:
-    if path.is_symlink() or not exact:
+def _collect_protected_inodes(
+    protected: list[Path],
+) -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
+    """Collect ``(st_dev, st_ino)`` for protected paths and their non-broad existing ancestors."""
+    broad = _broad_temp_roots()
+    exact_inodes: set[tuple[int, int]] = set()
+    ancestor_inodes: set[tuple[int, int]] = set()
+    for item in protected:
+        if not _protected_path(item, broad=broad):
+            continue
+        for key in _overlap_keys(item):
+            try:
+                st = os.lstat(key)
+                if not stat.S_ISLNK(st.st_mode):
+                    exact_inodes.add((st.st_dev, st.st_ino))
+                    ancestor_inodes.add((st.st_dev, st.st_ino))
+            except OSError:
+                pass
+            cur = key.parent
+            while _protected_path(cur, broad=broad):
+                try:
+                    cst = os.lstat(cur)
+                    if not stat.S_ISLNK(cst.st_mode):
+                        ancestor_inodes.add((cst.st_dev, cst.st_ino))
+                except OSError:
+                    pass
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
+    return exact_inodes, ancestor_inodes
+
+
+def _overlaps_indexed(
+    path: Path,
+    exact: set[Path],
+    ancestors: set[Path],
+    *,
+    exact_inodes: set[tuple[int, int]] | None = None,
+    ancestor_inodes: set[tuple[int, int]] | None = None,
+) -> bool:
+    if path.is_symlink() or (not exact and not exact_inodes and not ancestor_inodes):
         return False
+    if ancestor_inodes or exact_inodes:
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISLNK(st.st_mode):
+                if ancestor_inodes and (st.st_dev, st.st_ino) in ancestor_inodes:
+                    return True
+        except OSError:
+            pass
+        if exact_inodes:
+            broad = _broad_temp_roots()
+            cur = path.parent
+            while _protected_path(cur, broad=broad):
+                try:
+                    cst = os.lstat(cur)
+                    if not stat.S_ISLNK(cst.st_mode) and (cst.st_dev, cst.st_ino) in exact_inodes:
+                        return True
+                except OSError:
+                    pass
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
     for current in _overlap_keys(path):
         if current in ancestors:
             return True
@@ -580,7 +641,7 @@ def _identity(path: Path) -> Path:
 
 
 def _overlap_keys(path: Path) -> list[Path]:
-    """Absolute path plus its resolved path, so a symlink active root still protects the target."""
+    """Absolute, resolved, and (on macOS/Windows) case-folded paths so aliases still protect targets."""
     keys: list[Path] = []
     try:
         absolute = path.expanduser().absolute()
@@ -593,6 +654,11 @@ def _overlap_keys(path: Path) -> list[Path]:
         resolved = absolute
     if resolved not in keys:
         keys.append(resolved)
+    if sys.platform in ("darwin", "win32"):
+        for base_k in list(keys):
+            folded = Path(*(part.casefold() for part in base_k.parts)) if base_k.parts else base_k
+            if folded not in keys:
+                keys.append(folded)
     return keys
 
 
@@ -2097,6 +2163,7 @@ def cleanup_orphaned_tmp(
     scan_dirs = _default_tmp_dirs() if tmp_dirs is None else _dedupe_dirs(list(tmp_dirs))
     protected = [Path(path) for path in (active_paths or ()) if str(path).strip()]
     protected_exact, protected_ancestors = _build_protected_index(protected)
+    protected_exact_inodes, protected_ancestor_inodes = _collect_protected_inodes(protected)
     removed: list[str] = []
     skipped: list[dict[str, str]] = []
     errors: list[str] = []
@@ -2131,7 +2198,13 @@ def cleanup_orphaned_tmp(
             if not child.is_dir() and not child.is_file():
                 skipped.append({"path": str(child), "reason": "unsupported"})
                 continue
-            if _overlaps_indexed(child, protected_exact, protected_ancestors):
+            if _overlaps_indexed(
+                child,
+                protected_exact,
+                protected_ancestors,
+                exact_inodes=protected_exact_inodes,
+                ancestor_inodes=protected_ancestor_inodes,
+            ):
                 reason = "active"
                 if not _is_probe_or_pub(child.name) and child.is_dir() and _contains_git_worktree(child):
                     reason = "active_worktree"
@@ -3413,6 +3486,7 @@ def _collect_protected_research_destinations(
     except Exception:
         research_mod = None
 
+    broad = _broad_temp_roots()
     for raw_repo, raw_dest in raw_pairs:
         parts = [p for p in raw_dest.split("/") if p]
         if not parts or any(p in (".", "..") or "\x00" in p for p in parts):
@@ -3425,10 +3499,12 @@ def _collect_protected_research_destinations(
         except OSError:
             continue
         dest_path = repo_resolved.joinpath(*parts)
+        dest_resolved: Path | None = None
         try:
-            dest_resolved = dest_path.resolve(strict=False)
-            if dest_resolved.is_relative_to(repo_resolved):
-                protected_paths.add(dest_resolved)
+            cand_resolved = dest_path.resolve(strict=False)
+            if cand_resolved.is_relative_to(repo_resolved):
+                dest_resolved = cand_resolved
+                protected_paths.add(cand_resolved)
         except OSError:
             pass
         if research_mod is not None:
@@ -3440,6 +3516,20 @@ def _collect_protected_research_destinations(
                     os.close(fd)
             except Exception:
                 pass
+        # Record every non-broad existing ancestor directory inode so recursive prune on
+        # case-insensitive APFS (or mount aliases) cannot delete an ancestor under another spelling.
+        if dest_resolved is not None:
+            cur = dest_resolved.parent
+            while _protected_path(cur, broad=broad):
+                try:
+                    cst = os.lstat(cur)
+                    if not stat.S_ISLNK(cst.st_mode):
+                        protected_inodes.add((cst.st_dev, cst.st_ino))
+                except OSError:
+                    pass
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
     return protected_paths, protected_inodes
 
 
@@ -3454,7 +3544,7 @@ def _overlaps_protected_research(
     if protected_inodes:
         try:
             st = os.lstat(target)
-            if (st.st_dev, st.st_ino) in protected_inodes:
+            if not stat.S_ISLNK(st.st_mode) and (st.st_dev, st.st_ino) in protected_inodes:
                 return True
         except OSError:
             pass
@@ -3463,9 +3553,18 @@ def _overlaps_protected_research(
             resolved = target.expanduser().resolve(strict=False)
         except OSError:
             resolved = target
+        res_folded = (
+            tuple(p.casefold() for p in resolved.parts)
+            if sys.platform in ("darwin", "win32")
+            else ()
+        )
         for prot in protected_paths:
             if prot == resolved or prot.is_relative_to(resolved):
                 return True
+            if res_folded:
+                prot_folded = tuple(p.casefold() for p in prot.parts)
+                if len(res_folded) <= len(prot_folded) and prot_folded[: len(res_folded)] == res_folded:
+                    return True
     return False
 
 
@@ -3602,6 +3701,13 @@ def _apply_run_items(
         deleted += 1
         reclaimed += max(0, int(item.size_bytes))
     for directory, names in notes.items():
+        if (
+            not (policy is not None and policy.include_research_artifacts)
+            and _overlaps_protected_research(
+                directory / "pruned.json", protected_dest_paths, protected_dest_inodes,
+            )
+        ):
+            continue
         try:
             _write_pruned_note(directory, names)
         except OSError as exc:
@@ -4012,6 +4118,7 @@ def _discover_untracked_tmp_worktrees(
     scan_dirs = _default_tmp_dirs() if tmp_dirs is None else _dedupe_dirs(list(tmp_dirs))
     protected_paths = [Path(p) for p in protected if str(p).strip()]
     protected_exact, protected_ancestors = _build_protected_index(protected_paths)
+    protected_exact_inodes, protected_ancestor_inodes = _collect_protected_inodes(protected_paths)
     by_repo: dict[str, list[tuple[str, str]]] = {}
     seen_children: set[Path] = set()
     seen_wt: set[str] = set(known_worktree_paths)
@@ -4033,7 +4140,13 @@ def _discover_untracked_tmp_worktrees(
             if ident in seen_children:
                 continue
             seen_children.add(ident)
-            if _overlaps_indexed(child, protected_exact, protected_ancestors):
+            if _overlaps_indexed(
+                child,
+                protected_exact,
+                protected_ancestors,
+                exact_inodes=protected_exact_inodes,
+                ancestor_inodes=protected_ancestor_inodes,
+            ):
                 continue
             candidates = [child]
             nested = child / "worktree"
@@ -4043,7 +4156,13 @@ def _discover_untracked_tmp_worktrees(
                 gc_wt = _gc_path(str(wt_path))
                 if gc_wt in seen_wt:
                     continue
-                if _overlaps_indexed(wt_path, protected_exact, protected_ancestors):
+                if _overlaps_indexed(
+                    wt_path,
+                    protected_exact,
+                    protected_ancestors,
+                    exact_inodes=protected_exact_inodes,
+                    ancestor_inodes=protected_ancestor_inodes,
+                ):
                     continue
                 repo = _parse_linked_worktree_repo(wt_path)
                 if repo is None:
