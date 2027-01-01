@@ -239,12 +239,31 @@ def _matches_promoted_destination(repo_root: str, dest_rel: str, expected_sha: s
         return False
     try:
         with os.fdopen(fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            st_open = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st_open.st_mode):
                 return False
             digest = hashlib.sha256()
             while chunk := stream.read(256 * 1024):
                 digest.update(chunk)
-            return digest.hexdigest() == expected_sha
+            if digest.hexdigest() != expected_sha:
+                return False
+            # Re-verify the live path after hashing so a concurrent atomic replace
+            # during hashing cannot authorize deleting the last surviving copy.
+            try:
+                live_fd, st_live = research_mod.open_regular_contained_nofollow(repo_resolved, tuple(parts))
+            except Exception:
+                return False
+            try:
+                if (
+                    st_live.st_dev != st_open.st_dev
+                    or st_live.st_ino != st_open.st_ino
+                    or st_live.st_size != st_open.st_size
+                    or st_live.st_mtime_ns != st_open.st_mtime_ns
+                ):
+                    return False
+            finally:
+                os.close(live_fd)
+            return True
     except OSError:
         return False
 

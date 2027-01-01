@@ -307,7 +307,7 @@ def _parse_porcelain_v1(output: str) -> dict[str, str]:
 
 
 def _normalize_rel_posix(path_str: str) -> str:
-    cleaned = str(path_str or "").strip().replace("\\", "/")
+    cleaned = str(path_str or "")
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
     return cleaned.rstrip("/")
@@ -319,22 +319,11 @@ def _path_in_allowed(rel_path: str, allowed_paths: list[str]) -> bool:
         return True
     if not allowed_paths:
         return False
+    from . import memory
     try:
-        from . import memory
         return bool(memory.path_matches_scope(norm_path, allowed_paths))
     except Exception:
-        p_obj = PurePosixPath(norm_path)
-        for raw_allowed in allowed_paths:
-            allowed = _normalize_rel_posix(raw_allowed)
-            if not allowed:
-                continue
-            if any(ch in allowed for ch in ("*", "?", "[")):
-                if fnmatchcase(norm_path, allowed):
-                    return True
-                continue
-            a_obj = PurePosixPath(allowed)
-            if p_obj == a_obj or p_obj.is_relative_to(a_obj):
-                return True
+        # Fail closed on malformed scope patterns instead of falling back to slash-crossing fnmatch.
         return False
 
 

@@ -1436,3 +1436,151 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         self.assertFalse(res.cleaned_worktrees)
         self.assertTrue(wt.is_dir())
         self.assertIn("unable to resolve research root", res.summary)
+
+    def test_vrd_3ce3_hidden_md_preflight_case_alias_and_indented_sentinel(self):
+        # P0 #2: Hidden newly planned .md must not mask existing visible doc's private excerpt
+        private_sample = "/" + "Users" + "/carol/private-dump.txt"
+        self.write(
+            self.repo / "docs/research/2027-01-01-hiddencase/02-existing.md",
+            f"Recorded at {private_sample}\n",
+        )
+        hidden_src = self.write(self.root / ".01-hidden.md", "# Clean Hidden\n")
+        with patch.object(research, "atomic_write_contained", wraps=research.atomic_write_contained) as write:
+            with self.assertRaisesRegex(research.ResearchPrivacyError, "unsafe metadata"):
+                research.promote_research(
+                    self.repo, topic_ref="hiddencase", from_paths=[hidden_src], privacy_check="block",
+                )
+        write.assert_not_called()
+
+        # P0 #3: Case-insensitive overwrite on hidden files reuses existing on-disk filename
+        topic_dir = self.repo / "docs/research/2027-01-01-hiddencase"
+        self.write(topic_dir / ".Report.md", "old hidden content\n")
+        new_hidden = self.write(self.root / ".report.md", "new hidden content\n")
+        res_hid = research.promote_research(
+            self.repo, topic_ref="hiddencase", from_paths=[new_hidden],
+            on_conflict="overwrite", privacy_check="off",
+        )
+        self.assertEqual(res_hid["items"][0]["status"], "overwritten")
+        self.assertEqual(res_hid["items"][0]["dest"], "docs/research/2027-01-01-hiddencase/.Report.md")
+
+        # P0 #4: Case alias for generated root INDEX.md (docs/research/index.md) is rejected
+        wt = self._branch_worktree("hf-case-root-idx")
+        self.write(wt / "docs/research/INDEX.md", "# Root Index\n")
+        with self.assertRaisesRegex(research.ResearchPathError, "root index"):
+            research.promote_research(
+                self.repo, topic_ref="case-idx", create_topic=True, date="2027-01-01",
+                from_worktree=wt, worktree_paths=["docs/research/index.md"],
+            )
+
+        # P0 #5: Indented code block containing sentinel examples preserves prose; escaped backtick cannot hide malformed sentinel
+        index_path = self.repo / "docs/research/INDEX.md"
+        indented_doc = (
+            "# Maintainer Notes\n\n"
+            f"    {research.INDEX_START_MARKER}\n"
+            "    indented example body\n"
+            f"    {research.INDEX_END_MARKER}\n\n"
+            "Keep maintainer text below.\n"
+        )
+        self.write(index_path, indented_doc)
+        research.sync_index(self.repo)
+        synced = index_path.read_text(encoding="utf-8")
+        self.assertIn("indented example body", synced)
+        self.assertIn("Keep maintainer text below.", synced)
+
+        escaped_bad = f"Broken \\` {research.INDEX_START_MARKER}\n` close\n"
+        self.write(index_path, escaped_bad)
+        with self.assertRaisesRegex(research.ResearchError, "Malformed research index sentinel"):
+            research.sync_index(self.repo)
+
+        # P1 #8: Custom research root with glob metacharacters stays narrowed
+        glob_directive = research.build_worker_research_persistence_directive(
+            research_dir="docs/notes[v1]", runner="codex", allowed_paths=["docs/notes[v1]"],
+        )
+        self.assertNotIn("docs/notes[v1]/<YYYY-MM-DD>-<slug>/", glob_directive)
+
+    def test_vrd_3ce3_malformed_repo_json_backslash_scope_and_v1_close_force(self):
+        # P0 #6: Malformed JSON .hflow/research.json fails closed & executor skip_worktrees keeps primary intact
+        wt = self._branch_worktree("hf-bad-json-cfg")
+        self.write(wt / ".hflow/research.json", "{not valid json\n")
+        self.write(wt / "work.txt", "ok\n")
+        self.git("add", "work.txt", cwd=wt)
+        self.git("commit", "-qm", "Work commit", cwd=wt)
+
+        from hflow.executor import HerdrFleetWorkerExecutor
+        spec = ExecutionSpec(
+            self.spec.task_id, self.spec.project, str(self.repo), "Malformed JSON closeout", "Fail closed",
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=True),
+            research=ResearchPolicy.from_dict({"preserveRaceLosers": False}),
+            target_branch="main",
+        )
+        ex = HerdrFleetWorkerExecutor(spec, ledger=self.ledger)
+        ex._worktrees[str(wt)] = str(self.repo)
+        res = run_closeout(
+            spec, repo_path=str(self.repo), work_dir=str(wt),
+            work_branch="hf-bad-json-cfg", target_branch="main", apply=True,
+            cleanup_terminals_fn=lambda: ex.cleanup(skip_worktrees=[str(wt)]),
+        )
+        self.assertTrue(res.ok, res.summary)
+        self.assertFalse(res.cleaned_worktrees)
+        self.assertTrue(wt.is_dir())
+        self.assertIn("unable to resolve research root", res.summary)
+
+        # P0 #7: Literal backslashes and malformed scopes fail closed in both qa_closeout and delivery
+        from hflow import delivery, qa_closeout
+        self.assertFalse(qa_closeout._allowed_research_path("allowed\\file.txt", ["allowed/"]))
+        self.assertFalse(delivery._path_in_allowed("allowed\\file.txt", ["allowed/"]))
+        self.assertFalse(delivery._path_in_allowed("allowed/file.txt ", ["allowed/file.txt"]))
+        self.assertFalse(delivery._path_in_allowed("docs/a/b/c.md", ["../bad"]))
+
+        # P0 #1: Concurrent atomic replacement during destination hashing fails verification
+        dest_rel = "docs/research/2027-01-01-race/assets/fig.png"
+        dest_file = self.repo / dest_rel
+        dest_file.parent.mkdir(parents=True, exist_ok=True)
+        payload = b"original bytes"
+        dest_file.write_bytes(payload)
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        real_open = research.open_regular_contained_nofollow
+        calls = {"n": 0}
+
+        def replace_on_second_open(root, parts):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                tmp_swap = dest_file.with_suffix(".swap")
+                tmp_swap.write_bytes(b"replaced bytes during hash")
+                os.replace(tmp_swap, dest_file)
+            return real_open(root, parts)
+
+        with patch.object(research, "open_regular_contained_nofollow", side_effect=replace_on_second_open):
+            self.assertFalse(prune._matches_promoted_destination(str(self.repo), dest_rel, expected_sha))
+
+        # P2 #10: v1 close_batch preserves worktree with unmerged research by default, removes with force=True
+        from hflow import v1_driver
+        v1_wt = self._branch_worktree("hflow-v1-close-test")
+        self.write(v1_wt / "docs/research/2027-01-01-v1/findings.md", "# Unmerged V1 Research\n")
+        self.git("add", "docs/research/2027-01-01-v1/findings.md", cwd=v1_wt)
+        self.git("commit", "-qm", "V1 research commit", cwd=v1_wt)
+        state = {
+            "view": "hidden",
+            "no_viz": True,
+            "base_sha": self.base,
+            "workers": [{"name": "w1", "tid": "t-fake", "worktree": str(v1_wt), "branch": "hflow-v1-close-test"}],
+        }
+        with (
+            patch.object(v1_driver, "hc_bin", return_value="hc"),
+            patch.object(
+                v1_driver, "run_cmd",
+                side_effect=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[0] == "hc"
+                else subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, **kw),
+            ),
+            patch.object(v1_driver, "save_state"),
+            patch.object(v1_driver, "_publish_batch_viz"),
+        ):
+            s1 = dict(state)
+            v1_driver.close_batch(str(self.repo), "batch-v1-test", s1, force=False)
+            self.assertTrue(v1_wt.is_dir())
+            self.assertFalse(s1.get("closed"))
+            s2 = dict(state)
+            v1_driver.close_batch(str(self.repo), "batch-v1-test", s2, force=True)
+            self.assertFalse(v1_wt.exists())
+            self.assertTrue(s2.get("closed"))

@@ -4528,6 +4528,19 @@ class FormationOrchestrator:
             and self.spec.closeout_policy.mode == "manual"
             and resolved_delivery.get("autonomy") in ("judge", "strict")
         )
+        raw_cleanup = getattr(self.executor, "cleanup", None)
+        if callable(raw_cleanup):
+            cleanup_params = inspect.signature(raw_cleanup).parameters
+            if "skip_worktrees" in cleanup_params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in cleanup_params.values()
+            ):
+                def cleanup_terminals_cb(primary_wt_getter=lambda: active.task.work_dir):
+                    return raw_cleanup(skip_worktrees=[primary_wt_getter()])
+            else:
+                cleanup_terminals_cb = raw_cleanup
+        else:
+            cleanup_terminals_cb = None
+
         if not use_delivery:
             closeout_kwargs: dict[str, Any] = {
                 "repo_path": self.repo,
@@ -4537,7 +4550,7 @@ class FormationOrchestrator:
                 "emitter": self._run_events,
                 "allowed_paths": qa_spec.paths or self.spec.paths or None,
                 "expected_verified_sha": active.sha or None,
-                "cleanup_terminals_fn": getattr(self.executor, "cleanup", None),
+                "cleanup_terminals_fn": cleanup_terminals_cb,
                 "comms": self.comms,
                 "run_id": self.run_id,
                 "included_tasks": included_tasks,
@@ -4579,7 +4592,7 @@ class FormationOrchestrator:
                 primary_runner=active.task.runner,
                 available_runners=self._runners(),
                 run_id=self.run_id,
-                cleanup_terminals_fn=getattr(self.executor, "cleanup", None),
+                cleanup_terminals_fn=cleanup_terminals_cb,
                 cleanup_ui_fn=cleanup_ui,
                 comms=self.comms,
                 included_tasks=included_tasks,

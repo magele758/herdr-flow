@@ -1434,12 +1434,12 @@ def _walk_contained_rel_files_nofollow(
 
 
 def is_root_index_rel(rel: str, research_dir: str) -> bool:
-    """Return True only for the top-level ``<research_dir>/INDEX.md`` path, never nested files."""
+    """Return True only for the top-level ``<research_dir>/INDEX.md`` path (case-insensitively), never nested files."""
     norm_rel = str(rel or "").replace("\\", "/").strip("/")
     norm_root = str(research_dir or "").replace("\\", "/").strip("/")
     if not norm_root:
-        return norm_rel == INDEX_FILENAME
-    return norm_rel == f"{norm_root}/{INDEX_FILENAME}"
+        return norm_rel.casefold() == INDEX_FILENAME.casefold()
+    return norm_rel.casefold() == f"{norm_root}/{INDEX_FILENAME}".casefold()
 
 
 def _list_topic_documents_nofollow(
@@ -1703,6 +1703,10 @@ def _inline_code_span_ranges(text: str) -> list[tuple[int, int]]:
     i = 0
     n = len(text)
     while i < n:
+        if text[i] == "\\" and i + 1 < n and text[i + 1] == "`":
+            # Backslash-escaped backtick outside a code span is literal text, never an opener.
+            i += 2
+            continue
         if text[i] == "`":
             j = i
             while j < n and text[j] == "`":
@@ -1725,12 +1729,28 @@ def _inline_code_span_ranges(text: str) -> list[tuple[int, int]]:
     return ranges
 
 
+def _is_indented_code_line(line: str) -> bool:
+    """Return True when ``line`` starts with CommonMark indented code indentation (>= 4 spaces or a tab)."""
+    cols = 0
+    for ch in line:
+        if ch == " ":
+            cols += 1
+            if cols >= 4:
+                return True
+        elif ch == "\t":
+            return True
+        else:
+            return False
+    return False
+
+
 def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
     """Return ``(start_idx, end_idx)`` for standalone sentinels, ``None`` if absent, or raise on malformed state."""
     starts: list[int] = []
     ends: list[int] = []
     fence_char = ""
     fence_len = 0
+    in_indented_code = False
     offset = 0
     paragraph_lines: list[tuple[int, str, str]] = []  # (line_offset, raw_line, stripped_line)
 
@@ -1743,7 +1763,6 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
         for line_off, raw_line, line in paragraph_lines:
             rel_start = line_off - para_start
             rel_end = rel_start + len(line)
-            # Extract non-code portions of this line
             non_code_parts: list[str] = []
             cursor = rel_start
             any_code_on_line = False
@@ -1760,9 +1779,9 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
                 non_code_parts.append(para_text[cursor:rel_end])
             outside_code = "".join(non_code_parts)
             stripped = line.strip()
-            if not any_code_on_line and stripped == INDEX_START_MARKER:
+            if not any_code_on_line and not _is_indented_code_line(line) and stripped == INDEX_START_MARKER:
                 starts.append(line_off + line.index(INDEX_START_MARKER))
-            elif not any_code_on_line and stripped == INDEX_END_MARKER:
+            elif not any_code_on_line and not _is_indented_code_line(line) and stripped == INDEX_END_MARKER:
                 ends.append(line_off + line.index(INDEX_END_MARKER))
             elif INDEX_START_MARKER in outside_code or INDEX_END_MARKER in outside_code:
                 raise ResearchError("Malformed research index sentinel markers in INDEX.md")
@@ -1775,6 +1794,15 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
             if re.match(rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
                 fence_char = ""
                 fence_len = 0
+            offset += len(raw_line)
+            continue
+        if in_indented_code:
+            if not stripped or _is_indented_code_line(line):
+                offset += len(raw_line)
+                continue
+            in_indented_code = False
+        if not paragraph_lines and stripped and _is_indented_code_line(line):
+            in_indented_code = True
             offset += len(raw_line)
             continue
         open_match = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})", line)
@@ -3157,11 +3185,17 @@ def promote_research(
         if not topic_created
         else []
     )
-    existing_disk_cf: dict[str, str] = {doc.casefold(): doc for doc in existing_disk_docs}
-    if not topic_created:
-        sum_exists_cf, _ = _lstat_contained_exists(resolution.workspace_root, (*topic_parts, SUMMARY_FILENAME))
-        if sum_exists_cf:
-            existing_disk_cf.setdefault(SUMMARY_FILENAME.casefold(), SUMMARY_FILENAME)
+    existing_disk_all = (
+        _walk_contained_rel_files_nofollow(
+            resolution.workspace_root.resolve(),
+            topic_parts,
+            skip_hidden=False,
+            exclude_top_names=frozenset(),
+        )
+        if not topic_created
+        else []
+    )
+    existing_disk_cf: dict[str, str] = {doc.casefold(): doc for doc in existing_disk_all}
 
     for cand, violations in zip(candidates, item_violations):
         dest_rel = _route_destination_rel(
@@ -3268,7 +3302,13 @@ def promote_research(
 
     prospective_docs = sorted(
         set(existing_disk_docs)
-        | {plan.dest_rel for plan in planned_writes if not plan.superseded and plan.dest_rel != SUMMARY_FILENAME}
+        | {
+            plan.dest_rel
+            for plan in planned_writes
+            if not plan.superseded
+            and plan.dest_rel != SUMMARY_FILENAME
+            and not any(part.startswith(".") for part in plan.dest_rel.split("/"))
+        }
     )
     prior_runs = _dedup_str_list(fm.get("run_ids"))
     prior_docs = _dedup_str_list(fm.get("documents"))
@@ -3615,17 +3655,20 @@ def _classify_research_write_scope(
         memory_mod = None
 
     def _covers_full_research_root(pattern: str) -> bool:
-        if pattern in ("*", "**") or pattern == target or pattern == f"{target}/**":
+        if pattern in ("*", "**"):
+            return True
+        target_has_glob = any(ch in target for ch in "*?[")
+        if not target_has_glob and (pattern == target or pattern == f"{target}/**"):
             return True
         if target.startswith(f"{pattern}/") and not any(ch in pattern for ch in "*?["):
             return True
         if pattern.endswith("/**"):
             prefix = pattern[:-3].rstrip("/")
-            if not prefix or (
-                not any(ch in prefix for ch in "*?[")
-                and (prefix == target or target.startswith(f"{prefix}/"))
-            ):
+            if not prefix:
                 return True
+            if not any(ch in prefix for ch in "*?["):
+                if target.startswith(f"{prefix}/") or (not target_has_glob and prefix == target):
+                    return True
         return False
 
     def _overlaps_target(pattern: str) -> bool:

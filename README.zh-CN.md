@@ -555,7 +555,7 @@ hflow compute clear-cache --repo .                        # 清理当前仓库�
 
 - **7 级目录解析与路径围栏**：按优先级从高到低解析项目研究目录：`--research-dir` > `ExecutionSpec.research.root_dir` > `HFLOW_RESEARCH_DIR` > 仓库 `.hflow/research.json` > 命中的 `$HFLOW_HOME/rules/<pack>/rule.json` > `$HFLOW_HOME/config.json` 的 `research` > `docs/research`。配置文件（`.hflow/research.json`、`rule.json`、`$HFLOW_HOME/config.json`）、`ExecutionSpec.research.root_dir` 与 `HFLOW_RESEARCH_DIR` 拒绝绝对路径；CLI `--research-dir` 支持工作区内绝对路径（归一化为仓库相对路径），且所有读写仍执行逐层 `O_NOFOLLOW` 围栏，拒绝 `..`、符号链接与禁用目录。（提示：`qa_closeout.py` 与 `delivery.py` 在脏树暂存/自动提交时会忽略 `.hflow/`，如需共享 `.hflow/research.json` 请显式提交到 Git。）
 - **标准主题结构与幂等索引**：主题目录固定为 `<research_dir>/<YYYY-MM-DD>-<slug>/`，含受限 YAML 1.2 frontmatter、`SUMMARY.md` 与哨兵围栏管理的幂等 `INDEX.md`（`<!-- hflow-research-index:start -->` / `<!-- hflow-research-index:end -->`）。通过 `hflow research init|list|show|index|promote` 管理（`list` 与 `show` 属于 Worker 只读数据面；`init`、`index`、`promote` 仅限主控）。`promote` 支持从 run 产物/笔记（`--from-run`）、隔离 worktree（`--from-worktree`）或外部文件（`--from`）沉淀，内置 SHA-256 幂等去重、冲突策略（`--overwrite` / `--rename-on-conflict`）与隐私检查（`--privacy-check block|warn|off`）；本机默认策略通过 `hflow config set-research` 配置。
-- **简报规范与连续上下文注入**：非 mock Worker 简报自动注入按角色和写范围定制的 `[项目内研究文档沉淀规范]`，严禁将报告写入 `.claude/`、`~/.claude/plans/`、宿主 `brain/scratch`、`/tmp` 等目录；非 `qa_fix`、非 mock Worker 还会注入有界且已脱敏的只读 `[项目已有研究索引摘要]`（源自 `INDEX.md` 主题，默认 `max_context_topics=8`、`max_context_chars=1600`，可用 `HFLOW_RESEARCH_CONTEXT=0|1` 覆盖）。
+- **简报规范与连续上下文注入**：非 mock Worker 简报自动注入按角色和写范围定制的 `[项目内研究文档沉淀规范]`，严禁将报告写入 `.claude/`、`~/.claude/plans/`、宿主 `brain/scratch`、`/tmp` 等目录；非 `qa_fix`、非 mock Worker 还会注入有界且已脱敏的只读 `[项目已有研究索引摘要]`（由扫描 `<research_dir>` 下各主题 frontmatter/元数据生成，默认 `max_context_topics=8`、`max_context_chars=1600`，可用 `HFLOW_RESEARCH_CONTEXT=0|1` 覆盖）。
 - **自动索引、抢救与清理保护**：`auto_index_on_closeout` 开启且研究目录有变更时，`closeout` 与 `deliver` 自动刷新 `INDEX.md`。`worktree_gc.py` 在未显式 `hflow stop --apply --discard-unmerged` 时保护含未沉淀研究文件的 worktree（原因 `unpromoted_research`）；`salvage_worktree_research()` 在强删前将未合并/未跟踪/被忽略研究文件归档为 `research_salvage` 产物（默认 `preserve_race_losers=true`）；`hflow prune` 默认保护未沉淀研究产物，并输出带 `promote` 提示的 `unpromoted_research` 提醒。
 
 ### sTLA+ 形式化验证（`formal/`）
@@ -689,7 +689,7 @@ hflow ui --run "$RUN_ID"
 | 数据面 | `hflow verdict` | `submit` · `show` · `compare`（`compare` 仅主控，接收 `--audit` 与 `--against`） |
 | 数据面 | `hflow board` | `show` · `apply`（`apply` 仅主控） |
 | 数据面 | `hflow status` | 查看绑定 run、`--runs` 列表或 v1 `--batch`（动态展示 Cursor 槽位实际解析模型） |
-| 数据面 | `hflow research` | `init` · `list` · `show` · `index` · `promote` —— 项目级研究文档沉淀（`list` 与 `show` 允许 Worker 只读调用，`init`、`index` 与 `promote` 仅限主控；支持 `--repo`、`--research-dir`、`--json`） |
+| 数据面 | `hflow research` | `init` · `list` · `show` · `index` · `promote` —— 项目级研究文档沉淀（`list` 与 `show` 允许 Worker 只读调用且固定绑定当前 run 仓库，跨仓 `--repo` 返回退出码 `3`；`init`、`index` 与 `promote` 仅限主控，Worker 调用返回退出码 `3`；支持 `--repo`、`--research-dir`、`--json`） |
 | 可视化观测 | `hflow graph` | 导出快照（`unicode`、`ascii`、`mermaid`、`json`、`html`） |
 | 可视化观测 | `hflow watch` | 交互式备用屏终端观察器 |
 | 可视化观测 | `hflow ui` | 本机回环 Web UI（`127.0.0.1`，SVG + SSE + `/config` + 视频检查器） |
@@ -718,7 +718,7 @@ hflow ui --run "$RUN_ID"
 | v1 兼容 | `hflow close` | 通过 `--batch` 关闭 v1 批次并清理终端与 worktree（可选 `--force` 强制删除含未合并研究文档的 worktree） |
 | 元信息 | `hflow version` | 打印 `hflow 3.0.0`（支持 `--json`） |
 
-全局参数：`-C <repo>` 切换目标仓库目录。`run` 与五个队形快捷命令共享常用参数：`--spec-file`、`--target-sha`、`--from-next`、`--mainline-verdict`、`--subtasks-file`、`--isolation auto|shared|worktree`、`--complexity simple|medium|complex`、`--risk-tier`、`--max-fix-rounds`、`--max-pair-cycles`、`--post-mode`、`--allow-same-family`、`--skip-audit`、`--dry-run`、`--auto-closeout`、`--auto-push`、`--protected`、`--no-viz`、`--view auto|hidden|split|tabs`、`--delivery auto|manual|judge|strict`、`--delivery-target`、`--ui-verify`、`--ui-verify-mode`、`--ui-url`、`--ui-reviewer`、`--ui-criteria`（可重复）、`--ui-dual-review`、`--ui-host auto|local|<ssh>`、`--no-quota-failover`、`--max-quota-failovers N`、`--json`、`--json-events`。旧版 v1 批次用 `--no-auto-failover` 关闭自动故障转移。本地全速运行使用 Turbo Execution Profile 旗标 `--turbo`、`--profile auto|balanced|turbo` 与 `--max-concurrent`（见上文「Turbo Execution Profile」）。
+全局参数：`-C <repo>` 切换目标仓库目录。`run` 与五个队形快捷命令共享常用参数：`--spec-file`、`--target-sha`、`--from-next`、`--mainline-verdict`、`--subtasks-file`、`--research-dir`、`--isolation auto|shared|worktree`、`--complexity simple|medium|complex`、`--risk-tier`、`--max-fix-rounds`、`--max-pair-cycles`、`--post-mode`、`--allow-same-family`、`--skip-audit`、`--dry-run`、`--auto-closeout`、`--auto-push`、`--protected`、`--no-viz`、`--view auto|hidden|split|tabs`、`--delivery auto|manual|judge|strict`、`--delivery-target`、`--ui-verify`、`--ui-verify-mode`、`--ui-url`、`--ui-reviewer`、`--ui-criteria`（可重复）、`--ui-dual-review`、`--ui-host auto|local|<ssh>`、`--no-quota-failover`、`--max-quota-failovers N`、`--json`、`--json-events`。旧版 v1 批次用 `--no-auto-failover` 关闭自动故障转移。本地全速运行使用 Turbo Execution Profile 旗标 `--turbo`、`--profile auto|balanced|turbo` 与 `--max-concurrent`（见上文「Turbo Execution Profile」）。
 
 </details>
 

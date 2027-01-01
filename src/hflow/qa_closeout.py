@@ -1359,27 +1359,22 @@ def _closeout_digest_material(spec: ExecutionSpec) -> str:
 
 
 def _allowed_research_path(rel_path: str, allowed_paths: list[str]) -> bool:
-    """Match a changed path against write scope, tolerating old memory implementations."""
+    """Match a changed Git path against write scope without translating literal backslashes."""
     if not allowed_paths:
         return False
-    normalized = str(rel_path or "").replace("\\", "/").lstrip("/")
+    raw = str(rel_path or "")
+    normalized = raw.lstrip("/")
+    from . import memory
     try:
-        from . import memory
         return bool(memory.path_matches_scope(normalized, allowed_paths))
     except Exception:
-        for raw in allowed_paths:
-            scope = str(raw or "").replace("\\", "/").strip().strip("/")
-            if not scope or scope in (".", "**", "*"):
-                return True
-            if normalized == scope or normalized.startswith(scope + "/"):
-                return True
         return False
 
 
 def _research_root_and_policy(work: Path, spec: ExecutionSpec) -> tuple[str, bool, str]:
     try:
         resolution = research.resolve_research_root(
-            work, spec_policy=getattr(spec, "research", None), strict_config=False,
+            work, spec_policy=getattr(spec, "research", None), strict_config=True,
         )
     except Exception as exc:
         return "", False, str(exc) or exc.__class__.__name__
