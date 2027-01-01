@@ -1328,6 +1328,8 @@ def enforce_delivery_guardrails(
     diff_text: str = "",
     ship_commands: list[str] | None = None,
     dual_verdicts: list[DeliveryVerdict] | None = None,
+    work_dir: str | Path | None = None,
+    research_dir: str = "",
 ) -> DeliveryVerdict:
     """Enforce deterministic Python safety guardrails that the LLM Judge cannot bypass."""
     out = DeliveryVerdict.from_dict(verdict.to_dict())
@@ -1402,11 +1404,16 @@ def enforce_delivery_guardrails(
     if not dirty_conflict and dirty_files and allowed_paths:
         if out.dirty_tree_isolation != "safe_selective":
             dirty_paths = list(dirty_files.keys()) if isinstance(dirty_files, dict) else list(dirty_files)
+            work_path_obj = Path(work_dir) if work_dir else None
             for path in dirty_paths:
                 norm = _normalize_rel_posix(str(path))
                 if not norm or norm == ".hflow" or norm.startswith(".hflow/"):
                     continue
-                if not _path_in_allowed(norm, allowed_paths):
+                in_allowed = _path_in_allowed(norm, allowed_paths)
+                if not in_allowed and work_path_obj is not None and research_dir:
+                    aliased = qa_closeout._normalize_research_alias_path(work_path_obj, research_dir, norm)
+                    in_allowed = _path_in_allowed(aliased, allowed_paths)
+                if not in_allowed:
                     dirty_conflict = True
                     break
     if dirty_conflict:
@@ -1762,6 +1769,8 @@ def run_release_judge(
     if policy.get("ship_instructions"):
         ship_cmds.append(str(policy["ship_instructions"]))
 
+    judge_research_dir, _, _ = qa_closeout._research_root_and_policy(Path(work_dir), spec)
+
     if not runners:
         reasons = ["no_judge_runner_available"]
         if dual:
@@ -1781,6 +1790,8 @@ def run_release_judge(
             allowed_paths=spec.paths or None,
             diff_text=full_diff_text,
             ship_commands=ship_cmds,
+            work_dir=work_dir,
+            research_dir=judge_research_dir,
         )
 
     prompt = _build_release_judge_prompt(
@@ -1892,6 +1903,8 @@ def run_release_judge(
         diff_text=full_diff_text,
         ship_commands=ship_cmds,
         dual_verdicts=verdicts if complete and dual else None,
+        work_dir=work_dir,
+        research_dir=judge_research_dir,
     )
     if complete and failures:
         judges = ", ".join(runner for runner, _ in valid)
@@ -2543,14 +2556,6 @@ class DeliveryEngine:
                 except Exception:
                     diff_base = ""
             work_path = Path(work)
-            index_parts = (*tuple(research_dir.split("/")), research.INDEX_FILENAME)
-            had_index_before = False
-            prior_index_bytes: bytes | None = None
-            try:
-                prior_index_bytes = research.read_regular_contained(work_path, index_parts)
-                had_index_before = True
-            except Exception:
-                had_index_before = False
             written_meta: dict[str, Any] = {}
             generated = qa_closeout._sync_research_index(
                 work_path, spec, research_dir, dirty,
@@ -2569,8 +2574,8 @@ class DeliveryEngine:
                         research_dir,
                         written_stat=written_meta.get("written_stat"),
                         written_sha256=str(written_meta.get("written_sha256") or ""),
-                        had_before=had_index_before,
-                        prior_bytes=prior_index_bytes,
+                        had_before=bool(written_meta.get("had_before", False)),
+                        prior_bytes=written_meta.get("prior_bytes"),
                     )
 
                 repo_target = Path(result.repo_path or work)

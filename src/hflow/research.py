@@ -420,12 +420,15 @@ def validate_relative_research_dir(raw: str) -> str:
         parts.append(segment)
     if not parts:
         raise ResearchPathError(f"Research directory must not resolve to repository root '.': {raw!r}")
+    normalized = "/".join(parts)
+    if ntpath.splitdrive(normalized)[0] or any(ntpath.splitdrive(seg)[0] for seg in parts):
+        raise ResearchPathError(f"Research directory must not include drive or UNC prefix: {raw!r}")
     for segment in parts:
         if segment.lower() in FORBIDDEN_RESEARCH_ROOTS:
             raise ResearchPathError(
                 f"Research directory uses forbidden path component {segment!r}: {raw!r}"
             )
-    return "/".join(parts)
+    return normalized
 
 
 def _validate_topic_subpath(raw: str, *, allow_nested: bool = True, forbid_summary: bool = False) -> tuple[str, ...]:
@@ -446,11 +449,15 @@ def _validate_topic_subpath(raw: str, *, allow_nested: bool = True, forbid_summa
             continue
         if seg == "..":
             raise ResearchPathError(f"Subpath must not contain '..': {raw!r}")
+        if ntpath.splitdrive(seg)[0]:
+            raise ResearchPathError(f"Subpath must not include drive prefix: {raw!r}")
         if seg.lower() in FORBIDDEN_RESEARCH_ROOTS:
             raise ResearchPathError(f"Subpath contains forbidden component {seg!r}: {raw!r}")
         parts.append(seg)
     if not parts:
         raise ResearchPathError(f"Subpath must not be empty or '.': {raw!r}")
+    if ntpath.splitdrive("/".join(parts))[0]:
+        raise ResearchPathError(f"Subpath must not include drive prefix: {raw!r}")
     if not allow_nested and len(parts) > 1:
         raise ResearchPathError(f"Nested path is not allowed here: {raw!r}")
     if forbid_summary and len(parts) == 1 and parts[0].lower() == SUMMARY_FILENAME.lower():
@@ -475,11 +482,15 @@ def _validate_worktree_rel_path(raw: str) -> tuple[str, ...]:
             continue
         if seg == "..":
             raise ResearchPathError(f"Worktree path must not contain '..': {raw!r}")
+        if ntpath.splitdrive(seg)[0]:
+            raise ResearchPathError(f"Worktree path must not include drive prefix: {raw!r}")
         if seg.lower() in FORBIDDEN_RESEARCH_ROOTS:
             raise ResearchPathError(f"Worktree path contains forbidden component {seg!r}: {raw!r}")
         parts.append(seg)
     if not parts:
         raise ResearchPathError(f"Worktree path must not be empty or '.': {raw!r}")
+    if ntpath.splitdrive("/".join(parts))[0]:
+        raise ResearchPathError(f"Worktree path must not include drive prefix: {raw!r}")
     return tuple(parts)
 
 
@@ -727,40 +738,57 @@ def _resolve_repo_lock_path(workspace_root: Path, eff_home: Path | None) -> Path
             target_str = first_line[len("gitdir:") :].strip()
             if not target_str or "\0" in target_str:
                 raise ResearchError(f"Invalid gitdir target in {dotgit}")
-            try:
-                raw_target = Path(target_str)
-                if not raw_target.is_absolute():
-                    lexical_target = Path(os.path.normpath(os.path.join(str(cur), target_str)))
-                else:
-                    lexical_target = Path(os.path.normpath(target_str))
-            except (OSError, ValueError) as exc:
-                raise ResearchError(f"Invalid gitdir target in {dotgit}: {exc}") from exc
-            # Reject leaf symlinks (lstat BEFORE resolving) and non-Git directories.
-            if not _is_valid_git_dir(lexical_target):
-                raise ResearchError(f"gitdir target is not a valid non-symlink Git directory: {lexical_target}")
-            # Reject intermediate symlink components in both relative and absolute gitdir targets
-            # (allowing macOS root-level OS aliases /var, /tmp, /etc -> /private/*).
             if os.sep == "/":
-                probe_str = str(lexical_target)
-                if sys.platform == "darwin":
-                    for alias, canonical in (
-                        ("/var/", "/private/var/"),
-                        ("/tmp/", "/private/tmp/"),
-                        ("/etc/", "/private/etc/"),
-                    ):
-                        if probe_str.startswith(alias) and os.path.realpath(alias[:-1]) == canonical[:-1]:
-                            probe_str = canonical + probe_str[len(alias) :]
-                            break
-                probe_path = Path(probe_str)
-                walk = Path(probe_path.anchor) if probe_path.anchor else Path(".")
-                for part in probe_path.parts[1:] if probe_path.anchor else probe_path.parts:
-                    walk = walk / part
+                # Walk un-normalized segments BEFORE collapsing '..' so intermediate symlinks
+                # (e.g. 'sym/../real-git') or non-existent traversed components are rejected
+                # faithfully to POSIX/Git path resolution.
+                probe_str = target_str
+                if probe_str.startswith("/"):
+                    if sys.platform == "darwin":
+                        for alias, canonical in (
+                            ("/var/", "/private/var/"),
+                            ("/tmp/", "/private/tmp/"),
+                            ("/etc/", "/private/etc/"),
+                        ):
+                            if probe_str.startswith(alias) and os.path.realpath(alias[:-1]) == canonical[:-1]:
+                                probe_str = canonical + probe_str[len(alias) :]
+                                break
+                    walk = Path("/")
+                    raw_segments = probe_str.lstrip("/").split("/")
+                else:
+                    walk = cur
+                    raw_segments = probe_str.split("/")
+                for seg in raw_segments:
+                    if seg in ("", "."):
+                        continue
+                    if seg == "..":
+                        try:
+                            wst = os.lstat(walk)
+                        except OSError as exc:
+                            raise ResearchError(f"gitdir target is inaccessible: {target_str}: {exc}") from exc
+                        if stat.S_ISLNK(wst.st_mode) or not stat.S_ISDIR(wst.st_mode):
+                            raise ResearchError(f"gitdir target is not a valid non-symlink Git directory: {target_str}")
+                        walk = walk.parent
+                        continue
+                    walk = walk / seg
                     try:
                         wst = os.lstat(walk)
                     except OSError as exc:
-                        raise ResearchError(f"gitdir target is inaccessible: {lexical_target}: {exc}") from exc
+                        raise ResearchError(f"gitdir target is inaccessible: {target_str}: {exc}") from exc
                     if stat.S_ISLNK(wst.st_mode):
-                        raise ResearchError(f"gitdir target contains symbolic link component: {lexical_target}")
+                        raise ResearchError(f"gitdir target contains symbolic link component: {target_str}")
+                    if not stat.S_ISDIR(wst.st_mode):
+                        raise ResearchError(f"gitdir target is not a valid non-symlink Git directory: {target_str}")
+                if not _is_valid_git_dir(walk):
+                    raise ResearchError(f"gitdir target is not a valid non-symlink Git directory: {walk}")
+                return walk.resolve() / "hflow-research.lock"
+            try:
+                raw_target = Path(target_str)
+                lexical_target = Path(os.path.normpath(os.path.join(str(cur), target_str))) if not raw_target.is_absolute() else Path(os.path.normpath(target_str))
+            except (OSError, ValueError) as exc:
+                raise ResearchError(f"Invalid gitdir target in {dotgit}: {exc}") from exc
+            if not _is_valid_git_dir(lexical_target):
+                raise ResearchError(f"gitdir target is not a valid non-symlink Git directory: {lexical_target}")
             return lexical_target.resolve() / "hflow-research.lock"
         raise ResearchError(f"Unsupported .git entry type (symlink/special) at {dotgit}")
 
@@ -835,6 +863,7 @@ def _atomic_write_contained_with_stat(
     data: bytes | str,
     *,
     exclusive: bool = False,
+    expected_prior_stat: tuple[int, int, int, int] | None = None,
 ) -> tuple[Path, tuple[int, int, int, int], str]:
     """Atomically write ``data`` and return ``(target, (st_dev, st_ino, st_size, st_mtime_ns), sha256)``.
 
@@ -921,6 +950,19 @@ def _atomic_write_contained_with_stat(
                         f"Cannot atomically create exclusive target {'/'.join(parts)}: {exc}"
                     ) from exc
             else:
+                if expected_prior_stat is not None:
+                    try:
+                        cur_st = os.lstat(leaf, dir_fd=dir_fd)
+                    except FileNotFoundError as exc:
+                        raise ResearchConflictError(
+                            f"Destination file changed concurrently before replace: {'/'.join(parts)}"
+                        ) from exc
+                    except OSError as exc:
+                        raise ResearchPathError(f"Cannot stat target {'/'.join(parts)}: {exc}") from exc
+                    if (cur_st.st_dev, cur_st.st_ino, cur_st.st_size, cur_st.st_mtime_ns) != expected_prior_stat:
+                        raise ResearchConflictError(
+                            f"Destination file changed concurrently before replace: {'/'.join(parts)}"
+                        )
                 os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 tmp_name = None
         finally:
@@ -1227,8 +1269,21 @@ def _rollback_index_if_unchanged(
                     digest.update(chunk)
                 if digest.hexdigest() != written_sha256:
                     return False
-                after_st = os.fstat(cur_fd)
-                return (after_st.st_dev, after_st.st_ino, after_st.st_size, after_st.st_mtime_ns) == written_stat
+                after_fd_st = os.fstat(cur_fd)
+                if (
+                    after_fd_st.st_dev,
+                    after_fd_st.st_ino,
+                    after_fd_st.st_size,
+                    after_fd_st.st_mtime_ns,
+                ) != written_stat:
+                    return False
+                after_name_st = os.lstat(INDEX_FILENAME, dir_fd=dir_fd)
+                return (
+                    after_name_st.st_dev,
+                    after_name_st.st_ino,
+                    after_name_st.st_size,
+                    after_name_st.st_mtime_ns,
+                ) == written_stat
 
             if not _matches_written():
                 return False
@@ -1330,6 +1385,7 @@ def resolve_research_root(
     }
 
     # Layer 6: Machine user config ($HFLOW_HOME/config.json)
+    deferred_user_dir_error: ResearchPathError | None = None
     user_cfg = _load_user_config_for_home(eff_home)
     raw_user_research = user_cfg.get("research")
     if isinstance(raw_user_research, dict):
@@ -1339,9 +1395,15 @@ def resolve_research_root(
             "auto_index_on_closeout", "privacy_check", "preserve_race_losers",
         ):
             effective_policy[key] = validated_cfg[key]
-        user_dir = _apply_policy_layer(
-            effective_policy, raw_user_research, strict_paths=True, strict_slug=strict_config,
-        )
+        try:
+            user_dir = _apply_policy_layer(
+                effective_policy, raw_user_research, strict_paths=True, strict_slug=strict_config,
+            )
+        except ResearchPathError as exc:
+            # Defer invalid machine-wide default_dir so explicit higher-precedence overrides
+            # (e.g. CLI --research-dir) still work; fail closed below if nothing overrides it.
+            deferred_user_dir_error = exc
+            user_dir = ""
         if user_dir:
             relative_dir = user_dir
             source = "user_config"
@@ -1487,6 +1549,9 @@ def resolve_research_root(
             str(cli_research_dir), workspace_root, allow_absolute=allow_absolute_cli,
         )
         source = "cli"
+
+    if deferred_user_dir_error is not None and source in ("default", "user_config"):
+        raise deferred_user_dir_error
 
     # HFLOW_RESEARCH_CONTEXT overrides inject_context at highest precedence
     env_ctx = _coerce_bool_env(environ.get(ENV_HFLOW_RESEARCH_CONTEXT))
@@ -1879,6 +1944,74 @@ def is_root_index_rel(rel: str, research_dir: str) -> bool:
     if not norm_root:
         return norm_rel.casefold() == INDEX_FILENAME.casefold()
     return norm_rel.casefold() == f"{norm_root}/{INDEX_FILENAME}".casefold()
+
+
+_DEFAULT_INDEX_HEADER = (
+    "# Project Research Index\n\n"
+    "<!-- Add custom project research conventions above or below the generated block. -->"
+)
+
+
+def _extract_index_custom_outer(text: str) -> str:
+    """Return normalized handwritten content outside the generated sentinel block, or '' if purely boilerplate."""
+    try:
+        span = _validate_index_sentinels(text)
+    except ResearchError:
+        return text.strip()
+    if span is None:
+        return text.strip()
+    start_idx, end_idx = span
+    before = text[:start_idx].strip()
+    after = text[end_idx + len(INDEX_END_MARKER) :].strip()
+    if before == _DEFAULT_INDEX_HEADER and not after:
+        return ""
+    return f"{before}\n---\n{after}"
+
+
+def root_index_has_custom_content(
+    worktree_root: str | Path,
+    rel: str,
+    research_dir: str,
+    *,
+    base_sha: str = "",
+) -> bool:
+    """Return True if a root ``<research_dir>/INDEX.md`` in ``worktree_root`` has unique handwritten notes."""
+    if not is_root_index_rel(rel, research_dir):
+        return False
+    wt = Path(worktree_root).expanduser().resolve()
+    parts = tuple(p for p in str(rel or "").strip("/").split("/") if p)
+    if not parts:
+        return False
+    try:
+        raw = read_regular_contained(wt, parts, max_bytes=MAX_RESEARCH_FILE_BYTES, allow_literal_backslash=True)
+    except FileNotFoundError:
+        return False
+    except (ResearchPathError, OSError):
+        return True
+    wt_outer = _extract_index_custom_outer(raw.decode("utf-8", errors="replace"))
+    if not wt_outer:
+        return False
+    eff_base = str(base_sha or "").strip()
+    if eff_base:
+        base_proc = _run_git(wt, "show", f"{eff_base}:{rel}")
+        if base_proc.returncode == 0:
+            base_outer = _extract_index_custom_outer(base_proc.stdout)
+            if base_outer == wt_outer:
+                return False
+    return True
+
+
+def is_skippable_generated_root_index(
+    worktree_root: str | Path,
+    rel: str,
+    research_dir: str,
+    *,
+    base_sha: str = "",
+) -> bool:
+    """Return True iff ``rel`` is the root ``INDEX.md`` and contains no unique handwritten user content."""
+    return is_root_index_rel(rel, research_dir) and not root_index_has_custom_content(
+        worktree_root, rel, research_dir, base_sha=base_sha,
+    )
 
 
 def _list_topic_documents_nofollow(
@@ -2382,6 +2515,7 @@ def sync_index(
     ledger: Any = None,
     path_filter: Callable[[str], bool] | None = None,
     emit_event: bool = True,
+    snapshot_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Deterministically rebuild or drift-check ``<research_dir>/INDEX.md``."""
     resolution = resolve_research_root(
@@ -2392,39 +2526,57 @@ def sync_index(
         env=env,
         strict_config=True,
     )
-    topics, warnings = _scan_topics(resolution, path_filter=path_filter)
+    topics, base_warnings = _scan_topics(resolution, path_filter=path_filter)
     research_parts = tuple(resolution.relative_dir.split("/"))
     index_parts = (*research_parts, INDEX_FILENAME)
     index_rel = f"{resolution.relative_dir}/{INDEX_FILENAME}"
-
-    existing: str | None = None
-    try:
-        existing = read_regular_contained(resolution.workspace_root, index_parts).decode("utf-8", errors="replace")
-    except FileNotFoundError:
-        existing = None
-
     block = _render_index_block(topics)
-    rendered = _splice_index_document(existing, block, warnings)
-    changed = existing != rendered
 
-    if check_only:
-        return {
-            "ok": not changed,
-            "action": "index",
-            "check_only": True,
-            "dry_run": False,
-            "repo_root": str(resolution.workspace_root),
-            "research_dir": resolution.relative_dir,
-            "root_source": resolution.source,
-            "index_path": index_rel,
-            "topic_count": len(topics),
-            "stale": changed,
-            "changed": changed,
-            "updated": False,
-            "warnings": warnings,
-        }
+    def _read_existing_index() -> tuple[bool, bytes | None, tuple[int, int, int, int] | None, str | None]:
+        try:
+            fd, info = open_regular_contained_nofollow(resolution.workspace_root, index_parts)
+        except FileNotFoundError:
+            return False, None, None, None
+        try:
+            if info.st_size > MAX_RESEARCH_FILE_BYTES:
+                raise ResearchPathError(f"Index file exceeds size cap: {index_rel}")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_RESEARCH_FILE_BYTES:
+                    raise ResearchPathError(f"Index file exceeded size cap while reading: {index_rel}")
+                chunks.append(chunk)
+            raw_bytes = b"".join(chunks)
+            prior_st = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+            return True, raw_bytes, prior_st, raw_bytes.decode("utf-8", errors="replace")
+        finally:
+            os.close(fd)
 
-    if dry_run:
+    if check_only or dry_run:
+        warnings = list(base_warnings)
+        _, _, _, existing = _read_existing_index()
+        rendered = _splice_index_document(existing, block, warnings)
+        changed = existing != rendered
+        if check_only:
+            return {
+                "ok": not changed,
+                "action": "index",
+                "check_only": True,
+                "dry_run": False,
+                "repo_root": str(resolution.workspace_root),
+                "research_dir": resolution.relative_dir,
+                "root_source": resolution.source,
+                "index_path": index_rel,
+                "topic_count": len(topics),
+                "stale": changed,
+                "changed": changed,
+                "updated": False,
+                "warnings": warnings,
+            }
         return {
             "ok": True,
             "action": "index",
@@ -2443,14 +2595,36 @@ def sync_index(
         }
 
     updated = False
+    changed = False
     event_id = ""
     written_stat: tuple[int, int, int, int] | None = None
     written_sha256 = ""
-    if changed:
-        _, written_stat, written_sha256 = _atomic_write_contained_with_stat(
-            resolution.workspace_root, index_parts, rendered,
-        )
+    warnings = list(base_warnings)
+    for attempt_no in range(3):
+        warnings = list(base_warnings)
+        had_before, prior_bytes, prior_stat, existing = _read_existing_index()
+        rendered = _splice_index_document(existing, block, warnings)
+        changed = existing != rendered
+        if not changed:
+            break
+        try:
+            _, written_stat, written_sha256 = _atomic_write_contained_with_stat(
+                resolution.workspace_root,
+                index_parts,
+                rendered,
+                exclusive=not had_before,
+                expected_prior_stat=prior_stat if had_before else None,
+            )
+        except ResearchConflictError:
+            if attempt_no >= 2:
+                raise
+            continue
         updated = True
+        if snapshot_out is not None:
+            snapshot_out["had_before"] = had_before
+            snapshot_out["prior_bytes"] = prior_bytes
+            snapshot_out["written_stat"] = written_stat
+            snapshot_out["written_sha256"] = written_sha256
         if emit_event:
             event_id = _emit_research_event(
                 ledger,
@@ -2463,6 +2637,7 @@ def sync_index(
                 },
                 home=home,
             )
+        break
 
     return {
         "ok": True,
@@ -5084,7 +5259,12 @@ def audit_run_research(
                 )
             except ResearchError:
                 continue
-            sec_files = [f for f in sec["all_files"] if not is_root_index_rel(f, sec["research_dir"])]
+            sec_files = [
+                f for f in sec["all_files"]
+                if not is_skippable_generated_root_index(
+                    wt_resolved, f, sec["research_dir"], base_sha=eff_base_sha,
+                )
+            ]
             if sec_files:
                 secondary_worktrees.append({
                     "attempt_id": str(attempt.get("attempt_id") or ""),
@@ -5156,7 +5336,10 @@ def salvage_worktree_research(
     disc = discover_worktree_research(
         wt, research_dir=research_dir, base_sha=base_sha, home=home, env=env,
     )
-    rel_files = [f for f in disc["all_files"] if not is_root_index_rel(f, disc["research_dir"])]
+    rel_files = [
+        f for f in disc["all_files"]
+        if not is_skippable_generated_root_index(wt, f, disc["research_dir"], base_sha=base_sha)
+    ]
     if not rel_files:
         return {
             "salvaged": False,
@@ -5357,6 +5540,8 @@ __all__ = [
     "RESEARCH_CONFIG_REL",
     "INDEX_FILENAME",
     "is_root_index_rel",
+    "root_index_has_custom_content",
+    "is_skippable_generated_root_index",
     "SUMMARY_FILENAME",
     "INDEX_START_MARKER",
     "INDEX_END_MARKER",

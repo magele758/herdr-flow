@@ -547,7 +547,7 @@ hflow compute clear-cache --repo .                        # 清理当前仓库�
   - **远端 `git bundle` 流式回退与 `poll` 真实错误摘要**：Worker 无法直连 Git Hub（非 `255` 退出码且命中连接错误）时，`GitBranchHub.prepare_remote_worktree` 自动经 SSH `stdin` 流式导入 `git bundle`（`transport="bundle"`），跳过 hub 推送，故障转移抢救仅提交不推送（`push=False`），回收提交时经 SSH `stdout` 以 base64 bundle 拉回（`pull_remote_branch_bundle`）。`RemoteTmuxExecutor.poll` 在失败时附带去除 ANSI 的 `$marker.log` 尾部（`log_tail`）与单行摘要（最多 240 字符）写入 `error`，并在 `poll`、`read_log`、`tail`、`salvage_git_work`、`send`、`kill` 中统一透传 `wsl_distro`。
 - **远端 CoW 缓存**：Linux SSH worktree 检出成功后，若 `~/.hflow-worktrees/<slug>/.warm-cache` 存在，会尽力用 `cp -a --reflink=always` 水合其中被 git 忽略的顶层及下一层 `node_modules`、`dist`、`build`、`out`。文件系统不支持 reflink 时，依赖回退为符号链接，构建产物做有界复制或干净跳过。水合不向 stdout 输出，也不导致 worktree 创建失败。`HFLOW_WORKSPACE_HYDRATION=off` 关闭该行为。
 - **OPC OS 与 v1 兼容**：`--json-events` 输出 NDJSON 生命周期事件流；全面兼容 v2 `ExecutionSpec`（`repoPath`、`verifyCommand`、`qaPolicy`、`closeoutPolicy`）与 v1 `spawn` 批次。
-- **零依赖单文件分发**：刻意**不是** `pip install` 包。[`scripts/build.py`](scripts/build.py) 将全部 **41 个纯标准库模块** 打进单个自包含可执行文件（`dist/hflow` → `~/.local/bin/hflow`，约 **2.6 MB**），内嵌 SHA-256 构建清单（`hflow --build-info`），原子替换并留存 `hflow.prev` 备份，同步 Skill/规则并安装两款 Herdr Mod（`mods/hflow-graph/` 与 `mods/hflow-workers/`，本机检测到 `herdr-app` 时自动执行 `herdr-app check` 校验）。
+- **零依赖单文件分发**：刻意**不是** `pip install` 包。[`scripts/build.py`](scripts/build.py) 将全部 **41 个纯标准库模块** 打进单个自包含可执行文件（`dist/hflow` → `~/.local/bin/hflow`，约 **4.9 MB**），内嵌 SHA-256 构建清单（`hflow --build-info`），原子替换并留存 `hflow.prev` 备份，同步 Skill/规则并安装两款 Herdr Mod（`mods/hflow-graph/` 与 `mods/hflow-workers/`，本机检测到 `herdr-app` 时自动执行 `herdr-app check` 校验）。
 
 ### 项目级研究文档沉淀（`hflow research`）
 

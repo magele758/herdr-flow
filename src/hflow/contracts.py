@@ -917,9 +917,12 @@ def normalize_research_root_dir(raw: Any) -> str:
         parts.append(part)
     if not parts:
         return ""
+    normalized = "/".join(parts)
+    if ntpath.splitdrive(normalized)[0] or any(ntpath.splitdrive(part)[0] for part in parts):
+        return ""
     if any(part.lower() in FORBIDDEN_RESEARCH_ROOTS for part in parts):
         return ""
-    return "/".join(parts)
+    return normalized
 
 
 def research_config(config: dict[str, Any] | None = None) -> dict[str, Any]:

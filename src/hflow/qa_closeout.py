@@ -1540,13 +1540,14 @@ def _sync_research_index(
             work, cli_research_dir=research_dir, spec_policy=getattr(spec, "research", None),
             run_id=run_id, ledger=ledger, path_filter=lambda rel: rel in allowed_files,
             emit_event=emit_event,
+            snapshot_out=written_meta,
         )
         for warning in synced.get("warnings") or []:
             note(f"Research index: {warning}")
         if synced.get("ok") is True and synced.get("updated") is True:
             if written_meta is not None:
-                written_meta["written_stat"] = synced.get("written_stat")
-                written_meta["written_sha256"] = synced.get("written_sha256") or ""
+                written_meta.setdefault("written_stat", synced.get("written_stat"))
+                written_meta.setdefault("written_sha256", synced.get("written_sha256") or "")
             return ondisk_prefix + "INDEX.md"
     except Exception as exc:
         note(f"Research index: {exc}")
@@ -1669,7 +1670,9 @@ def run_closeout(
             return False
         pending: set[str] = set()
         for rel in disc.get("all_files") or ():
-            if research.is_root_index_rel(rel, disc.get("research_dir") or research_dir):
+            if research.is_skippable_generated_root_index(
+                work, rel, disc.get("research_dir") or research_dir, base_sha=result.commit_sha or "",
+            ):
                 continue
             try:
                 (work / rel).lstat()
@@ -1850,17 +1853,6 @@ def run_closeout(
             raise RuntimeError(str(gate.get("reason") or "").strip() or "UI verification blocked closeout")
 
         if apply and auto_index and research_dir:
-            index_parts = (*tuple(research_dir.split("/")), research.INDEX_FILENAME)
-            had_index_before = False
-            prior_index_bytes: bytes | None = None
-            try:
-                prior_index_bytes = research.read_regular_contained(work, index_parts)
-                had_index_before = True
-            except FileNotFoundError:
-                had_index_before = False
-            except Exception:
-                had_index_before = False
-
             written_meta: dict[str, Any] = {}
             generated = _sync_research_index(
                 work, spec, research_dir, dirty, base=diff_base,
@@ -1877,8 +1869,8 @@ def run_closeout(
                         research_dir,
                         written_stat=written_meta.get("written_stat"),
                         written_sha256=str(written_meta.get("written_sha256") or ""),
-                        had_before=had_index_before,
-                        prior_bytes=prior_index_bytes,
+                        had_before=bool(written_meta.get("had_before", False)),
+                        prior_bytes=written_meta.get("prior_bytes"),
                     )
 
                 # Re-evaluate all required repository rule stages with the generated INDEX.md on disk

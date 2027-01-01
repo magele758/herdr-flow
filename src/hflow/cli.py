@@ -2804,7 +2804,9 @@ def _build_run_cleanup_fn(
         discovered = research.discover_worktree_research(worktree, research_dir=research_dir, base_sha=base_sha)
         pending = set()
         for rel in discovered["all_files"]:
-            if research.is_root_index_rel(rel, discovered["research_dir"]):
+            if research.is_skippable_generated_root_index(
+                worktree, rel, discovered["research_dir"], base_sha=base_sha,
+            ):
                 continue
             try:
                 (worktree / rel).lstat()

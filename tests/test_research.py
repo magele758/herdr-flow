@@ -925,7 +925,7 @@ class ResearchCloseoutTests(ResearchLifecycleFixture):
         self.write(worktree / tracked, "Committed research with a dirty revision")
         self.write(worktree / untracked, "Untracked research")
         self.write(worktree / ignored, "Ignored research")
-        self.write(worktree / "docs/research/INDEX.md", "Generated index is not archived")
+        research.sync_index(worktree)
         expected = {
             path: (worktree / path).read_bytes() for path in (committed, tracked, untracked, ignored)
         }
@@ -1131,7 +1131,7 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
     def test_salvage_preserves_nested_topic_index_md_while_skipping_root_index(self):
         run = self.record_run("run-nested-index")
         wt = self._branch_worktree("hf-nested-index")
-        self.write(wt / "docs/research/INDEX.md", "# Root Index\n")
+        research.sync_index(wt)
         nested = self.write(wt / "docs/research/2027-01-01-study/INDEX.md", "# Nested Topic Index\n")
         res = research.salvage_worktree_research(
             wt, ledger=self.ledger, run_id=run["run_id"],
@@ -3090,7 +3090,7 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             sym_wt = self.root / "wt-sym-gitdir"
             sym_wt.mkdir()
             (sym_wt / ".git").write_text(f"gitdir: {sym_git_target}\n", encoding="utf-8")
-            with self.assertRaisesRegex(research.ResearchError, "not a valid non-symlink Git directory"):
+            with self.assertRaisesRegex(research.ResearchError, "symbolic link|non-symlink"):
                 research._resolve_repo_lock_path(sym_wt, self.home)
 
             sym_parent = self.root / "sym-parent-dir"
@@ -3133,3 +3133,252 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             self.assertEqual(norm_alias, "docs/research/2027-01-01-dalias/SUMMARY.md")
             self.assertTrue(qa_closeout._allowed_research_path(norm_alias, ["docs/research/**"]))
             self.assertTrue(delivery._path_in_allowed(norm_alias, ["docs/research/**"]))
+
+    def test_vrd_64e0_all_eight_defects(self):
+        from types import SimpleNamespace
+        from hflow import config_ui, contracts, delivery, qa_closeout, repo_rules
+
+        # P0 #1 + P1 #6: Public sync_index returns snapshot_out (had_before, prior_bytes, written_stat,
+        # written_sha256); rollback preserves (a) same-size & same-mtime in-place edit (digest-only catch)
+        # AND (b) atomic os.replace performed DURING the final digest hash (both restore & unlink branches).
+        self.write(
+            self.repo / "docs/research/2027-01-01-snap/SUMMARY.md",
+            "---\ntopic_id: 2027-01-01-snap\ntitle: Snap Study\ndate: 2027-01-01\nstatus: active\n---\n# Snap\n",
+        )
+        idx_path = self.repo / "docs/research/INDEX.md"
+        if idx_path.exists():
+            idx_path.unlink()
+        snap_new: dict[str, Any] = {}
+        sync_res = research.sync_index(self.repo, snapshot_out=snap_new)
+        self.assertTrue(sync_res["updated"])
+        self.assertFalse(snap_new["had_before"])
+        self.assertIsNone(snap_new["prior_bytes"])
+        self.assertEqual(snap_new["written_stat"], sync_res["written_stat"])
+        self.assertEqual(snap_new["written_sha256"], sync_res["written_sha256"])
+
+        # (a) Same-size, same-mtime in-place overwrite during rollback (caught ONLY by SHA-256 recheck!)
+        orig_bytes = idx_path.read_bytes()
+        orig_st = idx_path.stat()
+        flipped = (b"X" if orig_bytes[:1] != b"X" else b"Y") + orig_bytes[1:]
+        self.assertEqual(len(flipped), len(orig_bytes))
+        real_fsync = os.fsync
+        did_same_stat_edit = {"done": False}
+
+        def same_size_mtime_edit(fd):
+            real_fsync(fd)
+            if not did_same_stat_edit["done"]:
+                did_same_stat_edit["done"] = True
+                with idx_path.open("r+b") as handle:
+                    handle.seek(0)
+                    handle.write(flipped)
+                os.utime(idx_path, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+
+        with patch.object(os, "fsync", side_effect=same_size_mtime_edit):
+            rb_same = research._rollback_index_if_unchanged(
+                self.repo, "docs/research",
+                written_stat=snap_new["written_stat"], written_sha256=snap_new["written_sha256"],
+                had_before=True, prior_bytes=b"# Stale Prior\n",
+            )
+        self.assertFalse(rb_same)
+        self.assertEqual(idx_path.read_bytes(), flipped)
+
+        # (b) Atomic os.replace onto INDEX.md DURING the final digest os.read (both restore & unlink branches)
+        for had_before_flag in (True, False):
+            if idx_path.exists():
+                idx_path.unlink()
+            snap_r: dict[str, Any] = {}
+            research.sync_index(self.repo, snapshot_out=snap_r)
+            real_read = os.read
+            replaced_during_hash = {"count": 0}
+            target_read_call = 2 if had_before_flag else 1
+
+            def atomic_replace_during_read(fd, n):
+                data = real_read(fd, n)
+                if data:
+                    replaced_during_hash["count"] += 1
+                    if replaced_during_hash["count"] == target_read_call:
+                        tmp_new = idx_path.with_name(".atomic-newer-index")
+                        tmp_new.write_bytes(b"# Atomic Concurrent Save During Hash\n")
+                        os.replace(tmp_new, idx_path)
+                return data
+
+            with patch.object(os, "read", side_effect=atomic_replace_during_read):
+                rb_res = research._rollback_index_if_unchanged(
+                    self.repo, "docs/research",
+                    written_stat=snap_r["written_stat"], written_sha256=snap_r["written_sha256"],
+                    had_before=had_before_flag,
+                    prior_bytes=b"# Old Prior\n" if had_before_flag else None,
+                )
+            self.assertFalse(rb_res, f"had_before={had_before_flag}")
+            self.assertEqual(idx_path.read_bytes(), b"# Atomic Concurrent Save During Hash\n")
+
+        # P0 #2: Editor saves INDEX.md right before sync_index reads it -> rule denial rolls back to
+        # the editor's save instead of stale pre-sync bytes or deleting INDEX.md.
+        wt_stale = self._branch_worktree("hf-stale-rollback")
+        self.write(
+            wt_stale / "docs/research/2027-01-01-stalerb/SUMMARY.md",
+            "---\ntopic_id: 2027-01-01-stalerb\ntitle: Stale RB\ndate: 2027-01-01\nstatus: active\n---\n# S\n",
+        )
+        self.git("add", "-f", "docs/research/2027-01-01-stalerb/SUMMARY.md", cwd=wt_stale)
+        self.git("commit", "-qm", "Add stale RB doc", cwd=wt_stale)
+        stale_idx = wt_stale / "docs/research/INDEX.md"
+        if stale_idx.exists():
+            stale_idx.unlink()
+        editor_saved_bytes = b"# Editor Concurrent Notes Before Sync\n"
+        orig_sync_index = research.sync_index
+        injected_editor_save = {"done": False}
+
+        def sync_after_editor_save(repo_arg, **kwargs):
+            if not injected_editor_save["done"]:
+                injected_editor_save["done"] = True
+                stale_idx.parent.mkdir(parents=True, exist_ok=True)
+                stale_idx.write_bytes(editor_saved_bytes)
+            return orig_sync_index(repo_arg, **kwargs)
+
+        def deny_on_generated_block(_repo, **kwargs):
+            p = Path(kwargs["work_dir"]) / "docs/research/INDEX.md"
+            if p.exists() and research.INDEX_START_MARKER in p.read_text(encoding="utf-8"):
+                return SimpleNamespace(
+                    stage=kwargs.get("stage", ""), passed=False, blocked=True,
+                    summary="rule denies generated block", matched_packs=[], results=[],
+                )
+            return SimpleNamespace(
+                stage=kwargs.get("stage", ""), passed=True, blocked=False,
+                summary="ok", matched_packs=[], results=[],
+            )
+
+        stale_spec = ExecutionSpec(
+            self.spec.task_id, self.spec.project, str(self.repo), "Stale RB check", "Check snapshot",
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=False),
+            target_branch="main",
+        )
+        with (
+            patch.object(research, "sync_index", side_effect=sync_after_editor_save),
+            patch.object(repo_rules, "evaluate_repo_rules", side_effect=deny_on_generated_block),
+        ):
+            res_stale = run_closeout(
+                stale_spec, repo_path=str(self.repo), work_dir=str(wt_stale),
+                work_branch="hf-stale-rollback", target_branch="main", apply=True,
+                run_id=self.record_run("run-stale-rb")["run_id"], ledger=self.ledger,
+            )
+        self.assertFalse(res_stale.ok)
+        self.assertTrue(stale_idx.exists())
+        self.assertEqual(stale_idx.read_bytes(), editor_saved_bytes)
+
+        # P0 #3: gitdir pointers with symlink or nonexistent parent traversal before '..' are rejected
+        # (matching Git, never collapsed away by os.path.normpath).
+        if os.sep == "/":
+            elsewhere = self.root / "elsewhere-sub"
+            elsewhere.mkdir()
+            trav_wt = self.root / "wt-trav-sym"
+            trav_wt.mkdir()
+            os.symlink(elsewhere, trav_wt / "symdir")
+            (trav_wt / ".git").write_text(f"gitdir: symdir/../../{self.repo.name}/.git\n", encoding="utf-8")
+            with self.assertRaisesRegex(research.ResearchError, "symbolic link component"):
+                research._resolve_repo_lock_path(trav_wt, self.home)
+
+            missing_wt = self.root / "wt-trav-missing"
+            missing_wt.mkdir()
+            (missing_wt / ".git").write_text(f"gitdir: nonexistent/../../{self.repo.name}/.git\n", encoding="utf-8")
+            with self.assertRaisesRegex(research.ResearchError, "inaccessible"):
+                research._resolve_repo_lock_path(missing_wt, self.home)
+
+        # P0 #4: Unique handwritten notes outside generated sentinel block in a losing worktree's root
+        # INDEX.md are salvaged by BOTH salvage_worktree_research AND CLI closeout cleanup (never
+        # silently discarded), while purely generated root INDEX.md is skipped.
+        wt_notes = self._branch_worktree("hf-root-notes-loser")
+        research.sync_index(wt_notes)
+        notes_idx = wt_notes / "docs/research/INDEX.md"
+        notes_idx.write_text(
+            notes_idx.read_text(encoding="utf-8") + "\n## Unique Handwritten Notes\nKeep these findings!\n",
+            encoding="utf-8",
+        )
+        run_notes = self.record_run("run-root-notes-salvage")
+        salvage_notes = research.salvage_worktree_research(
+            wt_notes, ledger=self.ledger, run_id=run_notes["run_id"],
+            task_id="task-notes", attempt_id="att-notes", base_sha=self.base,
+        )
+        self.assertTrue(salvage_notes["salvaged"])
+        self.assertTrue(salvage_notes["complete"])
+        self.assertEqual(salvage_notes["files"], ["docs/research/INDEX.md"])
+
+        wt_cli_notes = self._branch_worktree("hf-cli-root-notes-loser")
+        research.sync_index(wt_cli_notes)
+        cli_notes_idx = wt_cli_notes / "docs/research/INDEX.md"
+        cli_notes_bytes = (
+            cli_notes_idx.read_text(encoding="utf-8") + "\n## CLI Loser Handwritten Notes\nDo not drop!\n"
+        ).encode("utf-8")
+        cli_notes_idx.write_bytes(cli_notes_bytes)
+        cli_run_id = self.record_run("run-cli-root-notes")["run_id"]
+        self.ledger.register_attempt(
+            cli_run_id, "task-cli-notes", "att-cli-notes", runner="codex",
+            work_dir=str(wt_cli_notes), branch="hf-cli-root-notes-loser",
+            status="completed",
+        )
+        from hflow import cli as hflow_cli
+        cli_run = self.ledger.get_run(cli_run_id)
+        cleanup_fn = hflow_cli._build_run_cleanup_fn(
+            self.ledger.list_attempts(cli_run_id),
+            repo_path=str(self.repo),
+            main_work_dir=str(self.repo),
+            ledger=self.ledger,
+            run=cli_run,
+            research_policy=contracts.ResearchPolicy(),
+        )
+        self.assertIsNotNone(cleanup_fn)
+        cleanup_res = cleanup_fn()
+        self.assertEqual(cleanup_res["errors"], [])
+        self.assertFalse(wt_cli_notes.exists())
+        cli_manifests = self.ledger.list_manifests(cli_run_id)
+        self.assertEqual(len(cli_manifests), 1)
+        self.assertEqual([Path(e.uri).name for e in cli_manifests[0].entries], ["INDEX.md"])
+        self.assertEqual(Path(cli_manifests[0].entries[0].uri).read_bytes(), cli_notes_bytes)
+
+        # P1 #5: Release Judge / enforce_delivery_guardrails accepts dirty APFS alias under docs/research/**
+        wt_judge_alias = self._branch_worktree("hf-judge-apfs-alias")
+        self.write(
+            wt_judge_alias / "DOCS/RESEARCH/2027-01-01-jalias/SUMMARY.md",
+            "---\ntopic_id: 2027-01-01-jalias\ntitle: Judge Alias\ndate: 2027-01-01\nstatus: active\n---\n# JA\n",
+        )
+        if (wt_judge_alias / "docs/research/2027-01-01-jalias/SUMMARY.md").exists():
+            judge_spec = ExecutionSpec(
+                self.spec.task_id, self.spec.project, str(self.repo), "Judge APFS alias", "Verify alias",
+                paths=["docs/research/**"],
+                target_branch="main",
+            )
+            judge_verdict = delivery.run_release_judge(
+                spec=judge_spec,
+                policy={"autonomy": "judge", "target": "local_commit", "min_confidence": 0.7},
+                repo_path=str(self.repo),
+                work_dir=str(wt_judge_alias),
+                subject_sha=self.git("rev-parse", "HEAD", cwd=wt_judge_alias),
+                gates={"verify": {"passed": True}, "qa": {"passed": True}},
+                primary_runner="codex",
+                available_runners=["codex", "claude"],
+                invoke_judge_fn=lambda _r, _p, _w: json.dumps({
+                    "decision": "ship", "confidence": 0.95, "rationale": "clean alias",
+                    "dirty_tree_isolation": "clean",
+                }),
+            )
+            self.assertEqual(judge_verdict.decision, "ship", judge_verdict.escalation_reasons)
+            self.assertNotIn("dirty_unrelated_wip_conflict", judge_verdict.escalation_reasons)
+
+        # P1 #7: ./C:/notes is rejected by normalize_research_root_dir, validate_relative_research_dir,
+        # and Config Center set_research; even if a hand-edited config.json stores a bad default_dir,
+        # explicit --research-dir still resolves cleanly while bare resolution still fails closed.
+        self.assertEqual(contracts.normalize_research_root_dir("./C:/notes"), "")
+        self.assertEqual(contracts.normalize_research_root_dir("a/C:/notes"), "")
+        with self.assertRaises(research.ResearchPathError):
+            research.validate_relative_research_dir("./C:/notes")
+        cfg_file = self.home / "config.json"
+        with self.assertRaisesRegex(ValueError, "default_dir"):
+            config_ui.apply_config_mutation("set_research", {"default_dir": "./C:/notes"}, config_path=cfg_file)
+        cfg_file.write_text(json.dumps({"research": {"default_dir": "C:/notes"}}), encoding="utf-8")
+        override_res = research.resolve_research_root(
+            self.repo, cli_research_dir="docs/studies", home=self.home, strict_config=True,
+        )
+        self.assertEqual(override_res.relative_dir, "docs/studies")
+        self.assertEqual(override_res.source, "cli")
+        with self.assertRaises(research.ResearchPathError):
+            research.resolve_research_root(self.repo, home=self.home, strict_config=True)
+        cfg_file.unlink(missing_ok=True)
