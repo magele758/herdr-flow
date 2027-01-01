@@ -35,6 +35,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 from typing import Any, Iterator, Mapping, Sequence
@@ -295,29 +296,45 @@ def _resolve_workspace_root(repo_path: str | Path) -> Path:
 def _resolve_canonical_repo_root_fast(workspace_root: Path) -> Path:
     """Resolve canonical repository root for normal repos & linked worktrees without spawning git."""
     dot_git = workspace_root / ".git"
-    if dot_git.is_file():
+    try:
+        dot_st = os.lstat(dot_git)
+    except OSError:
+        return workspace_root
+    if stat.S_ISREG(dot_st.st_mode):
         try:
-            first_line = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
-        except (OSError, IndexError):
+            raw_text = dot_git.read_text(encoding="utf-8", errors="surrogateescape")
+        except OSError:
             return workspace_root
+        if "\0" in raw_text:
+            return workspace_root
+        lines = raw_text.splitlines()
+        first_line = lines[0].strip() if lines else ""
         if first_line.lower().startswith("gitdir:"):
             raw_gitdir = first_line.split(":", 1)[1].strip()
-            gitdir = Path(raw_gitdir)
-            if not gitdir.is_absolute():
-                gitdir = (workspace_root / gitdir).resolve()
-            else:
-                gitdir = gitdir.resolve()
+            if not raw_gitdir or "\0" in raw_gitdir:
+                return workspace_root
+            try:
+                gitdir = Path(raw_gitdir)
+                if not gitdir.is_absolute():
+                    gitdir = (workspace_root / gitdir).resolve()
+                else:
+                    gitdir = gitdir.resolve()
+            except (OSError, ValueError):
+                return workspace_root
             commondir_file = gitdir / "commondir"
             common = gitdir
-            if commondir_file.is_file():
-                try:
-                    rel_common = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
-                    if rel_common:
+            try:
+                cd_st = os.lstat(commondir_file)
+                if stat.S_ISREG(cd_st.st_mode):
+                    rel_common = commondir_file.read_text(encoding="utf-8", errors="surrogateescape").strip()
+                    if rel_common and "\0" not in rel_common:
                         common = (gitdir / rel_common).resolve()
-                except OSError:
-                    pass
-            elif gitdir.parent.name == "worktrees":
-                common = gitdir.parent.parent.resolve()
+            except (OSError, ValueError):
+                if gitdir.parent.name == "worktrees":
+                    try:
+                        common = gitdir.parent.parent.resolve()
+                    except (OSError, ValueError):
+                        pass
             return common.parent if common.name == ".git" else common
     return workspace_root
 
@@ -655,43 +672,30 @@ _REPO_LOCKS: dict[tuple[int, int] | str, threading.Lock] = {}
 
 
 def _is_valid_git_dir(path: Path) -> bool:
-    """Return True iff ``path`` is a real non-symlink Git metadata directory (contains HEAD)."""
+    """Return True iff ``path`` is a real non-symlink Git metadata directory (contains regular HEAD)."""
     try:
         st = os.lstat(path)
     except OSError:
         return False
-    if not stat.S_ISDIR(st.st_mode):
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         return False
     try:
         head_st = os.lstat(path / "HEAD")
     except OSError:
         return False
-    return stat.S_ISREG(head_st.st_mode)
+    return stat.S_ISREG(head_st.st_mode) and not stat.S_ISLNK(head_st.st_mode)
 
 
 def _resolve_repo_lock_path(workspace_root: Path, eff_home: Path | None) -> Path:
     """Resolve a TMPDIR-independent, APFS-alias-invariant lockfile path for ``workspace_root``.
 
-    Honors ``GIT_DIR`` first (matching Git's precedence), then resolves ``.git`` directly
-    via filesystem traversal without spawning a subprocess so a Git timeout can never fall
-    back to a split-brain lock. Fails closed (raises ``ResearchError``) on any unreachable
-    ``GIT_DIR``, malformed/NUL-containing/symlink ``.git``, or non-Git target directory.
+    Ignores ambient ``GIT_DIR`` (matching ``_run_git``, which strips ``GIT_DIR`` so Git always
+    operates on the checkout's own ``.git``), resolves ``.git`` directly via filesystem traversal
+    without spawning a subprocess, checks ``lstat`` before resolving so symlink targets are
+    rejected, and fails closed (raises ``ResearchError``) on any malformed, NUL-containing,
+    symlinked, or non-Git ``.git`` metadata.
     """
     resolved = workspace_root.expanduser().resolve()
-
-    env_git_dir = str(os.environ.get("GIT_DIR") or "").strip()
-    if env_git_dir:
-        if "\0" in env_git_dir:
-            raise ResearchError("Invalid NUL byte in GIT_DIR")
-        git_dir = Path(env_git_dir).expanduser()
-        if not git_dir.is_absolute():
-            git_dir = (resolved / git_dir).resolve()
-        else:
-            git_dir = git_dir.resolve()
-        if not _is_valid_git_dir(git_dir):
-            raise ResearchError(f"Unreachable or invalid GIT_DIR: {git_dir}")
-        return git_dir / "hflow-research.lock"
-
     cur = resolved
     while True:
         dotgit = cur / ".git"
@@ -724,16 +728,40 @@ def _resolve_repo_lock_path(workspace_root: Path, eff_home: Path | None) -> Path
             if not target_str or "\0" in target_str:
                 raise ResearchError(f"Invalid gitdir target in {dotgit}")
             try:
-                target_path = Path(target_str)
-                if not target_path.is_absolute():
-                    target_path = (cur / target_path).resolve()
+                raw_target = Path(target_str)
+                if not raw_target.is_absolute():
+                    lexical_target = Path(os.path.normpath(os.path.join(str(cur), target_str)))
                 else:
-                    target_path = target_path.resolve()
+                    lexical_target = Path(os.path.normpath(target_str))
             except (OSError, ValueError) as exc:
                 raise ResearchError(f"Invalid gitdir target in {dotgit}: {exc}") from exc
-            if not _is_valid_git_dir(target_path):
-                raise ResearchError(f"gitdir target is not a valid Git directory: {target_path}")
-            return target_path / "hflow-research.lock"
+            # Reject leaf symlinks (lstat BEFORE resolving) and non-Git directories.
+            if not _is_valid_git_dir(lexical_target):
+                raise ResearchError(f"gitdir target is not a valid non-symlink Git directory: {lexical_target}")
+            # Reject intermediate symlink components in both relative and absolute gitdir targets
+            # (allowing macOS root-level OS aliases /var, /tmp, /etc -> /private/*).
+            if os.sep == "/":
+                probe_str = str(lexical_target)
+                if sys.platform == "darwin":
+                    for alias, canonical in (
+                        ("/var/", "/private/var/"),
+                        ("/tmp/", "/private/tmp/"),
+                        ("/etc/", "/private/etc/"),
+                    ):
+                        if probe_str.startswith(alias) and os.path.realpath(alias[:-1]) == canonical[:-1]:
+                            probe_str = canonical + probe_str[len(alias) :]
+                            break
+                probe_path = Path(probe_str)
+                walk = Path(probe_path.anchor) if probe_path.anchor else Path(".")
+                for part in probe_path.parts[1:] if probe_path.anchor else probe_path.parts:
+                    walk = walk / part
+                    try:
+                        wst = os.lstat(walk)
+                    except OSError as exc:
+                        raise ResearchError(f"gitdir target is inaccessible: {lexical_target}: {exc}") from exc
+                    if stat.S_ISLNK(wst.st_mode):
+                        raise ResearchError(f"gitdir target contains symbolic link component: {lexical_target}")
+            return lexical_target.resolve() / "hflow-research.lock"
         raise ResearchError(f"Unsupported .git entry type (symlink/special) at {dotgit}")
 
     try:
@@ -801,22 +829,25 @@ def _research_repo_lock(
                     pass
 
 
-def atomic_write_contained(
+def _atomic_write_contained_with_stat(
     root: Path | str,
     rel_parts: Sequence[str] | str | Path,
     data: bytes | str,
     *,
     exclusive: bool = False,
-) -> Path:
-    """Atomically write ``data`` to a contained regular file below ``root`` via ``dir_fd`` + ``O_NOFOLLOW``.
+) -> tuple[Path, tuple[int, int, int, int], str]:
+    """Atomically write ``data`` and return ``(target, (st_dev, st_ino, st_size, st_mtime_ns), sha256)``.
 
-    When ``exclusive=True``, atomically refuses to overwrite an existing destination
-    (using kernel-atomic ``os.link`` with ``O_CREAT | O_EXCL`` fallback) and raises
-    ``ResearchConflictError`` if the target already exists or was created concurrently.
+    Captures the written file's ``fstat`` tuple on the open staging descriptor BEFORE
+    publication so callers never race with concurrent saves when fingerprinting the result.
+    When ``exclusive=True``, atomically refuses to overwrite an existing destination via
+    kernel-atomic ``os.link`` (failing closed with ``ResearchPathError`` if unsupported)
+    and raises ``ResearchConflictError`` if the target already exists or was created concurrently.
     """
     root_resolved = Path(root).expanduser().resolve()
     parts = _coerce_rel_parts(rel_parts, allow_empty=False)
     payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+    payload_sha256 = hashlib.sha256(payload).hexdigest()
 
     parent_parts = parts[:-1]
     leaf = parts[-1]
@@ -826,6 +857,7 @@ def atomic_write_contained(
         raise ResearchPathError(f"Target escapes root {root_resolved}: {target}")
 
     dir_fd = _open_dir_chain_nofollow(root_resolved, parent_parts)
+    written_stat: tuple[int, int, int, int] = (0, 0, 0, 0)
     try:
         def _assert_leaf_safe() -> None:
             try:
@@ -868,6 +900,8 @@ def atomic_write_contained(
                     written += os.write(tmp_fd, view[written:])
                 os.fchmod(tmp_fd, 0o644)
                 os.fsync(tmp_fd)
+                fst = os.fstat(tmp_fd)
+                written_stat = (fst.st_dev, fst.st_ino, fst.st_size, fst.st_mtime_ns)
             finally:
                 os.close(tmp_fd)
                 tmp_fd = None
@@ -900,6 +934,24 @@ def atomic_write_contained(
     finally:
         os.close(dir_fd)
 
+    return target, written_stat, payload_sha256
+
+
+def atomic_write_contained(
+    root: Path | str,
+    rel_parts: Sequence[str] | str | Path,
+    data: bytes | str,
+    *,
+    exclusive: bool = False,
+) -> Path:
+    """Atomically write ``data`` to a contained regular file below ``root`` via ``dir_fd`` + ``O_NOFOLLOW``.
+
+    When ``exclusive=True``, atomically refuses to overwrite an existing destination via
+    kernel-atomic ``os.link`` (failing closed with ``ResearchPathError`` if hard links are
+    unsupported) and raises ``ResearchConflictError`` if the target already exists or was
+    created concurrently.
+    """
+    target, _, _ = _atomic_write_contained_with_stat(root, rel_parts, data, exclusive=exclusive)
     return target
 
 
@@ -1127,43 +1179,23 @@ def validate_topic_slug_hint(raw: str) -> str:
     return text
 
 
-def _snapshot_index_identity(
-    workspace_root: Path | str,
-    research_dir: str,
-) -> tuple[tuple[int, int] | None, str]:
-    """Capture ``((st_dev, st_ino), sha256)`` of ``<research_dir>/INDEX.md`` via ``O_NOFOLLOW``."""
-    parts = (*tuple(research_dir.strip("/").split("/")), INDEX_FILENAME)
-    try:
-        fd, info = open_regular_contained_nofollow(workspace_root, parts)
-    except (FileNotFoundError, ResearchPathError, OSError):
-        return None, ""
-    try:
-        digest = hashlib.sha256()
-        with os.fdopen(fd, "rb", closefd=False) as stream:
-            for chunk in iter(lambda: stream.read(65536), b""):
-                digest.update(chunk)
-        return (info.st_dev, info.st_ino), digest.hexdigest()
-    except OSError:
-        return None, ""
-    finally:
-        os.close(fd)
-
-
 def _rollback_index_if_unchanged(
     workspace_root: Path | str,
     research_dir: str,
     *,
-    written_inode: tuple[int, int] | None,
+    written_stat: tuple[int, int, int, int] | None,
     written_sha256: str,
     had_before: bool,
     prior_bytes: bytes | None,
 ) -> bool:
     """Roll back a generated ``INDEX.md`` via ``O_NOFOLLOW`` ``dir_fd`` only if unchanged since write.
 
-    Protects against both symlinked parent directory redirects and concurrent ``INDEX.md``
-    updates saved while repository rules were executing.
+    Verifies all four stat fields ``(st_dev, st_ino, st_size, st_mtime_ns)`` AND full SHA-256
+    digest (including a final re-read & stat check immediately before ``os.replace``/``os.unlink``)
+    so neither a concurrent atomic replacement nor a concurrent in-place overwrite nor a symlinked
+    parent directory redirect can lose user data.
     """
-    if written_inode is None or not written_sha256:
+    if written_stat is None or not written_sha256:
         return False
     root_resolved = Path(workspace_root).expanduser().resolve()
     parent_parts = tuple(research_dir.strip("/").split("/"))
@@ -1177,14 +1209,28 @@ def _rollback_index_if_unchanged(
         except OSError:
             return False
         try:
-            cur_st = os.fstat(cur_fd)
-            if not stat.S_ISREG(cur_st.st_mode) or (cur_st.st_dev, cur_st.st_ino) != written_inode:
-                return False
-            digest = hashlib.sha256()
-            with os.fdopen(cur_fd, "rb", closefd=False) as stream:
-                for chunk in iter(lambda: stream.read(65536), b""):
+            def _matches_written() -> bool:
+                cur_st = os.fstat(cur_fd)
+                if not stat.S_ISREG(cur_st.st_mode):
+                    return False
+                if (cur_st.st_dev, cur_st.st_ino, cur_st.st_size, cur_st.st_mtime_ns) != written_stat:
+                    return False
+                now_st = os.lstat(INDEX_FILENAME, dir_fd=dir_fd)
+                if (now_st.st_dev, now_st.st_ino, now_st.st_size, now_st.st_mtime_ns) != written_stat:
+                    return False
+                os.lseek(cur_fd, 0, os.SEEK_SET)
+                digest = hashlib.sha256()
+                while True:
+                    chunk = os.read(cur_fd, 65536)
+                    if not chunk:
+                        break
                     digest.update(chunk)
-            if digest.hexdigest() != written_sha256:
+                if digest.hexdigest() != written_sha256:
+                    return False
+                after_st = os.fstat(cur_fd)
+                return (after_st.st_dev, after_st.st_ino, after_st.st_size, after_st.st_mtime_ns) == written_stat
+
+            if not _matches_written():
                 return False
 
             if had_before and prior_bytes is not None:
@@ -1213,9 +1259,8 @@ def _rollback_index_if_unchanged(
                     finally:
                         os.close(tmp_fd)
                         tmp_fd = None
-                    # Re-check directory entry inode right before atomic replace.
-                    now_st = os.lstat(INDEX_FILENAME, dir_fd=dir_fd)
-                    if (now_st.st_dev, now_st.st_ino) != written_inode:
+                    # Final stat + full content recheck immediately before atomic replace.
+                    if not _matches_written():
                         return False
                     os.replace(tmp_name, INDEX_FILENAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                     tmp_name = None
@@ -1229,8 +1274,7 @@ def _rollback_index_if_unchanged(
                         except OSError:
                             pass
             else:
-                now_st = os.lstat(INDEX_FILENAME, dir_fd=dir_fd)
-                if (now_st.st_dev, now_st.st_ino) != written_inode:
+                if not _matches_written():
                     return False
                 os.unlink(INDEX_FILENAME, dir_fd=dir_fd)
                 return True
@@ -2400,8 +2444,12 @@ def sync_index(
 
     updated = False
     event_id = ""
+    written_stat: tuple[int, int, int, int] | None = None
+    written_sha256 = ""
     if changed:
-        atomic_write_contained(resolution.workspace_root, index_parts, rendered)
+        _, written_stat, written_sha256 = _atomic_write_contained_with_stat(
+            resolution.workspace_root, index_parts, rendered,
+        )
         updated = True
         if emit_event:
             event_id = _emit_research_event(
@@ -2429,6 +2477,8 @@ def sync_index(
         "stale": False,
         "changed": changed,
         "updated": updated,
+        "written_stat": written_stat,
+        "written_sha256": written_sha256,
         "event_id": event_id,
         "warnings": warnings,
     }
@@ -4375,7 +4425,7 @@ def build_worker_research_persistence_directive(
                         for s in rest_segs
                     )
                 ):
-                    safe_topic_dir = f"{norm_dir}/{'/'.join(rest_segs)}/"[:200]
+                    safe_topic_dir = f"{norm_dir}/{'/'.join(rest_segs)}/"
         dest_hint = safe_topic_dir or f"{norm_dir}/<YYYY-MM-DD>-<slug>/"
         return (
             f"{WORKER_RESEARCH_PERSISTENCE_HEADER}\n"

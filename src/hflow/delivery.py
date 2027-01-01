@@ -370,7 +370,16 @@ def _path_in_allowed(rel_path: str, allowed_paths: list[str]) -> bool:
         if not isinstance(raw_pat, str) or not raw_pat.strip():
             return False
         pat = raw_pat
-        if "\0" in pat or pat.startswith("/") or ntpath.splitdrive(pat)[0] or ".." in Path(pat).parts:
+        rel_parts = [p for p in pat.split("/") if p and p != "."]
+        rel_norm = "/".join(rel_parts)
+        if (
+            "\0" in pat
+            or pat.startswith("/")
+            or ntpath.splitdrive(pat)[0]
+            or ntpath.splitdrive(rel_norm)[0]
+            or any(ntpath.splitdrive(p)[0] for p in rel_parts)
+            or ".." in Path(pat).parts
+        ):
             return False
         if "\\" in pat or not any(ch in pat for ch in "*?"):
             literal_patterns.append(pat)
@@ -2493,10 +2502,20 @@ class DeliveryEngine:
             return False, (status_proc.stderr or status_proc.stdout or "git status failed").strip()
         dirty = qa_closeout._closeout_dirty_paths(status_proc.stdout)
         research_dir, research_enabled, _ = qa_closeout._research_root_and_policy(Path(work), spec)
+        work_path_obj = Path(work)
         index_protected = False
         outside: list[str] = []
         if spec.paths:
-            outside = [p for p in dirty if not _path_in_allowed(p, spec.paths)]
+            outside = [
+                p for p in dirty
+                if not (
+                    _path_in_allowed(p, spec.paths)
+                    or _path_in_allowed(
+                        qa_closeout._normalize_research_alias_path(work_path_obj, research_dir, p),
+                        spec.paths,
+                    )
+                )
+            ]
             if outside and not selective:
                 return False, "Uncommitted changes outside allowed_paths: " + ", ".join(map(repr, outside))
             index_protected = bool(research_dir) and any(
@@ -2532,6 +2551,7 @@ class DeliveryEngine:
                 had_index_before = True
             except Exception:
                 had_index_before = False
+            written_meta: dict[str, Any] = {}
             generated = qa_closeout._sync_research_index(
                 work_path, spec, research_dir, dirty,
                 base=diff_base,
@@ -2540,16 +2560,15 @@ class DeliveryEngine:
                 note=lambda text: _append_delivery_note(result, text), run_id=result.run_id, ledger=self.ledger,
                 excluded_dirty=outside,
                 emit_event=False,
+                written_meta=written_meta,
             )
             if generated:
-                written_inode, written_sha256 = research._snapshot_index_identity(work_path, research_dir)
-
                 def _rollback_delivery_index() -> None:
                     research._rollback_index_if_unchanged(
                         work_path,
                         research_dir,
-                        written_inode=written_inode,
-                        written_sha256=written_sha256,
+                        written_stat=written_meta.get("written_stat"),
+                        written_sha256=str(written_meta.get("written_sha256") or ""),
                         had_before=had_index_before,
                         prior_bytes=prior_index_bytes,
                     )
@@ -3634,10 +3653,11 @@ class DeliveryEngine:
                     "ledger": self.ledger,
                     "base_sha": str((self.ledger.get_run(result.run_id) or {}).get("base_sha") or "")
                     if (self.ledger is not None and result.run_id) else "",
+                    "rule_stages": stages_to_eval,
                 }
                 accepted_params = inspect.signature(qa_closeout.run_closeout).parameters
                 if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in accepted_params.values()):
-                    for opt_key in ("ledger", "base_sha", "research_note"):
+                    for opt_key in ("ledger", "base_sha", "research_note", "rule_stages"):
                         if opt_key not in accepted_params:
                             closeout_kwargs.pop(opt_key, None)
                 c_res = qa_closeout.run_closeout(merge_spec, **closeout_kwargs)
@@ -3684,10 +3704,11 @@ class DeliveryEngine:
                     "ledger": self.ledger,
                     "base_sha": str((self.ledger.get_run(result.run_id) or {}).get("base_sha") or "")
                     if (self.ledger is not None and result.run_id) else "",
+                    "rule_stages": stages_to_eval,
                 }
                 accepted_params = inspect.signature(qa_closeout.run_closeout).parameters
                 if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in accepted_params.values()):
-                    for opt_key in ("ledger", "base_sha", "research_note"):
+                    for opt_key in ("ledger", "base_sha", "research_note", "rule_stages"):
                         if opt_key not in accepted_params:
                             closeout_kwargs.pop(opt_key, None)
                 c_res = qa_closeout.run_closeout(merge_spec, **closeout_kwargs)

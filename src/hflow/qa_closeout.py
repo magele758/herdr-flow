@@ -1376,7 +1376,16 @@ def _allowed_research_path(rel_path: str, allowed_paths: list[str]) -> bool:
         if not isinstance(raw_pat, str) or not raw_pat.strip():
             return False
         pat = raw_pat
-        if "\0" in pat or pat.startswith("/") or ntpath.splitdrive(pat)[0] or ".." in Path(pat).parts:
+        rel_parts = [p for p in pat.split("/") if p and p != "."]
+        rel_norm = "/".join(rel_parts)
+        if (
+            "\0" in pat
+            or pat.startswith("/")
+            or ntpath.splitdrive(pat)[0]
+            or ntpath.splitdrive(rel_norm)[0]
+            or any(ntpath.splitdrive(p)[0] for p in rel_parts)
+            or ".." in Path(pat).parts
+        ):
             return False
         if "\\" in pat or not any(ch in pat for ch in "*?"):
             literal_patterns.append(pat)
@@ -1404,6 +1413,41 @@ def _allowed_research_path(rel_path: str, allowed_paths: list[str]) -> bool:
         return False
 
 
+def _dir_inode_nofollow(work_res: Path, parts: tuple[str, ...]) -> tuple[int, int] | None:
+    """Return ``(st_dev, st_ino)`` for ``work_res/parts`` verifying every component with ``O_NOFOLLOW``."""
+    try:
+        fd = research._open_dir_chain_nofollow(work_res, parts)
+    except (FileNotFoundError, research.ResearchPathError, OSError):
+        return None
+    try:
+        st = os.fstat(fd)
+        return (st.st_dev, st.st_ino) if stat.S_ISDIR(st.st_mode) else None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _normalize_research_alias_path(work: Path, research_dir: str, rel_path: str) -> str:
+    """Map an inode-verified non-symlink APFS case-alias path under ``research_dir`` to configured casing."""
+    if not research_dir or not rel_path:
+        return rel_path
+    prefix = research_dir + "/"
+    if rel_path.startswith(prefix):
+        return rel_path
+    rel_parts = tuple(research_dir.split("/"))
+    n_parts = len(rel_parts)
+    segs = rel_path.split("/")
+    if len(segs) <= n_parts or "/".join(segs[:n_parts]).casefold() != research_dir.casefold():
+        return rel_path
+    work_res = work.expanduser().resolve()
+    cfg_ino = _dir_inode_nofollow(work_res, rel_parts)
+    cand_ino = _dir_inode_nofollow(work_res, tuple(segs[:n_parts]))
+    if cfg_ino is not None and cfg_ino == cand_ino:
+        return prefix + "/".join(segs[n_parts:])
+    return rel_path
+
+
 def _research_root_and_policy(work: Path, spec: ExecutionSpec) -> tuple[str, bool, str]:
     try:
         resolution = research.resolve_research_root(
@@ -1424,6 +1468,7 @@ def _sync_research_index(
     note: Callable[[str], None], run_id: str, ledger: Any = None,
     excluded_dirty: Sequence[str] = (),
     emit_event: bool = True,
+    written_meta: dict[str, Any] | None = None,
 ) -> str | None:
     """Return only an index actually written by this sync. Excludes Git-ignored and out-of-scope files."""
     prefix = research_dir + "/"
@@ -1435,13 +1480,7 @@ def _sync_research_index(
         ondisk_prefix = ondisk_dir + "/"
         n_parts = len(rel_parts)
         rel_cf = research_dir.casefold()
-        ondisk_inode: tuple[int, int] | None = None
-        try:
-            st_r = os.lstat(work_res.joinpath(*ondisk_parts))
-            if stat.S_ISDIR(st_r.st_mode):
-                ondisk_inode = (st_r.st_dev, st_r.st_ino)
-        except OSError:
-            ondisk_inode = None
+        ondisk_inode = _dir_inode_nofollow(work_res, ondisk_parts)
 
         def _strip_alias_prefix(path_str: str) -> str | None:
             if path_str.startswith(prefix):
@@ -1450,13 +1489,8 @@ def _sync_research_index(
                 return path_str[len(ondisk_prefix) :]
             segs = path_str.split("/")
             if len(segs) > n_parts and "/".join(segs[:n_parts]).casefold() == rel_cf:
-                if ondisk_inode is not None:
-                    try:
-                        cst = os.lstat(work_res.joinpath(*segs[:n_parts]))
-                        if stat.S_ISDIR(cst.st_mode) and (cst.st_dev, cst.st_ino) == ondisk_inode:
-                            return "/".join(segs[n_parts:])
-                    except OSError:
-                        pass
+                if ondisk_inode is not None and _dir_inode_nofollow(work_res, tuple(segs[:n_parts])) == ondisk_inode:
+                    return "/".join(segs[n_parts:])
             return None
 
         if any(_strip_alias_prefix(path) is not None for path in excluded_dirty):
@@ -1510,6 +1544,9 @@ def _sync_research_index(
         for warning in synced.get("warnings") or []:
             note(f"Research index: {warning}")
         if synced.get("ok") is True and synced.get("updated") is True:
+            if written_meta is not None:
+                written_meta["written_stat"] = synced.get("written_stat")
+                written_meta["written_sha256"] = synced.get("written_sha256") or ""
             return ondisk_prefix + "INDEX.md"
     except Exception as exc:
         note(f"Research index: {exc}")
@@ -1532,6 +1569,7 @@ def run_closeout(
     included_tasks: list[str] | None = None, ui_gate: Any = None,
     research_note: Callable[[str], None] | None = None,
     ledger: Any = None, base_sha: str = "",
+    rule_stages: Sequence[str] | None = None,
 ) -> CloseoutResult:
     """Plan or apply closeout, optionally restricting changes to declared paths."""
     emitter = emitter if emitter is not None else EventEmitter()
@@ -1763,7 +1801,16 @@ def run_closeout(
                 if not declared or path.is_absolute() or ".." in path.parts:
                     raise RuntimeError(f"Invalid allowed path {declared!r}")
                 normalized_allowed.append(path.as_posix())
-            outside = [path for path in dirty if not _allowed_research_path(path, normalized_allowed)]
+            outside = [
+                path for path in dirty
+                if not (
+                    _allowed_research_path(path, normalized_allowed)
+                    or _allowed_research_path(
+                        _normalize_research_alias_path(work, research_dir, path),
+                        normalized_allowed,
+                    )
+                )
+            ]
             if outside:
                 raise RuntimeError("Uncommitted changes outside allowed_paths: " + ", ".join(map(repr, outside)))
 
@@ -1781,18 +1828,24 @@ def run_closeout(
                 if command("git", "cat-file", "-e", f"{cand_base}^{{commit}}", cwd=work).returncode == 0:
                     diff_base = cand_base
 
-        try:
-            rule_report = repo_rules.evaluate_repo_rules(
-                repo, stage="closeout", work_dir=work, target_sha=head, base_sha=target_sha,
-                apply=apply, run_id=announcement_run_id, repo_hint=repo,
-            )
-        except ValueError as exc:
-            raise RuntimeError(f"Repository rules: {exc}") from exc
+        effective_rule_stages = tuple(
+            dict.fromkeys(str(s) for s in (rule_stages or ("closeout",)) if str(s))
+        ) or ("closeout",)
+        rule_reports: list[Any] = []
+        for stage_name in effective_rule_stages:
+            try:
+                stage_report = repo_rules.evaluate_repo_rules(
+                    repo, stage=stage_name, work_dir=work, target_sha=head, base_sha=target_sha,
+                    apply=apply, run_id=announcement_run_id, repo_hint=repo,
+                )
+            except ValueError as exc:
+                raise RuntimeError(f"Repository rules: {exc}") from exc
+            rule_reports.append(stage_report)
+            if apply and (stage_report.blocked or not stage_report.passed):
+                raise RuntimeError(stage_report.summary or "Blocked by repository rules")
         gate = _coerce_ui_gate(ui_gate)
         if _ui_gate_open(gate):
             result.ui_verify = gate
-        if apply and (rule_report.blocked or not rule_report.passed):
-            raise RuntimeError(rule_report.summary or "Blocked by repository rules")
         if apply and _ui_gate_open(gate) and gate.get("blocked") is True:
             raise RuntimeError(str(gate.get("reason") or "").strip() or "UI verification blocked closeout")
 
@@ -1808,39 +1861,40 @@ def run_closeout(
             except Exception:
                 had_index_before = False
 
+            written_meta: dict[str, Any] = {}
             generated = _sync_research_index(
                 work, spec, research_dir, dirty, base=diff_base,
                 in_scope=lambda p: normalized_allowed is None or _allowed_research_path(p, normalized_allowed),
                 git=lambda *args: command(*args, cwd=work), note=record_research_note,
                 run_id=announcement_run_id, ledger=eff_ledger,
                 emit_event=False,
+                written_meta=written_meta,
             )
             if generated:
-                written_inode, written_sha256 = research._snapshot_index_identity(work, research_dir)
-
                 def _rollback_generated_index() -> None:
                     research._rollback_index_if_unchanged(
                         work,
                         research_dir,
-                        written_inode=written_inode,
-                        written_sha256=written_sha256,
+                        written_stat=written_meta.get("written_stat"),
+                        written_sha256=str(written_meta.get("written_sha256") or ""),
                         had_before=had_index_before,
                         prior_bytes=prior_index_bytes,
                     )
 
-                # Re-evaluate repository rules with the generated INDEX.md present on disk so a
-                # rule that rejects INDEX.md cannot be bypassed; roll back cleanly on denial.
-                try:
-                    post_rule_report = repo_rules.evaluate_repo_rules(
-                        repo, stage="closeout", work_dir=work, target_sha=head, base_sha=target_sha,
-                        apply=apply, run_id=announcement_run_id, repo_hint=repo,
-                    )
-                except ValueError as exc:
-                    _rollback_generated_index()
-                    raise RuntimeError(f"Repository rules: {exc}") from exc
-                if post_rule_report.blocked or not post_rule_report.passed:
-                    _rollback_generated_index()
-                    raise RuntimeError(post_rule_report.summary or "Blocked by repository rules")
+                # Re-evaluate all required repository rule stages with the generated INDEX.md on disk
+                # so a rule that rejects INDEX.md cannot be bypassed; roll back cleanly on denial.
+                for stage_name in effective_rule_stages:
+                    try:
+                        post_rule_report = repo_rules.evaluate_repo_rules(
+                            repo, stage=stage_name, work_dir=work, target_sha=head, base_sha=target_sha,
+                            apply=apply, run_id=announcement_run_id, repo_hint=repo,
+                        )
+                    except ValueError as exc:
+                        _rollback_generated_index()
+                        raise RuntimeError(f"Repository rules: {exc}") from exc
+                    if post_rule_report.blocked or not post_rule_report.passed:
+                        _rollback_generated_index()
+                        raise RuntimeError(post_rule_report.summary or "Blocked by repository rules")
 
                 if announcement_run_id:
                     try:
@@ -1882,9 +1936,10 @@ def run_closeout(
             record_research_note(f"Research audit: {exc}")
 
         if not apply:
-            if rule_report.matched_packs:
-                notes.append(f"Repository rules: {rule_report.summary}")
-                notes.extend(warning for item in rule_report.results for warning in item.warnings)
+            for stage_report in rule_reports:
+                if stage_report.matched_packs:
+                    notes.append(f"Repository rules: {stage_report.summary}")
+                    notes.extend(warning for item in stage_report.results for warning in item.warnings)
             if _ui_gate_open(gate):
                 one_line = str(gate.get("one_line") or "").strip()
                 if one_line:

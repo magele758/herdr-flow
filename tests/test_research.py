@@ -2777,7 +2777,7 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         fake_wt = self.root / "fake-wt-plain"
         fake_wt.mkdir()
         (fake_wt / ".git").write_text(f"gitdir: {plain_dir}\n", encoding="utf-8")
-        with self.assertRaisesRegex(research.ResearchError, "not a valid Git directory"):
+        with self.assertRaisesRegex(research.ResearchError, "not a valid non-symlink Git directory"):
             research._resolve_repo_lock_path(fake_wt, self.home)
 
         nul_wt = self.root / "fake-wt-nul"
@@ -2786,9 +2786,12 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         with self.assertRaisesRegex(research.ResearchError, "NUL"):
             research._resolve_repo_lock_path(nul_wt, self.home)
 
+        # P0 #4 (vrd-7195): Ambient GIT_DIR is ignored so lock selection matches _run_git (same checkout -> same lock)
         with patch.dict(os.environ, {"GIT_DIR": str(self.root / "missing-git-dir")}):
-            with self.assertRaisesRegex(research.ResearchError, "GIT_DIR"):
-                research._resolve_repo_lock_path(self.repo, self.home)
+            self.assertEqual(
+                research._resolve_repo_lock_path(self.repo, self.home),
+                (self.repo / ".git" / "hflow-research.lock").resolve(),
+            )
 
         # P0 #4: Delivery _commit_worktree rechecks closeout rules after generating INDEX.md,
         # rolls back INDEX.md on denial, and does NOT emit research.indexed.
@@ -2838,8 +2841,9 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         rb_dir = self.repo / "docs/research"
         rb_dir.mkdir(parents=True, exist_ok=True)
         rb_idx = rb_dir / "INDEX.md"
-        rb_idx.write_bytes(b"# Generated V1\n")
-        w_inode, w_sha = research._snapshot_index_identity(self.repo, "docs/research")
+        _, w_stat, w_sha = research._atomic_write_contained_with_stat(
+            self.repo, ("docs", "research", "INDEX.md"), b"# Generated V1\n",
+        )
         # Concurrent writer saves a different INDEX.md before rollback runs -> rollback must NOT overwrite/delete it
         tmp_conc = rb_dir / ".conc-idx"
         tmp_conc.write_bytes(b"# Concurrently Saved Index\n")
@@ -2847,7 +2851,7 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         self.assertFalse(
             research._rollback_index_if_unchanged(
                 self.repo, "docs/research",
-                written_inode=w_inode, written_sha256=w_sha, had_before=False, prior_bytes=None,
+                written_stat=w_stat, written_sha256=w_sha, had_before=False, prior_bytes=None,
             )
         )
         self.assertEqual(rb_idx.read_bytes(), b"# Concurrently Saved Index\n")
@@ -2858,6 +2862,7 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         outside_victim = outside_dir / "INDEX.md"
         outside_victim.write_bytes(b"# Outside Victim\n")
         v_st = os.lstat(outside_victim)
+        v_stat = (v_st.st_dev, v_st.st_ino, v_st.st_size, v_st.st_mtime_ns)
         v_sha = hashlib.sha256(b"# Outside Victim\n").hexdigest()
         sym_parent = self.repo / "sym_research"
         os.symlink(outside_dir, sym_parent)
@@ -2865,7 +2870,7 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             self.assertFalse(
                 research._rollback_index_if_unchanged(
                     self.repo, "sym_research",
-                    written_inode=(v_st.st_dev, v_st.st_ino), written_sha256=v_sha,
+                    written_stat=v_stat, written_sha256=v_sha,
                     had_before=False, prior_bytes=None,
                 )
             )
@@ -2948,3 +2953,183 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             self.assertNotIn("docs/research/../", d_v1)
         finally:
             (self.repo / ".hflow/research.json").unlink(missing_ok=True)
+
+    def test_vrd_7195_inplace_rollback_local_merge_release_symlink_gitdir_drive_long_root_and_dirty_alias(self):
+        from types import SimpleNamespace
+        from hflow import delivery, qa_closeout, repo_rules
+
+        # P0 #1: In-place modification to INDEX.md during rollback (before os.replace) is preserved,
+        # never overwritten or deleted, and sync_index returns pre-publication written_stat/written_sha256.
+        rb_dir = self.repo / "docs/research"
+        rb_dir.mkdir(parents=True, exist_ok=True)
+        rb_idx = rb_dir / "INDEX.md"
+        _, w_stat, w_sha = research._atomic_write_contained_with_stat(
+            self.repo, ("docs", "research", "INDEX.md"), b"# Generated Index\n",
+        )
+        real_fsync = os.fsync
+        mutated_inplace = {"done": False}
+
+        def mutate_index_inplace_during_rollback(fd):
+            real_fsync(fd)
+            if not mutated_inplace["done"]:
+                mutated_inplace["done"] = True
+                # In-place write to the SAME inode during rollback staging!
+                with rb_idx.open("r+b") as handle:
+                    handle.seek(0)
+                    handle.write(b"# Concurrent In-Place Save\n")
+                    handle.truncate()
+
+        with patch.object(os, "fsync", side_effect=mutate_index_inplace_during_rollback):
+            rolled_back = research._rollback_index_if_unchanged(
+                self.repo, "docs/research",
+                written_stat=w_stat, written_sha256=w_sha,
+                had_before=True, prior_bytes=b"# Prior Old Index\n",
+            )
+        self.assertFalse(rolled_back)
+        self.assertEqual(rb_idx.read_bytes(), b"# Concurrent In-Place Save\n")
+
+        # P0 #2: local_merge delivery delegates rule_stages=['closeout', 'release'] to run_closeout so
+        # a required release rule rejecting generated INDEX.md blocks merge and rolls back INDEX.md.
+        wt_lm = self._branch_worktree("hf-lm-release-rule")
+        self.write(
+            wt_lm / "docs/research/2027-01-01-lmrel/SUMMARY.md",
+            "---\ntopic_id: 2027-01-01-lmrel\ntitle: LM Release\ndate: 2027-01-01\nstatus: active\n---\n# LM\n",
+        )
+        self.git("add", "-f", "docs/research/2027-01-01-lmrel/SUMMARY.md", cwd=wt_lm)
+        self.git("commit", "-qm", "Add LM research doc", cwd=wt_lm)
+        lm_idx = wt_lm / "docs/research/INDEX.md"
+        if lm_idx.exists():
+            lm_idx.unlink()
+        lm_run_id = self.record_run("run-lm-release-rule")["run_id"]
+        lm_spec = ExecutionSpec(
+            self.spec.task_id, self.spec.project, str(self.repo), "LM release check", "Recheck release stage",
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=False),
+            target_branch="main",
+        )
+        seen_lm_stages: list[str] = []
+
+        def reject_release_on_index(_repo, **kwargs):
+            stage = kwargs.get("stage", "")
+            seen_lm_stages.append(stage)
+            if stage == "release" and (Path(kwargs["work_dir"]) / "docs/research/INDEX.md").exists():
+                return SimpleNamespace(
+                    stage=stage, passed=False, blocked=True,
+                    summary="release rule forbids generated INDEX.md", matched_packs=[], results=[],
+                    to_dict=lambda: {
+                        "stage": stage, "passed": False, "blocked": True,
+                        "summary": "release rule forbids generated INDEX.md", "matched_packs": [], "results": [],
+                    },
+                )
+            return SimpleNamespace(
+                stage=stage, passed=True, blocked=False, summary="ok", matched_packs=[], results=[],
+                to_dict=lambda: {
+                    "stage": stage, "passed": True, "blocked": False,
+                    "summary": "ok", "matched_packs": [], "results": [],
+                },
+            )
+
+        with patch.object(repo_rules, "evaluate_repo_rules", side_effect=reject_release_on_index):
+            res_lm = run_closeout(
+                lm_spec, repo_path=str(self.repo), work_dir=str(wt_lm),
+                work_branch="hf-lm-release-rule", target_branch="main", apply=True,
+                run_id=lm_run_id, ledger=self.ledger,
+                rule_stages=("closeout", "release"),
+            )
+        self.assertFalse(res_lm.ok)
+        self.assertIn("release rule forbids generated INDEX.md", res_lm.summary)
+        self.assertIn("release", seen_lm_stages)
+        self.assertFalse(lm_idx.exists())
+
+        # Also verify DeliveryEngine.deliver() passes rule_stages=['closeout', 'release'] to run_closeout for local_merge
+        from hflow.contracts import DeliveryPolicy
+        captured_closeout_stages: list[Any] = []
+        orig_run_closeout = qa_closeout.run_closeout
+
+        def spy_run_closeout(*args, **kwargs):
+            captured_closeout_stages.append(kwargs.get("rule_stages"))
+            return orig_run_closeout(*args, **kwargs)
+
+        for target_mode in ("local_merge", "push_branch"):
+            captured_closeout_stages.clear()
+            dlv_lm_spec = ExecutionSpec(
+                self.spec.task_id, self.spec.project, str(self.repo), f"{target_mode} deliver stage pass",
+                f"Deliver {target_mode}",
+                delivery=DeliveryPolicy(
+                    autonomy="judge", target=target_mode, required_gates=["release"], notify_inbox=False,
+                ),
+                target_branch="main",
+            )
+            dlv_lm_engine = delivery.DeliveryEngine(ledger=self.ledger)
+            lm_sha = self.git("rev-parse", "HEAD", cwd=wt_lm)
+            with (
+                patch.object(repo_rules, "evaluate_repo_rules", side_effect=reject_release_on_index),
+                patch.object(qa_closeout, "run_closeout", side_effect=spy_run_closeout),
+            ):
+                dlv_lm_res = dlv_lm_engine.deliver(
+                    dlv_lm_spec,
+                    repo_path=str(self.repo),
+                    work_dir=str(wt_lm),
+                    work_branch="hf-lm-release-rule",
+                    target_branch="main",
+                    subject_sha=lm_sha,
+                    gates={"verify": {"passed": True, "subject_sha": lm_sha}, "qa": {"passed": True}},
+                    primary_runner="codex",
+                    available_runners=["codex", "claude"],
+                    run_id=lm_run_id,
+                    approve=True,
+                )
+            self.assertFalse(dlv_lm_res.ok, target_mode)
+            self.assertEqual(captured_closeout_stages, [["closeout", "release"]], target_mode)
+            self.assertFalse(lm_idx.exists(), target_mode)
+
+        # P0 #3: Symlinked gitdir pointer (both leaf and intermediate symlink parent) is rejected
+        # before resolve, and NUL .git pointer never raises raw ValueError in resolve_research_root.
+        if os.sep == "/":
+            sym_git_target = self.root / "sym-to-git"
+            os.symlink(self.repo / ".git", sym_git_target)
+            sym_wt = self.root / "wt-sym-gitdir"
+            sym_wt.mkdir()
+            (sym_wt / ".git").write_text(f"gitdir: {sym_git_target}\n", encoding="utf-8")
+            with self.assertRaisesRegex(research.ResearchError, "not a valid non-symlink Git directory"):
+                research._resolve_repo_lock_path(sym_wt, self.home)
+
+            sym_parent = self.root / "sym-parent-dir"
+            os.symlink(self.repo, sym_parent)
+            sym_parent_wt = self.root / "wt-sym-parent-gitdir"
+            sym_parent_wt.mkdir()
+            (sym_parent_wt / ".git").write_text(f"gitdir: {sym_parent / '.git'}\n", encoding="utf-8")
+            with self.assertRaisesRegex(research.ResearchError, "symbolic link component"):
+                research._resolve_repo_lock_path(sym_parent_wt, self.home)
+
+            nul_ptr_wt = self.root / "wt-nul-public"
+            nul_ptr_wt.mkdir()
+            (nul_ptr_wt / ".git").write_bytes(b"gitdir: /tmp/bad\x00dir\n")
+            res_nul = research.resolve_research_root(nul_ptr_wt, home=self.home, strict_config=False)
+            self.assertEqual(res_nul.relative_dir, "docs/research")
+
+        # P0 #5: ./C:/notes after matching literal web/[id].tsx fails closed in both scope matchers
+        for bad_drive_scope in (["web/[id].tsx", "./C:/notes"], ["web/[id].tsx", "a/C:/notes"]):
+            self.assertFalse(qa_closeout._allowed_research_path("web/[id].tsx", bad_drive_scope), bad_drive_scope)
+            self.assertFalse(delivery._path_in_allowed("web/[id].tsx", bad_drive_scope), bad_drive_scope)
+
+        # P0 #6: Long research root (>200 chars total with topic_dir) is NEVER truncated mid-path
+        long_root = "/".join(["segment1234567890"] * 12)  # 215 chars
+        long_topic_dir = f"{long_root}/2027-01-01-study/"
+        long_directive = research.build_worker_research_persistence_directive(
+            research_dir=long_root, runner="codex", allowed_paths=[f"{long_root}/**"], topic_dir=long_topic_dir,
+        )
+        self.assertIn(f"`{long_topic_dir}`", long_directive)
+
+        # P1 #8: Dirty APFS alias file under DOCS/RESEARCH/... is accepted under docs/research/** allowlist
+        wt_dirty_alias = self._branch_worktree("hf-dirty-apfs-alias")
+        self.write(
+            wt_dirty_alias / "DOCS/RESEARCH/2027-01-01-dalias/SUMMARY.md",
+            "---\ntopic_id: 2027-01-01-dalias\ntitle: Dirty Alias\ndate: 2027-01-01\nstatus: active\n---\n# DA\n",
+        )
+        if (wt_dirty_alias / "docs/research/2027-01-01-dalias/SUMMARY.md").exists():
+            norm_alias = qa_closeout._normalize_research_alias_path(
+                wt_dirty_alias, "docs/research", "DOCS/RESEARCH/2027-01-01-dalias/SUMMARY.md",
+            )
+            self.assertEqual(norm_alias, "docs/research/2027-01-01-dalias/SUMMARY.md")
+            self.assertTrue(qa_closeout._allowed_research_path(norm_alias, ["docs/research/**"]))
+            self.assertTrue(delivery._path_in_allowed(norm_alias, ["docs/research/**"]))

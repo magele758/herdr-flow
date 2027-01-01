@@ -207,12 +207,13 @@ class ReadmeSyncTests(unittest.TestCase):
                     f"{filename} hflow research shared flags must match {sorted(shared_flags)}",
                 )
                 sub_pattern = (
-                    r"`([a-z][a-z-]*)`\s*\(([^)]+)\)"
+                    r"`([a-z][a-z-]*(?:\s+<[^>]+>)?)`\s*\(([^)]+)\)"
                     if filename == "README.md"
-                    else r"`([a-z][a-z-]*)`（([^）]+)）"
+                    else r"`([a-z][a-z-]*(?:\s+<[^>]+>)?)`（([^）]+)）"
                 )
                 sub_matches = re.findall(sub_pattern, research_cell)
-                sub_names = [name for name, _ in sub_matches]
+                sub_headers = [header for header, _ in sub_matches]
+                sub_names = [header.split()[0] for header in sub_headers]
                 self.assertEqual(
                     len(sub_names),
                     len(set(sub_names)),
@@ -223,7 +224,8 @@ class ReadmeSyncTests(unittest.TestCase):
                     list(research_subparsers.keys()),
                     f"{filename} hflow research subcommands must match parser exactly",
                 )
-                sub_blocks = dict(sub_matches)
+                sub_header_by_name = {header.split()[0]: header for header in sub_headers}
+                sub_blocks = {header.split()[0]: body for header, body in sub_matches}
                 all_expected_flags = sorted({
                     opt
                     for subp in research_subparsers.values()
@@ -238,17 +240,36 @@ class ReadmeSyncTests(unittest.TestCase):
                     f"{filename} hflow research full-row flags must match parser exactly",
                 )
                 for sub_name, sub_parser in research_subparsers.items():
+                    expected_positionals = [
+                        f"<{action.dest}>"
+                        for action in sub_parser._actions
+                        if not action.option_strings and action.dest != "help"
+                    ]
+                    expected_header = " ".join([sub_name, *expected_positionals])
+                    self.assertEqual(
+                        sub_header_by_name[sub_name],
+                        expected_header,
+                        f"{filename} hflow research {sub_name} positional args must match parser",
+                    )
                     expected_sub_flags = sorted({
                         opt
                         for action in sub_parser._actions
                         for opt in action.option_strings
                         if opt.startswith("--") and opt != "--help"
                     })
-                    expected_specific = sorted(set(expected_sub_flags) - shared_flags)
+                    self.assertTrue(
+                        shared_flags.issubset(expected_sub_flags),
+                        f"Parser for hflow research {sub_name} must actually support all shared flags {sorted(shared_flags)}",
+                    )
                     documented_specific = re.findall(r"`(--[a-z][a-z0-9-]*)`", sub_blocks[sub_name])
                     self.assertCountEqual(
+                        sorted(set(documented_specific) | shared_flags),
+                        expected_sub_flags,
+                        f"{filename} hflow research {sub_name} full flag set must match parser exactly",
+                    )
+                    self.assertCountEqual(
                         documented_specific,
-                        expected_specific,
+                        sorted(set(expected_sub_flags) - shared_flags),
                         f"{filename} hflow research {sub_name} specific flags must match parser exactly",
                     )
                 promote_topic_action = next(
