@@ -1539,11 +1539,13 @@ def _sync_research_index(
                 allowed_files.discard(canon_rel)
             else:
                 allowed_files.add(canon_rel)
+        tracked_index_leaf = tracked_index_rel.rsplit("/", 1)[-1] if tracked_index_rel else None
         synced = research.sync_index(
             work, cli_research_dir=research_dir, spec_policy=getattr(spec, "research", None),
             run_id=run_id, ledger=ledger, path_filter=lambda rel: rel in allowed_files,
             emit_event=emit_event,
             snapshot_out=written_meta,
+            index_filename=tracked_index_leaf,
         )
         for warning in synced.get("warnings") or []:
             note(f"Research index: {warning}")
@@ -1877,6 +1879,7 @@ def run_closeout(
                         had_before=bool(written_meta.get("had_before", False)),
                         prior_bytes=written_meta.get("prior_bytes"),
                         index_name=str(written_meta.get("index_name") or research.INDEX_FILENAME),
+                        prior_mode=written_meta.get("prior_mode"),
                     )
 
                 # Re-evaluate all required repository rule stages with the generated INDEX.md on disk
@@ -1902,7 +1905,7 @@ def run_closeout(
                             "research.indexed",
                             {
                                 "research_dir": research_dir,
-                                "index_path": f"{research_dir}/{research.INDEX_FILENAME}",
+                                "index_path": generated,
                             },
                         )
                     except Exception:

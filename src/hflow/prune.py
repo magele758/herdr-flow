@@ -44,7 +44,7 @@ import stat
 import subprocess
 import tempfile
 import time
-from typing import Any, Callable, Iterable, NamedTuple
+from typing import Any, Callable, Iterable, NamedTuple, Sequence
 
 from .contracts import (
     DEFAULT_DELIVERY_STALE_JUDGING_SECS,
@@ -216,8 +216,18 @@ def _promotion_digests(payload: Any) -> list[str]:
     return [sha for _repo, _dest, sha in _parse_promotion_payload(payload, fallback_repo="__any__")]
 
 
-def _matches_promoted_destination(repo_root: str, dest_rel: str, expected_sha: str) -> bool:
-    """Verify the promoted destination file still exists inside ``repo_root`` with ``expected_sha``."""
+def _matches_promoted_destination(
+    repo_root: str,
+    dest_rel: str,
+    expected_sha: str,
+    *,
+    source_dev_ino: tuple[int, int] | None = None,
+) -> bool:
+    """Verify the promoted destination file still exists inside ``repo_root`` with ``expected_sha``.
+
+    When ``source_dev_ino`` is supplied, requires the surviving destination to be a distinct inode
+    from the source artifact so pruning can never unlink the only surviving copy.
+    """
     raw_repo = str(repo_root or "").strip()
     norm_dest = str(dest_rel or "").replace("\\", "/").strip("/")
     if not raw_repo or not norm_dest:
@@ -242,6 +252,8 @@ def _matches_promoted_destination(repo_root: str, dest_rel: str, expected_sha: s
             st_open = os.fstat(stream.fileno())
             if not stat.S_ISREG(st_open.st_mode):
                 return False
+            if source_dev_ino is not None and (st_open.st_dev, st_open.st_ino) == source_dev_ino:
+                return False
             digest = hashlib.sha256()
             while chunk := stream.read(256 * 1024):
                 digest.update(chunk)
@@ -264,6 +276,8 @@ def _matches_promoted_destination(repo_root: str, dest_rel: str, expected_sha: s
             except Exception:
                 return False
             try:
+                if source_dev_ino is not None and (st_live.st_dev, st_live.st_ino) == source_dev_ino:
+                    return False
                 if (
                     st_live.st_dev != st_open.st_dev
                     or st_live.st_ino != st_open.st_ino
@@ -310,6 +324,66 @@ def _research_kinds() -> frozenset[str]:
     except ImportError:
         return frozenset()
     return frozenset(str(kind) for kind in RESEARCH_ARTIFACT_KINDS)
+
+
+def _verify_and_unlink_research_media(
+    path: Path,
+    expected_sha: str,
+    dests: Sequence[tuple[str, str]],
+    *,
+    require_dest: bool,
+) -> None:
+    """Verify source digest, distinct surviving destination, and live source identity before unlinking."""
+    parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        src_fd = os.open(
+            path.name,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=parent_fd,
+        )
+        try:
+            src_st = os.fstat(src_fd)
+            if not stat.S_ISREG(src_st.st_mode):
+                raise OSError("research media is not a regular file")
+            src_sig = (src_st.st_dev, src_st.st_ino, src_st.st_size, src_st.st_mtime_ns, src_st.st_ctime_ns)
+            digest = hashlib.sha256()
+            while True:
+                chunk = os.read(src_fd, 256 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+            if digest.hexdigest() != expected_sha:
+                raise OSError("research media changed since planning")
+
+            def _assert_source_unchanged() -> None:
+                cur_fd_st = os.fstat(src_fd)
+                cur_name_st = os.lstat(path.name, dir_fd=parent_fd)
+                fd_sig = (
+                    cur_fd_st.st_dev, cur_fd_st.st_ino, cur_fd_st.st_size,
+                    cur_fd_st.st_mtime_ns, cur_fd_st.st_ctime_ns,
+                )
+                name_sig = (
+                    cur_name_st.st_dev, cur_name_st.st_ino, cur_name_st.st_size,
+                    cur_name_st.st_mtime_ns, cur_name_st.st_ctime_ns,
+                )
+                if fd_sig != src_sig or name_sig != src_sig:
+                    raise OSError("research media changed during verification")
+
+            _assert_source_unchanged()
+            if require_dest:
+                src_dev_ino = (src_st.st_dev, src_st.st_ino)
+                if not any(
+                    _matches_promoted_destination(r, d, expected_sha, source_dev_ino=src_dev_ino)
+                    for r, d in dests
+                ):
+                    raise OSError("promoted research destination no longer matches digest")
+                # Re-verify the source file was NOT replaced or edited while hashing the destination.
+                _assert_source_unchanged()
+            os.unlink(path.name, dir_fd=parent_fd)
+        finally:
+            os.close(src_fd)
+    finally:
+        os.close(parent_fd)
 
 
 def _matches_research_digest(path: Path, expected: str) -> bool:
@@ -2662,6 +2736,7 @@ def _scan_media(
     keep_verdicts: bool,
     errors: list[str],
     promoted_sha256s: set[str] | None = None,
+    promoted_targets: _ShaDestinations | None = None,
     manifests: _ManifestIndex | None = None,
     include_research_artifacts: bool = False,
 ) -> list[_Media]:
@@ -2708,11 +2783,26 @@ def _scan_media(
                 ))
     if not include_research_artifacts:
         promoted = promoted_sha256s or set()
-        found = [
-            item for item in found
-            if item.research_kind not in _research_kinds()
-            or (item.research_sha256 in promoted and _matches_research_digest(item.path, item.research_sha256))
-        ]
+        targets_map = promoted_targets or {}
+
+        def _has_distinct_promoted_copy(item: _Media) -> bool:
+            if item.research_kind not in _research_kinds():
+                return True
+            if item.research_sha256 not in promoted or not _matches_research_digest(item.path, item.research_sha256):
+                return False
+            if not targets_map:
+                return True
+            try:
+                src_st = os.lstat(item.path)
+            except OSError:
+                return False
+            src_dev_ino = (src_st.st_dev, src_st.st_ino)
+            return any(
+                _matches_promoted_destination(r, d, item.research_sha256, source_dev_ino=src_dev_ino)
+                for r, d in targets_map.get(item.research_sha256, ())
+            )
+
+        found = [item for item in found if _has_distinct_promoted_copy(item)]
     return found
 
 
@@ -3318,13 +3408,15 @@ def _apply_run_items(
                     raise OSError("media file missing")
                 if research_digests and item.path in research_digests:
                     expected_sha = research_digests[item.path]
-                    if not _matches_research_digest(path, expected_sha):
-                        raise OSError("research media changed since planning")
-                    if not (policy is not None and policy.include_research_artifacts):
-                        dests = (research_destinations or {}).get(item.path) or []
-                        if not any(_matches_promoted_destination(r, d, expected_sha) for r, d in dests):
-                            raise OSError("promoted research destination no longer matches digest")
-                path.unlink()
+                    dests = (research_destinations or {}).get(item.path) or []
+                    _verify_and_unlink_research_media(
+                        path,
+                        expected_sha,
+                        dests,
+                        require_dest=not (policy is not None and policy.include_research_artifacts),
+                    )
+                else:
+                    path.unlink()
                 note_dir = _note_dir(path)
                 notes.setdefault(note_dir, []).append(path.name)
             elif item.kind in ("rule_evidence", "rule_evidence_scratch"):
@@ -4133,6 +4225,7 @@ def _collect(
                 media.extend(_scan_media(
                     run_dir, run_id, keep_verdicts=policy.keep_verdicts, errors=errors,
                     promoted_sha256s=set(promoted_targets_map.keys()),
+                    promoted_targets=promoted_targets_map,
                     manifests=manifests,
                     include_research_artifacts=policy.include_research_artifacts,
                 ))

@@ -2577,6 +2577,7 @@ class DeliveryEngine:
                         had_before=bool(written_meta.get("had_before", False)),
                         prior_bytes=written_meta.get("prior_bytes"),
                         index_name=str(written_meta.get("index_name") or research.INDEX_FILENAME),
+                        prior_mode=written_meta.get("prior_mode"),
                     )
 
                 repo_target = Path(result.repo_path or work)
@@ -2607,7 +2608,7 @@ class DeliveryEngine:
                             "research.indexed",
                             {
                                 "research_dir": research_dir,
-                                "index_path": f"{research_dir}/{research.INDEX_FILENAME}",
+                                "index_path": generated,
                             },
                         )
                     except Exception:

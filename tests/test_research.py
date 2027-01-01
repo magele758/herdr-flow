@@ -3636,3 +3636,336 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             self.assertEqual(ov.effective_policy["topic_slug"], "machine-topic")
         finally:
             cfg_file.unlink(missing_ok=True)
+
+    def test_vrd_b769_all_nine_defects(self):
+        import stat
+        import time
+        from types import SimpleNamespace
+        from hflow import memory as hflow_memory, prune as hflow_prune, repo_rules
+
+        # P0 #1: Project-local HFLOW_HOME where promoted research destination points to the artifact's
+        # own storage inode: promote refuses self-promotion, AND even with a pre-recorded self-pointing
+        # event, plan_prune and apply_prune BOTH refuse to delete the only surviving copy.
+        local_home = self.repo / ".hflow-local"
+        local_ledger = Ledger(db_path=local_home / "ledger.db", runs_root=local_home / "runs")
+        local_mem = hflow_memory.SharedMemory(local_ledger)
+        self_run_id = "run-self-promo"
+        local_ledger.create_run(self.spec, run_id=self_run_id, base_sha=self.base)
+        local_ledger.update_run_status(self_run_id, "completed")
+        src_img = local_ledger.run_dir(self_run_id) / "only-copy.png"
+        src_img.parent.mkdir(parents=True, exist_ok=True)
+        src_img.write_bytes(b"\x89PNG\r\n\x1a\nONLY-COPY-BYTES")
+        manifest = local_mem.publish_artifact(
+            self_run_id, "task-self", "att-self", base_sha=self.base, subject_sha=self.base,
+            files=[("figure", src_img)],
+        )
+        artifact_file = Path(manifest.entries[0].uri)
+        artifact_rel = artifact_file.relative_to(self.repo).as_posix()
+        artifact_parent_rel = artifact_file.parent.parent.relative_to(self.repo).as_posix()
+        topic_folder_name = artifact_file.parent.name
+        with self.assertRaisesRegex(research.ResearchPathError, "own storage path"):
+            research.promote_research(
+                self.repo,
+                topic_ref=topic_folder_name,
+                cli_research_dir=artifact_parent_rel,
+                from_run=self_run_id,
+                assets_subdir="",
+                ledger=local_ledger,
+                home=local_home,
+            )
+        # Even if a legacy/hand-crafted research.promoted event points to the artifact's own path,
+        # plan_prune and apply_prune refuse to delete the only surviving copy (distinct inode required).
+        local_ledger.append_event(
+            self_run_id, "research.promoted", "coordinator",
+            payload={
+                "repo_root": str(self.repo),
+                "promoted_files": [artifact_rel],
+                "sha256s": [manifest.entries[0].sha256],
+            },
+        )
+        old_ts = time.time() - 90 * 86400
+        os.utime(artifact_file, (old_ts, old_ts))
+        policy_prune_self = hflow_prune.PrunePolicy(
+            max_age_days=0.0, max_total_mb=0.0, runs_dir=local_home / "runs",
+            include_media=True, include_tmp=False, include_scratch=False,
+            include_rule_evidence=False, include_terminals=False, include_finished_terminals=False,
+            include_evolve=False,
+        )
+        plan_self = hflow_prune.plan_prune(policy_prune_self, ledger=local_ledger)
+        self.assertEqual([i.path for i in plan_self.items if i.kind == "media"], [])
+        self.assertFalse(
+            hflow_prune._matches_promoted_destination(
+                str(self.repo), artifact_rel, manifest.entries[0].sha256,
+                source_dev_ino=(artifact_file.stat().st_dev, artifact_file.stat().st_ino),
+            )
+        )
+        manual_item = hflow_prune.PruneItem(
+            kind="media", path=str(artifact_file), size_bytes=artifact_file.stat().st_size,
+            age_secs=90 * 86400, reason="media_age", run_id=self_run_id,
+        )
+        deleted_self, _, errs_self = hflow_prune._apply_run_items(
+            [manual_item],
+            policy=policy_prune_self,
+            research_digests={str(artifact_file): manifest.entries[0].sha256},
+            research_destinations={str(artifact_file): [(str(self.repo), artifact_rel)]},
+        )
+        self.assertEqual(deleted_self, 0)
+        self.assertTrue(errs_self)
+        self.assertTrue(artifact_file.is_file())
+
+        # P0 #2: Private 0600 INDEX.md preserves 0600 across sync_index AND rule-denied rollback;
+        # newly created INDEX.md under umask 077 is 0600 (never widened to 0644).
+        if os.sep == "/":
+            self.write(
+                self.repo / "docs/research/2027-01-01-priv/SUMMARY.md",
+                "---\ntopic_id: 2027-01-01-priv\ntitle: Private Mode\ndate: 2027-01-01\nstatus: active\n---\n# P\n",
+            )
+            priv_idx = self.repo / "docs/research/INDEX.md"
+            priv_idx.write_bytes(b"# Secret 0600 Notes\n")
+            os.chmod(priv_idx, 0o600)
+            snap_priv: dict[str, Any] = {}
+            research.sync_index(self.repo, snapshot_out=snap_priv)
+            self.assertEqual(stat.S_IMODE(priv_idx.stat().st_mode), 0o600)
+            self.assertEqual(snap_priv["prior_mode"], 0o600)
+            rb_priv = research._rollback_index_if_unchanged(
+                self.repo, "docs/research",
+                written_stat=snap_priv["written_stat"], written_sha256=snap_priv["written_sha256"],
+                had_before=snap_priv["had_before"], prior_bytes=snap_priv["prior_bytes"],
+                index_name=snap_priv["index_name"], prior_mode=snap_priv["prior_mode"],
+            )
+            self.assertTrue(rb_priv)
+            self.assertEqual(stat.S_IMODE(priv_idx.stat().st_mode), 0o600)
+
+            priv_idx.unlink()
+            old_umask = os.umask(0o077)
+            try:
+                research.sync_index(self.repo)
+            finally:
+                os.umask(old_umask)
+            self.assertEqual(stat.S_IMODE(priv_idx.stat().st_mode), 0o600)
+            priv_idx.unlink()
+        # and bare unquoted markers separated by U+2028 raise ResearchError instead of wiping prose.
+        u2028_code = (
+            f"# Guide\n\nInline `{research.INDEX_START_MARKER}\u2028keep prose\u2028{research.INDEX_END_MARKER}`.\n"
+        )
+        self.assertIsNone(research._validate_index_sentinels(u2028_code))
+        u2028_bare = (
+            f"# Guide\n\n{research.INDEX_START_MARKER}\u2028handwritten prose\u2028{research.INDEX_END_MARKER}\n"
+        )
+        with self.assertRaisesRegex(research.ResearchError, "Malformed research index sentinel"):
+            research._validate_index_sentinels(u2028_bare)
+
+        # P0 #4 + P1 #6 (lowercase rollback) + P1 #9 (event index_path):
+        # Tracked lowercase docs/research/index.md MISSING from working tree -> sync writes lowercase
+        # index.md (not uppercase INDEX.md), closeout commits it cleanly, emits lowercase index_path in
+        # research.indexed event, and rule denial rolls back cleanly on lowercase index.md.
+        wt_lc_miss = self._branch_worktree("hf-lc-missing")
+        self.write(
+            wt_lc_miss / "docs/research/index.md",
+            "# Lowercase Baseline\n\n"
+            + research.INDEX_START_MARKER + "\nold\n" + research.INDEX_END_MARKER + "\n",
+        )
+        self.git("add", "-f", "docs/research/index.md", cwd=wt_lc_miss)
+        self.git("commit", "-qm", "Track lowercase index.md", cwd=wt_lc_miss)
+        self.write(
+            wt_lc_miss / "docs/research/2027-01-03-lcmiss/SUMMARY.md",
+            "---\ntopic_id: 2027-01-03-lcmiss\ntitle: Missing LC\ndate: 2027-01-03\nstatus: active\n---\n# M\n",
+        )
+        self.git("add", "-f", "docs/research/2027-01-03-lcmiss/SUMMARY.md", cwd=wt_lc_miss)
+        self.git("commit", "-qm", "Add lcmiss topic", cwd=wt_lc_miss)
+        # Delete the working-tree lowercase index.md before closeout
+        (wt_lc_miss / "docs/research/index.md").unlink()
+        lc_miss_run = self.record_run("run-lc-missing")["run_id"]
+        lc_miss_spec = ExecutionSpec(
+            self.spec.task_id, self.spec.project, str(self.repo), "LC missing", "Regenerate index.md",
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=False),
+            target_branch="main",
+        )
+        # First verify rule denial rolls back the recreated lowercase index.md back to missing!
+        def deny_lc_index(_repo, **kwargs):
+            if (Path(kwargs["work_dir"]) / "docs/research/index.md").exists():
+                return SimpleNamespace(
+                    stage=kwargs.get("stage", ""), passed=False, blocked=True,
+                    summary="deny recreated lowercase index.md", matched_packs=[], results=[],
+                )
+            return SimpleNamespace(
+                stage=kwargs.get("stage", ""), passed=True, blocked=False,
+                summary="ok", matched_packs=[], results=[],
+            )
+        with patch.object(repo_rules, "evaluate_repo_rules", side_effect=deny_lc_index):
+            rb_lc_res = run_closeout(
+                lc_miss_spec, repo_path=str(self.repo), work_dir=str(wt_lc_miss),
+                work_branch="hf-lc-missing", target_branch="main", apply=True,
+                run_id=lc_miss_run, ledger=self.ledger,
+            )
+        self.assertFalse(rb_lc_res.ok)
+        self.assertFalse((wt_lc_miss / "docs/research/index.md").exists())
+        self.assertNotIn("INDEX.md", os.listdir(wt_lc_miss / "docs/research"))
+
+        # Now run closeout cleanly -> writes lowercase index.md, emits lowercase index_path, commits clean!
+        ok_lc_res = run_closeout(
+            lc_miss_spec, repo_path=str(self.repo), work_dir=str(wt_lc_miss),
+            work_branch="hf-lc-missing", target_branch="main", apply=True,
+            run_id=lc_miss_run, ledger=self.ledger,
+        )
+        self.assertTrue(ok_lc_res.ok, ok_lc_res.summary)
+        self.assertIn("index.md", os.listdir(wt_lc_miss / "docs/research"))
+        self.assertEqual(self.git("status", "--porcelain", cwd=wt_lc_miss), "")
+        idx_events = self.ledger.list_events(lc_miss_run, event_types=["research.indexed"])
+        self.assertTrue(idx_events)
+        self.assertEqual(idx_events[-1].payload["index_path"], "docs/research/index.md")
+
+        # P1 #5: O(N) leading-blank normalization + moved prose across sentinel block detected as edit.
+        t0 = time.monotonic()
+        big_blank = ("\n" * 100_000) + "keep\n"
+        self.assertEqual(research._normalize_outer_region(big_blank), "keep")
+        self.assertLess(time.monotonic() - t0, 0.5)
+        moved_before = f"Alpha\n\n{research.INDEX_START_MARKER}\nx\n{research.INDEX_END_MARKER}\n\n---\nBeta\n"
+        moved_after = f"Alpha\n---\n{research.INDEX_START_MARKER}\nx\n{research.INDEX_END_MARKER}\n\nBeta\n"
+        self.assertNotEqual(
+            research._extract_index_custom_outer(moved_before),
+            research._extract_index_custom_outer(moved_after),
+        )
+
+        # P1 #6 (sync_index post-read descriptor check) + P1 #7 (apply_prune source replaced during dest hash):
+        # (a) In-place same-size/same-mtime edit DURING os.read inside sync_index._read_existing_index
+        # triggers ResearchConflictError retry and preserves the edit.
+        sync_idx = self.repo / "docs/research/INDEX.md"
+        sync_idx.write_bytes(b"# ReadRace 1111\n")
+        rr_st = sync_idx.stat()
+        real_read = os.read
+        did_rr = {"done": False}
+        rr_reads = {"n": 0}
+
+        def edit_during_sync_read(fd, n):
+            data = real_read(fd, n)
+            if data and b"ReadRace 1111" in data and not did_rr["done"]:
+                did_rr["done"] = True
+                rr_reads["n"] += 1
+                time.sleep(0.002)
+                with sync_idx.open("r+b") as h:
+                    h.seek(0)
+                    h.write(b"# ReadRace 2222\n")
+                os.utime(sync_idx, ns=(rr_st.st_atime_ns, rr_st.st_mtime_ns))
+            return data
+
+        snap_rr: dict[str, Any] = {}
+        with patch.object(os, "read", side_effect=edit_during_sync_read):
+            research.sync_index(self.repo, snapshot_out=snap_rr)
+        self.assertTrue(did_rr["done"])
+        self.assertEqual(snap_rr["prior_bytes"], b"# ReadRace 2222\n")
+        self.assertIn(b"# ReadRace 2222", sync_idx.read_bytes())
+
+        # (b) apply_prune end-to-end refuses deletion when destination changes in-place (same size/mtime)
+        # during destination hash OR when source is replaced during destination hash.
+        ext_home = self.root / "ext-prune-home"
+        ext_ledger = Ledger(db_path=ext_home / "ledger.db", runs_root=ext_home / "runs")
+        ext_mem = hflow_memory.SharedMemory(ext_ledger)
+        ext_run = "run-ext-prune-race"
+        ext_ledger.create_run(self.spec, run_id=ext_run, base_sha=self.base)
+        ext_ledger.update_run_status(ext_run, "completed")
+        raw_png = ext_ledger.run_dir(ext_run) / "race-fig.png"
+        raw_png.parent.mkdir(parents=True, exist_ok=True)
+        raw_png.write_bytes(b"\x89PNG\r\n\x1a\nRACE-FIG-AAAA")
+        ext_man = ext_mem.publish_artifact(
+            ext_run, "task-race", "att-race", base_sha=self.base, subject_sha=self.base,
+            files=[("figure", raw_png)],
+        )
+        src_art = Path(ext_man.entries[0].uri)
+        dest_rel = "docs/research/2027-01-01-priv/race-fig.png"
+        dest_file = self.repo / dest_rel
+        dest_file.parent.mkdir(parents=True, exist_ok=True)
+        dest_file.write_bytes(src_art.read_bytes())
+        orig_dest_st = dest_file.stat()
+        ext_sha = ext_man.entries[0].sha256
+        ext_ledger.append_event(
+            ext_run, "research.promoted", "coordinator",
+            payload={
+                "repo_root": str(self.repo),
+                "promoted_files": [dest_rel],
+                "sha256s": [ext_sha],
+            },
+        )
+        os.utime(src_art, (old_ts, old_ts))
+        policy_prune_ext = hflow_prune.PrunePolicy(
+            max_age_days=0.0, max_total_mb=0.0, runs_dir=ext_home / "runs",
+            include_media=True, include_tmp=False, include_scratch=False,
+            include_rule_evidence=False, include_terminals=False, include_finished_terminals=False,
+            include_evolve=False,
+        )
+        ext_item = hflow_prune.PruneItem(
+            kind="media", path=str(src_art), size_bytes=src_art.stat().st_size,
+            age_secs=90 * 86400, reason="media_age", run_id=ext_run,
+        )
+
+        # Case 1: destination mutated in-place (same size/mtime) during destination hash
+        real_match = hflow_prune._matches_promoted_destination
+        real_fstat = os.fstat
+        mutated_dest = {"done": False}
+        fstat_hits = {"n": 0}
+
+        def mutate_dest_before_fstat_recheck(fd):
+            st_val = real_fstat(fd)
+            if (st_val.st_dev, st_val.st_ino) == (orig_dest_st.st_dev, orig_dest_st.st_ino):
+                fstat_hits["n"] += 1
+                if fstat_hits["n"] == 2 and not mutated_dest["done"]:
+                    mutated_dest["done"] = True
+                    time.sleep(0.002)
+                    with dest_file.open("r+b") as h:
+                        h.seek(0)
+                        h.write(b"\x89PNG\r\n\x1a\nRACE-FIG-BBBB")
+                    os.utime(dest_file, ns=(orig_dest_st.st_atime_ns, orig_dest_st.st_mtime_ns))
+                    return real_fstat(fd)
+            return st_val
+
+        with patch.object(os, "fstat", side_effect=mutate_dest_before_fstat_recheck):
+            del_c1, _, err_c1 = hflow_prune._apply_run_items(
+                [ext_item],
+                policy=policy_prune_ext,
+                research_digests={str(src_art): ext_sha},
+                research_destinations={str(src_art): [(str(self.repo), dest_rel)]},
+            )
+        self.assertTrue(mutated_dest["done"])
+        self.assertEqual(del_c1, 0)
+        self.assertTrue(err_c1)
+        self.assertTrue(src_art.is_file())
+
+        # Case 2: source replaced DURING destination hash inside _verify_and_unlink_research_media
+        # -> run_prune(apply=True) refuses to unlink the new source!
+        dest_file.write_bytes(src_art.read_bytes())
+        src_check_calls = {"n": 0}
+
+        def replace_source_during_dest_check(*args, **kwargs):
+            ok = real_match(*args, **kwargs)
+            if kwargs.get("source_dev_ino") is not None:
+                src_check_calls["n"] += 1
+                # Call 1 is _scan_media (planning); call 2 is _verify_and_unlink_research_media (apply).
+                if src_check_calls["n"] == 2:
+                    tmp_src = src_art.with_name(".replaced-src.png")
+                    tmp_src.write_bytes(b"\x89PNG\r\n\x1a\nNEW-UNPROMOTED")
+                    os.replace(tmp_src, src_art)
+            return ok
+
+        with patch.object(hflow_prune, "_matches_promoted_destination", side_effect=replace_source_during_dest_check):
+            rep_c2 = hflow_prune.run_prune(policy_prune_ext, ledger=ext_ledger, apply=True)
+        self.assertEqual(src_check_calls["n"], 2)
+        self.assertEqual(rep_c2.deleted_count, 0)
+        self.assertTrue(any("changed during verification" in e for e in rep_c2.errors), rep_c2.errors)
+        self.assertEqual(src_art.read_bytes(), b"\x89PNG\r\n\x1a\nNEW-UNPROMOTED")
+
+        # P1 #8: Exclusive write fails closed if unlinking the staging hardlink raises OSError.
+        real_unlink = os.unlink
+        fail_staging_unlink = {"done": False}
+
+        def fail_once_on_staging(path_arg, *args, **kwargs):
+            if str(path_arg).startswith(".hflow-research-") and not fail_staging_unlink["done"]:
+                fail_staging_unlink["done"] = True
+                raise PermissionError("simulated staging unlink failure")
+            return real_unlink(path_arg, *args, **kwargs)
+
+        with patch.object(os, "unlink", side_effect=fail_once_on_staging):
+            with self.assertRaisesRegex(research.ResearchPathError, "staging hardlink"):
+                research._atomic_write_contained_with_stat(
+                    self.repo, ("docs", "research", "2027-01-01-priv", "excl-fail.md"),
+                    b"# Exclusive\n", exclusive=True,
+                )

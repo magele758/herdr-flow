@@ -864,16 +864,19 @@ def _atomic_write_contained_with_stat(
     *,
     exclusive: bool = False,
     expected_prior_stat: tuple[int, int, int, int, int] | None = None,
+    preserve_mode: int | None = None,
 ) -> tuple[Path, tuple[int, int, int, int, int], str]:
     """Atomically write ``data`` and return ``(target, (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns), sha256)``.
 
     Captures ``(st_dev, st_ino, st_size, st_mtime_ns)`` on the open staging descriptor BEFORE
     publication and records the post-publication ``st_ctime_ns`` on ``dir_fd`` only when all four
     pre-publication fields still match, so callers never mistake an intervening or in-place
-    concurrent save for the generated file.
+    concurrent save for the generated file. Preserves existing file permissions (or ``preserve_mode``)
+    and respects the active process ``umask`` for newly created files.
     When ``exclusive=True``, atomically refuses to overwrite an existing destination via
-    kernel-atomic ``os.link`` (failing closed with ``ResearchPathError`` if unsupported)
-    and raises ``ResearchConflictError`` if the target already exists or was created concurrently.
+    kernel-atomic ``os.link`` (failing closed with ``ResearchPathError`` if unsupported or if
+    staging-link cleanup fails) and raises ``ResearchConflictError`` if the target already exists
+    or was created concurrently.
     """
     root_resolved = Path(root).expanduser().resolve()
     parts = _coerce_rel_parts(rel_parts, allow_empty=False)
@@ -890,11 +893,11 @@ def _atomic_write_contained_with_stat(
     dir_fd = _open_dir_chain_nofollow(root_resolved, parent_parts)
     written_stat: tuple[int, int, int, int, int] = (0, 0, 0, 0, -1)
     try:
-        def _assert_leaf_safe() -> None:
+        def _assert_leaf_safe() -> os.stat_result | None:
             try:
                 st = os.lstat(leaf, dir_fd=dir_fd)
             except FileNotFoundError:
-                return
+                return None
             except OSError as exc:
                 raise ResearchPathError(f"Cannot stat target {'/'.join(parts)}: {exc}") from exc
             if exclusive:
@@ -903,8 +906,17 @@ def _atomic_write_contained_with_stat(
                 raise ResearchPathError(f"Refusing to overwrite symbolic link: {'/'.join(parts)}")
             if not stat.S_ISREG(st.st_mode):
                 raise ResearchPathError(f"Refusing to overwrite non-regular file: {'/'.join(parts)}")
+            return st
 
-        _assert_leaf_safe()
+        existing_leaf_st = _assert_leaf_safe()
+        effective_mode: int | None = (
+            stat.S_IMODE(preserve_mode)
+            if preserve_mode is not None
+            else (stat.S_IMODE(existing_leaf_st.st_mode) if existing_leaf_st is not None else None)
+        )
+        # Create staging file privately when preserving an explicit/existing mode; for brand-new
+        # files let os.open(0o644) obey the process umask without ever widening permissions.
+        open_mode = 0o600 if effective_mode is not None else 0o644
         tmp_name: str | None = None
         tmp_fd: int | None = None
         try:
@@ -914,7 +926,7 @@ def _atomic_write_contained_with_stat(
                     tmp_fd = os.open(
                         candidate_name,
                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                        0o644,
+                        open_mode,
                         dir_fd=dir_fd,
                     )
                     tmp_name = candidate_name
@@ -929,7 +941,8 @@ def _atomic_write_contained_with_stat(
                 written = 0
                 while written < len(view):
                     written += os.write(tmp_fd, view[written:])
-                os.fchmod(tmp_fd, 0o644)
+                if effective_mode is not None:
+                    os.fchmod(tmp_fd, effective_mode)
                 os.fsync(tmp_fd)
                 fst = os.fstat(tmp_fd)
                 pre_pub_quad = (fst.st_dev, fst.st_ino, fst.st_size, fst.st_mtime_ns)
@@ -952,12 +965,17 @@ def _atomic_write_contained_with_stat(
                         f"Cannot atomically create exclusive target {'/'.join(parts)}: {exc}"
                     ) from exc
                 # Unlink staging name BEFORE reading final post-publication ctime so link-count
-                # drop is already reflected in written_stat.
+                # drop is already reflected in written_stat; fail closed if unlink fails so no
+                # hidden hardlink is silently stranded.
                 try:
                     os.unlink(tmp_name, dir_fd=dir_fd)
-                except OSError:
-                    pass
-                tmp_name = None
+                    tmp_name = None
+                except FileNotFoundError:
+                    tmp_name = None
+                except OSError as exc:
+                    raise ResearchPathError(
+                        f"Unable to remove temporary staging hardlink for {'/'.join(parts)}: {exc}"
+                    ) from exc
             else:
                 if expected_prior_stat is not None:
                     try:
@@ -1255,6 +1273,7 @@ def _rollback_index_if_unchanged(
     had_before: bool,
     prior_bytes: bytes | None,
     index_name: str = INDEX_FILENAME,
+    prior_mode: int | None = None,
 ) -> bool:
     """Roll back a generated ``INDEX.md`` via ``O_NOFOLLOW`` ``dir_fd`` only if unchanged since write.
 
@@ -1317,6 +1336,7 @@ def _rollback_index_if_unchanged(
                 return False
 
             if had_before and prior_bytes is not None:
+                restore_mode = stat.S_IMODE(prior_mode) if prior_mode is not None else stat.S_IMODE(os.fstat(cur_fd).st_mode)
                 tmp_name: str | None = None
                 tmp_fd: int | None = None
                 try:
@@ -1324,7 +1344,7 @@ def _rollback_index_if_unchanged(
                         cand = f".hflow-rollback-{os.getpid()}-{uuid.uuid4().hex[:12]}"
                         try:
                             tmp_fd = os.open(
-                                cand, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd,
+                                cand, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd,
                             )
                             tmp_name = cand
                             break
@@ -1337,7 +1357,7 @@ def _rollback_index_if_unchanged(
                         written = 0
                         while written < len(view):
                             written += os.write(tmp_fd, view[written:])
-                        os.fchmod(tmp_fd, 0o644)
+                        os.fchmod(tmp_fd, restore_mode)
                         os.fsync(tmp_fd)
                     finally:
                         os.close(tmp_fd)
@@ -1981,29 +2001,33 @@ _DEFAULT_INDEX_HEADER = (
 
 
 def _normalize_outer_region(region: str) -> str:
-    """Strip only leading/trailing blank lines while preserving Markdown-significant indentation."""
+    """Strip only leading/trailing blank lines in O(N) while preserving Markdown-significant indentation."""
     lines = region.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    while lines and not lines[0].strip():
-        lines.pop(0)
-    while lines and not lines[-1].strip():
-        lines.pop()
-    return "\n".join(lines)
+    lo = 0
+    hi = len(lines)
+    while lo < hi and not lines[lo].strip():
+        lo += 1
+    while hi > lo and not lines[hi - 1].strip():
+        hi -= 1
+    return "\n".join(lines[lo:hi])
 
 
-def _extract_index_custom_outer(text: str) -> str:
-    """Return normalized handwritten content outside the generated sentinel block, or '' if purely boilerplate."""
+def _extract_index_custom_outer(text: str) -> tuple[str, str] | None:
+    """Return ``(before, after)`` handwritten regions outside sentinels, or ``None`` if purely boilerplate."""
     try:
         span = _validate_index_sentinels(text)
     except ResearchError:
-        return _normalize_outer_region(text)
+        norm = _normalize_outer_region(text)
+        return (norm, "") if norm else None
     if span is None:
-        return _normalize_outer_region(text)
+        norm = _normalize_outer_region(text)
+        return (norm, "") if norm else None
     start_idx, end_idx = span
     before = _normalize_outer_region(text[:start_idx])
     after = _normalize_outer_region(text[end_idx + len(INDEX_END_MARKER) :])
     if before in ("", _DEFAULT_INDEX_HEADER) and not after:
-        return ""
-    return f"{before}\n---\n{after}"
+        return None
+    return (before, after)
 
 
 def root_index_has_custom_content(
@@ -2027,7 +2051,7 @@ def root_index_has_custom_content(
     except (ResearchPathError, OSError):
         return True
     wt_outer = _extract_index_custom_outer(raw.decode("utf-8", errors="surrogateescape"))
-    if not wt_outer:
+    if wt_outer is None:
         return False
     eff_base = str(base_sha or "").strip()
     if eff_base:
@@ -2396,7 +2420,7 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
             if cursor < rel_end:
                 non_code_parts.append(para_text[cursor:rel_end])
             outside_code = "".join(non_code_parts)
-            stripped = line.strip()
+            stripped = line.strip(" \t\r\n")
             if not any_code_on_line and not _is_indented_code_line(line) and stripped == INDEX_START_MARKER:
                 starts.append(line_off + line.index(INDEX_START_MARKER))
             elif not any_code_on_line and not _is_indented_code_line(line) and stripped == INDEX_END_MARKER:
@@ -2405,9 +2429,10 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
                 raise ResearchError("Malformed research index sentinel markers in INDEX.md")
         paragraph_lines.clear()
 
-    for raw_line in existing.splitlines(keepends=True):
+    # CommonMark line endings are strictly CRLF, LF, or CR — never split on U+2028/U+2029/etc.
+    for raw_line in (m.group(0) for m in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", existing) if m.group(0)):
         line = raw_line.rstrip("\r\n")
-        stripped = line.strip()
+        stripped = line.strip(" \t\r\n")
         if fence_char:
             if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
                 fence_char = ""
@@ -2575,6 +2600,7 @@ def sync_index(
     path_filter: Callable[[str], bool] | None = None,
     emit_event: bool = True,
     snapshot_out: dict[str, Any] | None = None,
+    index_filename: str | None = None,
 ) -> dict[str, Any]:
     """Deterministically rebuild or drift-check ``<research_dir>/INDEX.md``."""
     resolution = resolve_research_root(
@@ -2587,20 +2613,34 @@ def sync_index(
     )
     topics, base_warnings = _scan_topics(resolution, path_filter=path_filter)
     research_parts = tuple(resolution.relative_dir.split("/"))
-    index_leaf = _resolve_existing_index_leaf(resolution.workspace_root, research_parts)
+    explicit_leaf: str | None = None
+    if index_filename is not None and str(index_filename).strip():
+        cand_leaf = str(index_filename).strip()
+        if (
+            "/" in cand_leaf
+            or "\\" in cand_leaf
+            or "\0" in cand_leaf
+            or cand_leaf.casefold() != INDEX_FILENAME.casefold()
+        ):
+            raise ResearchPathError(f"Invalid index filename override: {index_filename!r}")
+        explicit_leaf = cand_leaf
+    index_leaf = explicit_leaf or _resolve_existing_index_leaf(resolution.workspace_root, research_parts)
     index_parts = (*research_parts, index_leaf)
     index_rel = f"{resolution.relative_dir}/{index_leaf}"
     block = _render_index_block(topics)
 
-    def _read_existing_index() -> tuple[bool, bytes | None, tuple[int, int, int, int, int] | None, str | None]:
+    def _read_existing_index() -> tuple[
+        bool, bytes | None, tuple[int, int, int, int, int] | None, int | None, str | None,
+    ]:
         try:
             fd, info = open_regular_contained_nofollow(resolution.workspace_root, index_parts)
         except FileNotFoundError:
-            return False, None, None, None
+            return False, None, None, None, None
         try:
             if info.st_size > MAX_RESEARCH_FILE_BYTES:
                 raise ResearchPathError(f"Index file exceeds size cap: {index_rel}")
             before_st = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            prior_mode = stat.S_IMODE(info.st_mode)
             chunks: list[bytes] = []
             total = 0
             while True:
@@ -2623,13 +2663,13 @@ def sync_index(
                 raise ResearchConflictError(f"Index file changed concurrently while reading: {index_rel}")
             raw_bytes = b"".join(chunks)
             # Use surrogateescape so non-UTF-8 handwritten bytes outside sentinels round-trip verbatim.
-            return True, raw_bytes, before_st, raw_bytes.decode("utf-8", errors="surrogateescape")
+            return True, raw_bytes, before_st, prior_mode, raw_bytes.decode("utf-8", errors="surrogateescape")
         finally:
             os.close(fd)
 
     if check_only or dry_run:
         warnings = list(base_warnings)
-        _, prior_bytes, _, existing = _read_existing_index()
+        _, prior_bytes, _, _, existing = _read_existing_index()
         rendered = _splice_index_document(existing, block, warnings)
         rendered_bytes = rendered.encode("utf-8", errors="surrogateescape")
         changed = prior_bytes != rendered_bytes
@@ -2674,11 +2714,11 @@ def sync_index(
     warnings = list(base_warnings)
     for attempt_no in range(3):
         warnings = list(base_warnings)
-        index_leaf = _resolve_existing_index_leaf(resolution.workspace_root, research_parts)
+        index_leaf = explicit_leaf or _resolve_existing_index_leaf(resolution.workspace_root, research_parts)
         index_parts = (*research_parts, index_leaf)
         index_rel = f"{resolution.relative_dir}/{index_leaf}"
         try:
-            had_before, prior_bytes, prior_stat, existing = _read_existing_index()
+            had_before, prior_bytes, prior_stat, prior_mode, existing = _read_existing_index()
         except ResearchConflictError:
             if attempt_no >= 2:
                 raise
@@ -2695,6 +2735,7 @@ def sync_index(
                 rendered_bytes,
                 exclusive=not had_before,
                 expected_prior_stat=prior_stat if had_before else None,
+                preserve_mode=prior_mode if had_before else None,
             )
         except ResearchConflictError:
             if attempt_no >= 2:
@@ -2704,6 +2745,7 @@ def sync_index(
         if snapshot_out is not None:
             snapshot_out["had_before"] = had_before
             snapshot_out["prior_bytes"] = prior_bytes
+            snapshot_out["prior_mode"] = prior_mode
             snapshot_out["written_stat"] = written_stat
             snapshot_out["written_sha256"] = written_sha256
             snapshot_out["index_name"] = index_leaf
@@ -4108,6 +4150,18 @@ def _execute_promote_phases_2_and_3(
         idx = len(planned_writes)
 
         if existing_sha is not None:
+            # Never allow promoting a run artifact onto its own storage inode (e.g. project-local
+            # HFLOW_HOME overlapping the research destination), which would let prune unlink the only copy.
+            if cand.origin == "artifact" and cand.source:
+                try:
+                    src_st = os.lstat(Path(cand.source))
+                    dst_st = os.lstat(resolution.workspace_root.joinpath(*topic_parts, *disk_rel.split("/")))
+                    if (src_st.st_dev, src_st.st_ino) == (dst_st.st_dev, dst_st.st_ino):
+                        raise ResearchPathError(
+                            f"Refusing to promote run artifact onto its own storage path: {dest_repo_rel}"
+                        )
+                except OSError:
+                    pass
             is_idempotent_summary = (
                 dest_key == SUMMARY_FILENAME.casefold()
                 and dest_key not in reserved_dests
