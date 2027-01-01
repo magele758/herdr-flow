@@ -35,9 +35,14 @@ EXPECTED_MODULES = frozenset({
 })
 EXPECTED_MUTATION_COUNTS: dict[str, int] = {
     "DeliveryGuardrails": 4,
-    "DagSpeculativePipeline": 4,
+    "DagSpeculativePipeline": 6,
     "WorktreeGcSafety": 9,
     "ComputePoolLease": 8,
+}
+EXPECTED_TOTAL_MUTATIONS = 27
+EXPECTED_DAG_AUDIT_MUTATIONS = {
+    "drop_sibling_cancel": "EarlyWinCancels",
+    "wrong_merge_finish": "MergeTargetMatches",
 }
 
 _FORMAL_CHECK_MOD_NAME = "hflow_formal_check_script"
@@ -434,6 +439,13 @@ class FormalManifestAndWiringTests(unittest.TestCase):
                 self.assertEqual(len(mut_ids), len(set(mut_ids)), f"Duplicate mutation IDs in {module}")
                 mutation_counts[module] = len(mut_ids)
 
+                if module == "DagSpeculativePipeline":
+                    mutations = {mutation["id"]: mutation for mutation in spec["mutations"]}
+                    for mut_id, invariant in EXPECTED_DAG_AUDIT_MUTATIONS.items():
+                        self.assertIn(mut_id, mutations)
+                        self.assertEqual(mutations[mut_id]["expected_rc"], 12)
+                        self.assertEqual(mutations[mut_id]["expected_property"], invariant)
+
                 finding_ids: list[str] = []
                 for finding in spec["known_findings"]:
                     self.assertIsInstance(finding, dict)
@@ -458,7 +470,7 @@ class FormalManifestAndWiringTests(unittest.TestCase):
         self.assertEqual(len(spec_modules), len(set(spec_modules)), "Duplicate spec modules in manifest.json")
         self.assertEqual(set(spec_modules), EXPECTED_MODULES)
         self.assertEqual(mutation_counts, EXPECTED_MUTATION_COUNTS)
-        self.assertEqual(sum(mutation_counts.values()), 25)
+        self.assertEqual(sum(mutation_counts.values()), EXPECTED_TOTAL_MUTATIONS)
 
     def test_covered_python_symbols_exist_in_source(self) -> None:
         manifest = _load_manifest()
@@ -922,6 +934,77 @@ class FormalCheckRunnerUnitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _call_select_specs(self.formal_check, manifest, ["nonexistent-spec"])
 
+    def test_empty_manifest_is_invalid_regardless_of_stla_requirement(self) -> None:
+        with TemporaryDirectory(prefix="hflow-formal-unit-") as tmpdir:
+            fixture_dir = Path(tmpdir)
+            manifest = fixture_dir / "manifest.json"
+            manifest.write_text('{"specs": []}', encoding="utf-8")
+            stla = fixture_dir / "stla"
+            stla.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stla.chmod(0o755)
+
+            for executable in (stla, fixture_dir / "missing-stla"):
+                for flags in ([], ["--require-stla"], ["--list"]):
+                    with self.subTest(executable=executable.name, flags=flags):
+                        out = io.StringIO()
+                        with contextlib.redirect_stdout(out):
+                            rc = self.formal_check.main([
+                                "--manifest", str(manifest), "--stla-bin", str(executable),
+                                "--json", *flags,
+                            ])
+                        report = json.loads(out.getvalue())
+                        self.assertNotEqual(rc, 0)
+                        self.assertIs(report["ok"], False)
+                        self.assertEqual(report["status"], "invalid_manifest")
+
+    def test_relative_path_stla_survives_spec_working_directory(self) -> None:
+        with TemporaryDirectory(prefix="hflow-formal-unit-") as tmpdir:
+            fixture_dir = Path(tmpdir)
+            stla = fixture_dir / "bin" / "stla"
+            stla.parent.mkdir()
+            stla.write_text(
+                '#!/bin/sh\n'
+                'case "$1" in\n'
+                '  -version) printf "%s\\n" "test stla" ;;\n'
+                '  sany|tlc) test -f RelativePath.tla ;;\n'
+                '  *) exit 2 ;;\n'
+                'esac\n',
+                encoding="utf-8",
+            )
+            stla.chmod(0o755)
+
+            spec_dir = fixture_dir / "formal"
+            spec_dir.mkdir()
+            tla = spec_dir / "RelativePath.tla"
+            cfg = spec_dir / "RelativePath.cfg"
+            tla.touch()
+            cfg.touch()
+            manifest = fixture_dir / "manifest.json"
+            manifest.write_text(json.dumps({"specs": [{
+                "id": "relative-path",
+                "module": "RelativePath",
+                "tla": str(tla),
+                "cfg": str(cfg),
+            }]}), encoding="utf-8")
+
+            proc = subprocess.run(
+                [sys.executable, str(FORMAL_CHECK_SCRIPT), "--manifest", str(manifest),
+                 "--require-stla", "--json"],
+                cwd=fixture_dir,
+                env={"PATH": "bin"},
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["stla_bin"], str(stla.resolve()))
+            self.assertEqual(report["stla_version"], "test stla")
+            self.assertEqual(report["summary"]["sany_passed"], 1)
+            self.assertEqual(report["summary"]["baselines_passed"], 1)
+
     def test_mocked_mutation_runner_catches_missed_mutation(self) -> None:
         manifest = _load_manifest()
         specs_by_module = {s["module"]: s for s in manifest["specs"]}
@@ -1071,7 +1154,7 @@ class FormalCheckRunnerUnitTests(unittest.TestCase):
                         self.assertEqual(rc, 0)
                         self.assertIs(report.get("ok"), True)
                         self.assertEqual(summary.get("mutations_missed"), 0)
-                        self.assertEqual(summary.get("mutations_caught"), 25)
+                        self.assertEqual(summary.get("mutations_caught"), EXPECTED_TOTAL_MUTATIONS)
                         self.assertEqual(summary.get("baselines_passed"), 6)
                         self.assertEqual(summary.get("sany_passed"), 4)
                     else:
@@ -1112,9 +1195,19 @@ class FormalVerificationLiveStlaGateTests(unittest.TestCase):
         self.assertEqual(summary.get("baselines_total"), 6)
         self.assertEqual(summary.get("baselines_passed"), 6)
         self.assertEqual(summary.get("baselines_failed"), 0)
-        self.assertEqual(summary.get("mutations_total"), 25)
-        self.assertEqual(summary.get("mutations_caught"), 25)
+        self.assertEqual(summary.get("mutations_total"), EXPECTED_TOTAL_MUTATIONS)
+        self.assertEqual(summary.get("mutations_caught"), EXPECTED_TOTAL_MUTATIONS)
         self.assertEqual(summary.get("mutations_missed"), 0)
+
+        dag = next(spec for spec in payload["specs"] if spec["module"] == "DagSpeculativePipeline")
+        mutations = {mutation["id"]: mutation for mutation in dag["mutations"]}
+        for mut_id, invariant in EXPECTED_DAG_AUDIT_MUTATIONS.items():
+            with self.subTest(mutation=mut_id):
+                self.assertIn(mut_id, mutations)
+                mutation = mutations[mut_id]
+                self.assertTrue(mutation["caught"])
+                self.assertEqual(mutation["returncode"], 12)
+                self.assertIn(invariant, mutation["violated_properties"])
 
         scratch_hits: list[str] = []
         for entry in FORMAL_DIR.rglob("*"):

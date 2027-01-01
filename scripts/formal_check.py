@@ -129,7 +129,7 @@ def discover_stla(
     if which_found:
         which_path = Path(which_found)
         if _is_executable_file(which_path):
-            return which_path
+            return which_path if which_path.is_absolute() else which_path.resolve()
 
     local_candidate = home_dir / ".local" / "bin" / "stla"
     if _is_executable_file(local_candidate):
@@ -266,12 +266,18 @@ def check_mutation_output(
     return (True, "caught")
 
 
+class _EmptyManifestError(ValueError):
+    """The manifest contains no formal specifications to check."""
+
+
 def load_manifest(manifest_path: Path = DEFAULT_MANIFEST) -> dict[str, Any]:
     """Load and lightly validate the formal verification manifest JSON."""
     path = Path(manifest_path)
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("specs"), list):
         raise ValueError(f"Invalid formal manifest at {path}: expected JSON object with 'specs' list")
+    if not data["specs"]:
+        raise _EmptyManifestError(f"Invalid formal manifest at {path}: 'specs' list must not be empty")
     return data
 
 
@@ -677,7 +683,10 @@ def run_checks(
         raise ValueError(f"timeout must be a positive number, got {timeout!r}")
 
     manifest_file = Path(manifest_path)
-    manifest = load_manifest(manifest_file)
+    try:
+        manifest = load_manifest(manifest_file)
+    except _EmptyManifestError as exc:
+        return 1, {"ok": False, "status": "invalid_manifest", "error": str(exc)}
     selected_specs = select_specs(manifest, specs)
     stla = discover_stla(stla_bin=stla_bin, env=env, home=home)
 
@@ -996,6 +1005,8 @@ def _format_run_human(report: Mapping[str, Any]) -> str:
 
     if status == "missing_stla":
         return f"Formal verification FAILED (missing_stla): {report.get('error', 'stla not found')}"
+    if status == "invalid_manifest":
+        return f"Formal verification FAILED (invalid_manifest): {report['error']}"
     if status == "skipped_no_stla":
         total = summary.get("specs_total", len(report.get("specs") or []))
         return (
@@ -1090,9 +1101,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         if args.as_json:
+            status = "invalid_manifest" if isinstance(exc, _EmptyManifestError) else "error"
             print(
                 json.dumps(
-                    {"ok": False, "status": "error", "error": str(exc)},
+                    {"ok": False, "status": status, "error": str(exc)},
                     ensure_ascii=False,
                     indent=2,
                 )
