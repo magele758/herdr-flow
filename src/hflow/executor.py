@@ -11,6 +11,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1394,23 +1395,39 @@ class HerdrFleetWorkerExecutor:
         except Exception:
             return True
 
-    def _salvage_worktree_research(self, path: str) -> None:
+    def _salvage_allows_worktree_removal(self, result: Any) -> bool:
+        return isinstance(result, dict) and bool(result.get("ok")) and bool(result.get("complete", True))
+
+    def _warn_incomplete_research_salvage(self, path: str, result: Any) -> str:
+        detail = ""
+        if isinstance(result, dict):
+            errors = result.get("errors") or []
+            if errors:
+                detail = f": {errors[0]}"
+        warning = (
+            f"research salvage incomplete for worktree {path}; keeping worktree intact{detail}"
+        )
+        print(f"[hflow] warning: {warning}", file=sys.stderr)
+        return warning
+
+    def _salvage_worktree_research(self, path: str) -> dict[str, Any]:
+        skipped = {"ok": True, "complete": True, "salvaged": False}
         if not path or not self._preserve_race_losers_enabled():
-            return
+            return skipped
         run_id = str(self.spec.run_id or "").strip()
         if not run_id:
-            return
+            return skipped
         try:
             resolved = str(Path(path).expanduser().resolve())
             repo = str(Path(self.spec.repo_path).expanduser().resolve())
-        except OSError:
-            return
+        except OSError as exc:
+            return {"ok": False, "complete": False, "salvaged": False, "errors": [str(exc)]}
         if resolved == repo or not Path(resolved).is_dir():
-            return
+            return skipped
         try:
             from . import research
-        except ImportError:
-            return
+        except ImportError as exc:
+            return {"ok": False, "complete": False, "salvaged": False, "errors": [str(exc)]}
         task_id = str(self.spec.task_id or "") or "task"
         attempt_id = ""
         base_sha = ""
@@ -1433,17 +1450,29 @@ class HerdrFleetWorkerExecutor:
         except Exception:
             pass
         try:
-            research.salvage_worktree_research(
+            resolution = self._research_policy_root(resolved)
+            research_dir = resolution.relative_dir
+        except Exception as exc:
+            return {"ok": False, "complete": False, "salvaged": False, "errors": [str(exc)]}
+        try:
+            result = research.salvage_worktree_research(
                 resolved,
                 ledger=self.ledger,
                 memory=self.memory,
                 run_id=run_id,
                 task_id=task_id,
                 attempt_id=attempt_id or "salvage",
+                research_dir=research_dir,
                 base_sha=base_sha,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            return {"ok": False, "complete": False, "salvaged": False, "errors": [str(exc)]}
+        if not isinstance(result, dict):
+            return {"ok": False, "complete": False, "salvaged": False, "errors": ["salvage returned no result"]}
+        outcome = dict(result)
+        outcome.setdefault("ok", True)
+        outcome.setdefault("complete", True)
+        return outcome
 
     def _record_pre_spawn_family(
         self,
@@ -1556,10 +1585,21 @@ class HerdrFleetWorkerExecutor:
                 except Exception:
                     pass
 
+        inject_research_directive = True
+        try:
+            work_dir = str(handle.get("work_dir") or getattr(task, "work_dir", "") or "")
+            if work_dir:
+                resolution = self._research_policy_root(work_dir)
+                inject_research_directive = bool(
+                    resolution.effective_policy.get("inject_directive", True)
+                )
+        except Exception:
+            inject_research_directive = True
         handle.update(v1_driver.launch_hc_worker(
             handle, new_id("batch"), batch_dir, prompt, ready, isolation,
             extra_env=extra_env, inject_multi_agent=False, profile=profile,
             stop_event=self._abort_event, on_terminal_created=_on_terminal_created,
+            inject_research_directive=inject_research_directive,
         ))
         resolved_view = contracts.resolve_worker_view(self.view)
         with self._lock:
@@ -3126,10 +3166,21 @@ class HerdrFleetWorkerExecutor:
         try:
             from . import research
 
-            discovered = research.discover_worktree_research(path, base_sha=base_sha)
+            resolution = self._research_policy_root(path)
+            discovered = research.discover_worktree_research(
+                path, research_dir=resolution.relative_dir, base_sha=base_sha,
+            )
         except Exception:
             return False
         if discovered.get("has_research") or discovered.get("has_uncommitted_research") or discovered.get("ignored"):
+            return False
+        research_root = Path(path) / resolution.relative_dir
+        try:
+            if research_root.is_dir() and not research_root.is_symlink():
+                for _dirpath, _dirnames, filenames in os.walk(research_root, followlinks=False):
+                    if filenames:
+                        return False
+        except OSError:
             return False
         return True
 
@@ -3503,7 +3554,10 @@ class HerdrFleetWorkerExecutor:
                 worktrees = list(self._worktrees.items())
             for path, repo in worktrees:
                 try:
-                    self._salvage_worktree_research(path)
+                    salvage = self._salvage_worktree_research(path)
+                    if not self._salvage_allows_worktree_removal(salvage):
+                        errors.append(self._warn_incomplete_research_salvage(path, salvage))
+                        continue
                     self._remove_worktree(path, repo)
                 except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                     errors.append(str(exc))

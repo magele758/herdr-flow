@@ -2973,6 +2973,7 @@ def launch_hc_worker(
     *,
     stop_event: threading.Event | None = None,
     on_terminal_created: Callable[[str], None] | None = None,
+    inject_research_directive: bool = True,
 ) -> dict:
     name = job_info["name"]
     runner = job_info["runner"]
@@ -3007,7 +3008,7 @@ def launch_hc_worker(
         if inbox_directive:
             inbox_block = f"\n\n{inbox_directive}"
     research_block = ""
-    if runner != "mock":
+    if runner != "mock" and inject_research_directive:
         research_directive = _build_launch_research_directive(
             prompt_text,
             runner=runner,

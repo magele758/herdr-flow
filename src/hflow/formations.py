@@ -1902,36 +1902,63 @@ class FormationOrchestrator:
         except Exception:
             return True
 
-    def _salvage_losing_worktree_research(self, attempt: _Attempt | None = None, *, work_dir: str = "") -> None:
+    def _salvage_allows_worktree_removal(self, result: Any) -> bool:
+        return isinstance(result, dict) and bool(result.get("ok")) and bool(result.get("complete", True))
+
+    def _warn_incomplete_research_salvage(self, path: str, result: Any) -> None:
+        detail = ""
+        if isinstance(result, dict):
+            errors = result.get("errors") or []
+            if errors:
+                detail = f": {errors[0]}"
+        print(
+            f"[hflow] warning: research salvage incomplete for worktree {path}; keeping worktree intact{detail}",
+            file=sys.stderr,
+        )
+
+    def _salvage_losing_worktree_research(self, attempt: _Attempt | None = None, *, work_dir: str = "") -> dict[str, Any]:
+        skipped = {"ok": True, "complete": True, "salvaged": False}
         if not self._preserve_race_losers_enabled():
-            return
+            return skipped
         path = work_dir or (attempt.task.work_dir if attempt is not None else "")
         if not path:
-            return
+            return skipped
         try:
             resolved = str(Path(path).expanduser().resolve())
             repo = str(Path(self.repo).expanduser().resolve())
-        except OSError:
-            return
+        except OSError as exc:
+            return {"ok": False, "complete": False, "salvaged": False, "errors": [str(exc)]}
         if resolved == repo or not Path(resolved).is_dir():
-            return
+            return skipped
         run_id = str(self.run_id or getattr(self.spec, "run_id", "") or "").strip()
         if not run_id or self.ledger is None:
-            return
+            return skipped
         try:
             from . import research
 
-            research.salvage_worktree_research(
+            resolution = research.resolve_research_root(
+                resolved,
+                spec_policy=getattr(self.spec, "research", None),
+                strict_config=False,
+            )
+            result = research.salvage_worktree_research(
                 resolved,
                 ledger=self.ledger,
                 memory=self.memory,
                 run_id=run_id,
                 task_id=(attempt.task.task_id if attempt is not None else self.spec.task_id) or "task",
                 attempt_id=(attempt.task.attempt_id if attempt is not None else "") or "salvage",
+                research_dir=resolution.relative_dir,
                 base_sha=(attempt.task.base_sha if attempt is not None else "") or self.base_sha,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            return {"ok": False, "complete": False, "salvaged": False, "errors": [str(exc)]}
+        if not isinstance(result, dict):
+            return {"ok": False, "complete": False, "salvaged": False, "errors": ["salvage returned no result"]}
+        outcome = dict(result)
+        outcome.setdefault("ok", True)
+        outcome.setdefault("complete", True)
+        return outcome
 
     def _cleanup_attempt_worker(self, attempt: _Attempt, *, prune_empty_worktree: bool = False) -> bool:
         if self._abort_signum is not None and self._is_herdr_executor():
@@ -4756,8 +4783,12 @@ class FormationOrchestrator:
         context = {"candidates": candidates, "winner": None}
         if not qualified:
             for delivery in deliveries:
-                self._salvage_losing_worktree_research(delivery)
-                self._cleanup_attempt_worker(delivery, prune_empty_worktree=bool(delivery.error))
+                salvage = self._salvage_losing_worktree_research(delivery)
+                prune = bool(delivery.error)
+                if not self._salvage_allows_worktree_removal(salvage):
+                    prune = False
+                    self._warn_incomplete_research_salvage(delivery.task.work_dir, salvage)
+                self._cleanup_attempt_worker(delivery, prune_empty_worktree=prune)
             self._event("selection.decided", outcome="no_best", candidates=candidates)
             infra = next((a.verification for a in deliveries if a.verification is not None), None)
             if infra is not None:
@@ -4790,15 +4821,23 @@ class FormationOrchestrator:
             qualified = deduped_qualified
             if not qualified:
                 for delivery in deliveries:
-                    self._salvage_losing_worktree_research(delivery)
-                    self._cleanup_attempt_worker(delivery, prune_empty_worktree=bool(delivery.error))
+                    salvage = self._salvage_losing_worktree_research(delivery)
+                    prune = bool(delivery.error)
+                    if not self._salvage_allows_worktree_removal(salvage):
+                        prune = False
+                        self._warn_incomplete_research_salvage(delivery.task.work_dir, salvage)
+                    self._cleanup_attempt_worker(delivery, prune_empty_worktree=prune)
                 self._event("selection.decided", outcome="no_best", candidates=candidates)
                 return {**context, "ok": False, "passed": False, "outcome": "no_best", "reason": "No race candidate passed both verification and heterogeneous audit."}
         winner, verdict = qualified[0]
         for delivery in deliveries:
             if delivery is not winner:
-                self._salvage_losing_worktree_research(delivery)
-                self._cleanup_attempt_worker(delivery, prune_empty_worktree=bool(delivery.error))
+                salvage = self._salvage_losing_worktree_research(delivery)
+                prune = bool(delivery.error)
+                if not self._salvage_allows_worktree_removal(salvage):
+                    prune = False
+                    self._warn_incomplete_research_salvage(delivery.task.work_dir, salvage)
+                self._cleanup_attempt_worker(delivery, prune_empty_worktree=prune)
         rank = "Best" if len(qualified) > 1 else "unique_pass"
         selected = next(candidate for candidate in candidates if candidate["attempt_id"] == winner.task.attempt_id)
         selection = {**selected, "rank": rank, "outcome": rank, "verified_candidates": len(qualified)}
@@ -6223,7 +6262,10 @@ class FormationOrchestrator:
                         _submit_shard(task, attempt)
 
             def _remove_repair_worktree(work_dir: str, attempt: _Attempt | None = None) -> None:
-                self._salvage_losing_worktree_research(attempt, work_dir=work_dir)
+                salvage = self._salvage_losing_worktree_research(attempt, work_dir=work_dir)
+                if not self._salvage_allows_worktree_removal(salvage):
+                    self._warn_incomplete_research_salvage(work_dir, salvage)
+                    return
                 remove_worktree = getattr(self.executor, "_remove_worktree", None)
                 try:
                     if callable(remove_worktree):
