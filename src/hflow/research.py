@@ -1,0 +1,3818 @@
+"""Project-scoped research & investigation persistence subsystem for Herdr Flow.
+
+Pure Python 3.10+ standard library (zero runtime dependencies). Manages:
+- 7-level project research root resolution (default ``docs/research``) with
+  component-wise ``O_NOFOLLOW`` containment guards;
+- Standardized topic directory layout (``<research_dir>/<YYYY-MM-DD>-<slug>/``),
+  restricted YAML 1.2 frontmatter, ``SUMMARY.md``, and idempotent sentinel-fenced
+  ``INDEX.md``;
+- Coordinator-only promotion from run artifacts/notes, isolated worktrees, and
+  external scratch paths with SHA-256 idempotency, conflict modes, and privacy
+  hygiene checks (lazy-importing ``selftest``, ``ledger``, and ``memory`` so
+  ``scripts/build.py:MODULES`` stays acyclic);
+- Role/scope-aware worker persistence directives and bounded ``INDEX.md``
+  continuity context injection;
+- Worktree/run research discovery, audit, and pre-teardown salvage primitives.
+"""
+
+from __future__ import annotations
+
+import codecs
+from dataclasses import asdict, dataclass, field
+from datetime import date as date_cls, datetime, timezone
+import errno
+import hashlib
+import json
+import ntpath
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+from typing import Any, Mapping, Sequence
+import unicodedata
+from urllib.parse import quote as url_quote
+import uuid
+
+from .contracts import (
+    DEFAULT_RESEARCH_AUTO_INDEX_ON_CLOSEOUT,
+    DEFAULT_RESEARCH_DIR,
+    DEFAULT_RESEARCH_INJECT_CONTEXT,
+    DEFAULT_RESEARCH_INJECT_DIRECTIVE,
+    DEFAULT_RESEARCH_MAX_CONTEXT_CHARS,
+    DEFAULT_RESEARCH_MAX_CONTEXT_TOPICS,
+    DEFAULT_RESEARCH_PRESERVE_RACE_LOSERS,
+    DEFAULT_RESEARCH_PRIVACY_CHECK,
+    ENV_HFLOW_HOME,
+    ENV_HFLOW_RESEARCH_CONTEXT,
+    ENV_HFLOW_RESEARCH_DIR,
+    FORBIDDEN_RESEARCH_ROOTS,
+    RESEARCH_PRIVACY_MODES,
+    ResearchPolicy,
+    load_user_config,
+    normalize_research_root_dir,
+    research_config,
+    utc_now_iso,
+)
+from .model_stack import DEFAULT_SLOT_RULES, canonical_slot
+from .repo_rules import match_rule_packs, resolve_repo_identity
+
+# ---------------------------------------------------------------------------
+# Public constants & exceptions
+# ---------------------------------------------------------------------------
+
+RESEARCH_CONFIG_REL = ".hflow/research.json"
+INDEX_FILENAME = "INDEX.md"
+SUMMARY_FILENAME = "SUMMARY.md"
+INDEX_START_MARKER = "<!-- hflow-research-index:start -->"
+INDEX_END_MARKER = "<!-- hflow-research-index:end -->"
+WORKER_RESEARCH_PERSISTENCE_HEADER = "[项目内研究文档沉淀规范]"
+RESEARCH_CONTEXT_HEADER = "[项目已有研究索引摘要]"
+
+VALID_TOPIC_STATUSES: tuple[str, ...] = ("active", "completed", "superseded", "archived")
+RESEARCH_ARTIFACT_KINDS: frozenset[str] = frozenset({
+    "research",
+    "investigation",
+    "report",
+    "design",
+    "spec",
+    "rfc",
+    "figure",
+    "diagram",
+    "research_salvage",
+})
+
+MAX_RESEARCH_FILE_BYTES = 100 * 1024 * 1024  # 100 MiB (aligned with memory._MAX_ARTIFACT_BYTES)
+MAX_PROMOTE_FILES = 200
+MAX_PROMOTE_TOTAL_BYTES = 256 * 1024 * 1024  # 256 MiB
+MAX_TEXT_READ_BYTES = 16 * 1024 * 1024       # 16 MiB
+_PROMOTE_EVENT_CHUNK_SIZE = 25
+_GIT_TIMEOUT_SECS = 10
+_GIT_STRIP_ENV = frozenset({"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"})
+
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,79}$")
+_DATE_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-(.+)$")
+_FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:(.*)$")
+_INT_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)$")
+
+_FRONTMATTER_KEY_ORDER: tuple[str, ...] = (
+    "schema_version",
+    "topic_id",
+    "title",
+    "date",
+    "status",
+    "tags",
+    "run_ids",
+    "base_sha",
+    "formation",
+    "documents",
+    "superseded_by",
+    "summary",
+    "updated_at",
+)
+
+_ASSETS_MEDIA_EXTS: frozenset[str] = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".pdf",
+    ".mp4", ".webm", ".mov", ".csv", ".tsv", ".json",
+})
+_TEXT_EXTS: frozenset[str] = frozenset({
+    ".md", ".markdown", ".txt", ".rst", ".csv", ".tsv", ".json", ".yaml", ".yml",
+    ".toml", ".tla", ".cfg", ".py", ".sh", ".js", ".ts", ".html", ".xml", ".svg",
+    ".log", ".diff", ".patch",
+})
+_SENSITIVE_EXACT_NAMES: frozenset[str] = frozenset({
+    ".git", ".env", ".npmrc", ".pypirc", ".netrc", "credentials", "secrets",
+})
+_SENSITIVE_PREFIXES: tuple[str, ...] = (".env.", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
+_SENSITIVE_SUFFIXES: tuple[str, ...] = (
+    ".pem", ".key", ".p12", ".pfx", ".jks", ".sqlite", ".sqlite3", ".db", ".db-wal", ".db-shm",
+)
+_IGNORED_SCRATCH_BASENAMES: frozenset[str] = frozenset({".ds_store", "thumbs.db", "__pycache__"})
+_NON_RESEARCH_UI_PREFIX = "ui_"
+_NON_RESEARCH_AUTO_KINDS: frozenset[str] = frozenset({"log", "patch", "diff"})
+
+_REPO_CONFIG_KNOWN_KEYS: frozenset[str] = frozenset({
+    "schema_version", "root_dir", "default_dir", "topic_slug",
+    "inject_directive", "inject_context", "max_context_topics", "max_context_chars",
+    "auto_index_on_closeout", "privacy_check", "preserve_race_losers",
+})
+
+
+class ResearchError(ValueError):
+    """Base error for project-scoped research operations."""
+
+
+class ResearchConfigError(ResearchError):
+    """Raised when a research configuration file is malformed or invalid."""
+
+
+class ResearchNotFoundError(ResearchError):
+    """Raised when a requested research topic, repository, or document does not exist."""
+
+
+class ResearchPathError(ResearchError):
+    """Raised when a path violates containment, syntax, denylist, or symlink guards."""
+
+
+class ResearchConflictError(ResearchError):
+    """Raised when a target topic or destination file conflicts with existing content."""
+
+
+class ResearchPrivacyError(ResearchError):
+    """Raised when promoted research content fails privacy/generalization checks."""
+
+    def __init__(self, message: str, violations: Sequence[dict[str, Any]] = ()):
+        super().__init__(message)
+        self.violations: list[dict[str, Any]] = [dict(item) for item in violations]
+
+
+# ---------------------------------------------------------------------------
+# Data models
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ResearchRootResolution:
+    """Resolved project research root with 7-level provenance and effective policy."""
+
+    workspace_root: Path
+    canonical_repo_root: Path
+    research_root: Path
+    relative_dir: str
+    source: str  # cli | spec | env | repo_config | rule_pack | user_config | default
+    effective_policy: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "workspace_root": str(self.workspace_root),
+            "canonical_repo_root": str(self.canonical_repo_root),
+            "research_root": str(self.research_root),
+            "relative_dir": self.relative_dir,
+            "source": self.source,
+            "effective_policy": dict(self.effective_policy),
+        }
+
+
+@dataclass
+class TopicRecord:
+    """Normalized metadata for one topic directory under ``<research_dir>/``."""
+
+    topic_id: str
+    slug: str
+    date: str
+    title: str
+    status: str
+    summary: str
+    tags: list[str]
+    run_ids: list[str]
+    base_sha: str
+    formation: str
+    documents: list[str]
+    updated_at: str
+    relative_path: str
+    has_summary: bool
+    has_frontmatter: bool
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+# ---------------------------------------------------------------------------
+# Subprocess / git helpers (headless-safe: stdin=DEVNULL, bounded timeout)
+# ---------------------------------------------------------------------------
+
+
+def _git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_STRIP_ENV}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    return env
+
+
+def _run_git(cwd: Path, *args: str, timeout: int = _GIT_TIMEOUT_SECS) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_git_env(),
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(
+            ["git", "-C", str(cwd), *args],
+            returncode=127,
+            stdout="",
+            stderr=str(exc),
+        )
+
+
+def _git_head_sha(cwd: Path) -> str:
+    res = _run_git(cwd, "rev-parse", "--verify", "HEAD")
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def _resolve_workspace_root(repo_path: str | Path) -> Path:
+    raw = Path(repo_path).expanduser()
+    try:
+        st = os.stat(raw)
+    except FileNotFoundError as exc:
+        raise ResearchNotFoundError(f"Repository path does not exist: {repo_path}") from exc
+    except OSError as exc:
+        raise ResearchPathError(f"Cannot access repository path {repo_path}: {exc}") from exc
+    resolved = raw.resolve()
+    if stat.S_ISDIR(st.st_mode):
+        probe = resolved
+    elif stat.S_ISREG(st.st_mode):
+        probe = resolved.parent
+    else:
+        raise ResearchPathError(f"Repository path must be a directory or file: {repo_path}")
+    top = _run_git(probe, "rev-parse", "--show-toplevel")
+    if top.returncode == 0 and top.stdout.strip():
+        return Path(top.stdout.strip()).resolve()
+    return probe
+
+
+# ---------------------------------------------------------------------------
+# 4-layer path containment & component-wise O_NOFOLLOW guards
+# ---------------------------------------------------------------------------
+
+
+def _validate_component(part: str, label: str = "path component") -> str:
+    if (
+        not isinstance(part, str)
+        or not part
+        or part in (".", "..")
+        or "\0" in part
+        or "/" in part
+        or "\\" in part
+        or any(ord(ch) < 32 for ch in part)
+    ):
+        raise ResearchPathError(f"Invalid {label}: {part!r}")
+    return part
+
+
+def _coerce_rel_parts(rel_parts: Sequence[str] | str | Path, *, allow_empty: bool = False) -> tuple[str, ...]:
+    if isinstance(rel_parts, (str, Path)):
+        text = str(rel_parts)
+        if "\0" in text or any(ord(ch) < 32 for ch in text):
+            raise ResearchPathError(f"Invalid control/NUL byte in path: {text!r}")
+        if text.startswith(("/", "\\")) or ntpath.splitdrive(text)[0]:
+            raise ResearchPathError(f"Absolute path is not allowed: {text!r}")
+        raw_parts = [p for p in text.replace("\\", "/").split("/") if p != ""]
+    else:
+        raw_parts = list(rel_parts)
+    parts = tuple(_validate_component(part) for part in raw_parts)
+    if not parts and not allow_empty:
+        raise ResearchPathError("Relative path must not be empty")
+    return parts
+
+
+def validate_relative_research_dir(raw: str) -> str:
+    """Validate and normalize a repository-relative research directory path.
+
+    Rejects non-strings, empty/whitespace values, NUL/control bytes, absolute
+    POSIX/Windows/UNC paths, ``..`` segments, ``.`` (repository root), and any
+    segment in ``FORBIDDEN_RESEARCH_ROOTS``.
+    """
+    if not isinstance(raw, str):
+        raise ResearchPathError(f"Research directory must be a string, got {type(raw).__name__}")
+    text = raw.strip()
+    if not text:
+        raise ResearchPathError("Research directory must not be empty")
+    if "\0" in text or any(ord(ch) < 32 for ch in text):
+        raise ResearchPathError(f"Research directory contains invalid control or NUL characters: {raw!r}")
+    if text.startswith(("/", "\\")):
+        raise ResearchPathError(f"Research directory must be repo-relative, not absolute: {raw!r}")
+    drive, _ = ntpath.splitdrive(text)
+    if drive or text.startswith(("//", "\\\\")):
+        raise ResearchPathError(f"Research directory must not include drive or UNC prefix: {raw!r}")
+
+    parts: list[str] = []
+    for segment in text.replace("\\", "/").split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            raise ResearchPathError(f"Research directory must not contain '..': {raw!r}")
+        parts.append(segment)
+    if not parts:
+        raise ResearchPathError(f"Research directory must not resolve to repository root '.': {raw!r}")
+    for segment in parts:
+        if segment.lower() in FORBIDDEN_RESEARCH_ROOTS:
+            raise ResearchPathError(
+                f"Research directory uses forbidden path component {segment!r}: {raw!r}"
+            )
+    return "/".join(parts)
+
+
+def _validate_topic_subpath(raw: str, *, allow_nested: bool = True, forbid_summary: bool = False) -> tuple[str, ...]:
+    if not isinstance(raw, str):
+        raise ResearchPathError(f"Subpath must be a string, got {type(raw).__name__}")
+    text = raw.strip()
+    if not text or "\0" in text or any(ord(ch) < 32 for ch in text):
+        raise ResearchPathError(f"Invalid relative subpath: {raw!r}")
+    if text.startswith(("/", "\\")) or ntpath.splitdrive(text)[0] or text.startswith(("//", "\\\\")):
+        raise ResearchPathError(f"Subpath must be relative: {raw!r}")
+    parts: list[str] = []
+    for seg in text.replace("\\", "/").split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            raise ResearchPathError(f"Subpath must not contain '..': {raw!r}")
+        if seg.lower() in FORBIDDEN_RESEARCH_ROOTS:
+            raise ResearchPathError(f"Subpath contains forbidden component {seg!r}: {raw!r}")
+        parts.append(seg)
+    if not parts:
+        raise ResearchPathError(f"Subpath must not be empty or '.': {raw!r}")
+    if not allow_nested and len(parts) > 1:
+        raise ResearchPathError(f"Nested path is not allowed here: {raw!r}")
+    if forbid_summary and len(parts) == 1 and parts[0].lower() == SUMMARY_FILENAME.lower():
+        raise ResearchPathError(f"Target filename must not overwrite {SUMMARY_FILENAME}")
+    return tuple(parts)
+
+
+def _open_dir_chain_nofollow(root_resolved: Path, parts: tuple[str, ...]) -> int:
+    """Open ``root_resolved/parts`` step-by-step using ``O_DIRECTORY | O_NOFOLLOW``.
+
+    Raises ``FileNotFoundError`` if a component does not exist, or ``ResearchPathError``
+    if any component is a symlink or non-directory. Caller owns the returned fd.
+    """
+    try:
+        fd = os.open(root_resolved, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ResearchPathError(f"Root directory is not accessible: {root_resolved}: {exc}") from exc
+    try:
+        for idx, part in enumerate(parts):
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                raise
+            except OSError as exc:
+                bad = "/".join(parts[: idx + 1])
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ResearchPathError(
+                        f"Path component is a symlink or non-directory inside {root_resolved}: {bad}"
+                    ) from exc
+                raise ResearchPathError(f"Cannot traverse {bad} inside {root_resolved}: {exc}") from exc
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def verify_contained_dir_nofollow(root: Path | str, rel_parts: Sequence[str] | str | Path) -> Path:
+    """Verify every existing component of ``rel_parts`` below ``root`` is a non-symlink directory.
+
+    Stops cleanly at the first non-existent component (while validating all remaining
+    components syntactically) and asserts the final path remains strictly within ``root``.
+    """
+    root_resolved = Path(root).expanduser().resolve()
+    parts = _coerce_rel_parts(rel_parts, allow_empty=True)
+    try:
+        fd = os.open(root_resolved, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as exc:
+        raise ResearchPathError(f"Root directory is not accessible: {root_resolved}: {exc}") from exc
+    try:
+        for idx, part in enumerate(parts):
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                bad = "/".join(parts[: idx + 1])
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ResearchPathError(
+                        f"Path component is a symlink or non-directory inside {root_resolved}: {bad}"
+                    ) from exc
+                raise ResearchPathError(f"Cannot traverse {bad} inside {root_resolved}: {exc}") from exc
+            os.close(fd)
+            fd = child
+    finally:
+        os.close(fd)
+
+    target = root_resolved.joinpath(*parts) if parts else root_resolved
+    if not target.resolve(strict=False).is_relative_to(root_resolved):
+        raise ResearchPathError(f"Path escapes root {root_resolved}: {target}")
+    return target
+
+
+def mkdir_contained_nofollow(root: Path | str, rel_parts: Sequence[str] | str | Path) -> Path:
+    """Create ``rel_parts`` beneath ``root`` step-by-step using ``O_DIRECTORY | O_NOFOLLOW``."""
+    root_resolved = Path(root).expanduser().resolve()
+    parts = _coerce_rel_parts(rel_parts, allow_empty=True)
+    try:
+        fd = os.open(root_resolved, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as exc:
+        raise ResearchPathError(f"Root directory is not accessible: {root_resolved}: {exc}") from exc
+    try:
+        for idx, part in enumerate(parts):
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    bad = "/".join(parts[: idx + 1])
+                    raise ResearchPathError(f"Cannot create directory {bad}: {exc}") from exc
+                try:
+                    child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                except OSError as exc:
+                    bad = "/".join(parts[: idx + 1])
+                    raise ResearchPathError(
+                        f"Directory component became a symlink or non-directory: {bad}: {exc}"
+                    ) from exc
+            except OSError as exc:
+                bad = "/".join(parts[: idx + 1])
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ResearchPathError(
+                        f"Path component is a symlink or non-directory inside {root_resolved}: {bad}"
+                    ) from exc
+                raise ResearchPathError(f"Cannot open directory {bad}: {exc}") from exc
+            os.close(fd)
+            fd = child
+    finally:
+        os.close(fd)
+
+    target = root_resolved.joinpath(*parts) if parts else root_resolved
+    if not target.resolve(strict=False).is_relative_to(root_resolved):
+        raise ResearchPathError(f"Created directory escapes root {root_resolved}: {target}")
+    return target
+
+
+def open_regular_contained_nofollow(
+    root: Path | str,
+    rel_parts: Sequence[str] | str | Path,
+) -> tuple[int, os.stat_result]:
+    """Open a regular file below ``root`` with component-wise ``O_NOFOLLOW``.
+
+    Raises ``FileNotFoundError`` when a path component does not exist, and
+    ``ResearchPathError`` on symlink components, non-regular leaves, or invalid parts.
+    Caller owns the returned file descriptor.
+    """
+    root_resolved = Path(root).expanduser().resolve()
+    parts = _coerce_rel_parts(rel_parts, allow_empty=False)
+    dir_fd = _open_dir_chain_nofollow(root_resolved, parts[:-1])
+    try:
+        leaf = parts[-1]
+        try:
+            fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise ResearchPathError(
+                f"Target file is a symlink or unreadable: {'/'.join(parts)}: {exc}"
+            ) from exc
+    finally:
+        os.close(dir_fd)
+
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ResearchPathError(f"Target is not a regular file: {'/'.join(parts)}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, info
+
+
+def read_regular_contained(
+    root: Path | str,
+    rel_parts: Sequence[str] | str | Path,
+    *,
+    max_bytes: int = MAX_TEXT_READ_BYTES,
+) -> bytes:
+    """Read a contained regular file below ``root`` without following any symlinks."""
+    fd, info = open_regular_contained_nofollow(root, rel_parts)
+    try:
+        if info.st_size > max_bytes:
+            raise ResearchPathError(
+                f"File exceeds {max_bytes} byte limit: {'/'.join(_coerce_rel_parts(rel_parts))}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            for chunk in iter(lambda: stream.read(65536), b""):
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ResearchPathError(f"File exceeded {max_bytes} byte limit during read")
+                chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def atomic_write_contained(
+    root: Path | str,
+    rel_parts: Sequence[str] | str | Path,
+    data: bytes | str,
+) -> Path:
+    """Atomically write ``data`` to a contained regular file below ``root`` via ``dir_fd`` + ``O_NOFOLLOW``."""
+    root_resolved = Path(root).expanduser().resolve()
+    parts = _coerce_rel_parts(rel_parts, allow_empty=False)
+    payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+
+    parent_parts = parts[:-1]
+    leaf = parts[-1]
+    parent = mkdir_contained_nofollow(root_resolved, parent_parts)
+    target = parent / leaf
+    if not target.resolve(strict=False).is_relative_to(root_resolved):
+        raise ResearchPathError(f"Target escapes root {root_resolved}: {target}")
+
+    dir_fd = _open_dir_chain_nofollow(root_resolved, parent_parts)
+    try:
+        def _assert_leaf_safe() -> None:
+            try:
+                st = os.lstat(leaf, dir_fd=dir_fd)
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                raise ResearchPathError(f"Cannot stat target {'/'.join(parts)}: {exc}") from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise ResearchPathError(f"Refusing to overwrite symbolic link: {'/'.join(parts)}")
+            if not stat.S_ISREG(st.st_mode):
+                raise ResearchPathError(f"Refusing to overwrite non-regular file: {'/'.join(parts)}")
+
+        _assert_leaf_safe()
+        tmp_name: str | None = None
+        tmp_fd: int | None = None
+        try:
+            for _ in range(16):
+                candidate_name = f".hflow-research-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+                try:
+                    tmp_fd = os.open(
+                        candidate_name,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o644,
+                        dir_fd=dir_fd,
+                    )
+                    tmp_name = candidate_name
+                    break
+                except FileExistsError:
+                    continue
+            if tmp_fd is None or tmp_name is None:
+                raise ResearchPathError(f"Unable to allocate staging file for {'/'.join(parts)}")
+
+            try:
+                view = memoryview(payload)
+                written = 0
+                while written < len(view):
+                    written += os.write(tmp_fd, view[written:])
+                os.fchmod(tmp_fd, 0o644)
+                os.fsync(tmp_fd)
+            finally:
+                os.close(tmp_fd)
+                tmp_fd = None
+
+            _assert_leaf_safe()
+            os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            tmp_name = None
+        finally:
+            if tmp_fd is not None:
+                os.close(tmp_fd)
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+    finally:
+        os.close(dir_fd)
+
+    return target
+
+
+def _is_sensitive_source_path(rel_or_name: str | Path) -> bool:
+    norm = str(rel_or_name).replace("\\", "/")
+    parts = [part.lower() for part in norm.split("/") if part and part != "."]
+    if not parts or "\0" in norm:
+        return True
+    for part in parts:
+        if part == "..":
+            return True
+        if part in _SENSITIVE_EXACT_NAMES:
+            return True
+        if any(part.startswith(prefix) for prefix in _SENSITIVE_PREFIXES):
+            return True
+        if any(part.endswith(suffix) for suffix in _SENSITIVE_SUFFIXES):
+            return True
+        if "secret" in part or "credential" in part:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 7-level research root resolution
+# ---------------------------------------------------------------------------
+
+
+def _effective_home(home: Path | None, environ: Mapping[str, str]) -> Path | None:
+    if home is not None:
+        return Path(home).expanduser().resolve()
+    raw = str(environ.get(ENV_HFLOW_HOME) or "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return None
+
+
+def _load_user_config_for_home(home: Path | None) -> dict[str, Any]:
+    if home is None:
+        return load_user_config()
+    path = Path(home).expanduser().resolve() / "config.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _coerce_bool_env(raw: str | None) -> bool | None:
+    if raw is None:
+        return None
+    norm = raw.strip().lower()
+    if not norm:
+        return None
+    if norm in ("0", "false", "no", "off"):
+        return False
+    if norm in ("1", "true", "yes", "on"):
+        return True
+    return None
+
+
+def _clamp_int(value: Any, low: int, high: int, fallback: int) -> int:
+    if isinstance(value, bool) or value is None:
+        return fallback
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return fallback
+    return max(low, min(high, parsed))
+
+
+def _resolve_cli_research_dir(raw_cli: str, workspace_root: Path, *, allow_absolute: bool) -> str:
+    text = raw_cli.strip()
+    if not text:
+        raise ResearchPathError("CLI --research-dir must not be empty")
+    if "\0" in text or any(ord(ch) < 32 for ch in text):
+        raise ResearchPathError(f"CLI --research-dir contains invalid control/NUL chars: {raw_cli!r}")
+    is_abs = text.startswith(("/", "\\")) or bool(ntpath.splitdrive(text)[0])
+    if not is_abs:
+        return validate_relative_research_dir(text)
+    if not allow_absolute:
+        raise ResearchPathError(f"Absolute --research-dir is not allowed: {raw_cli!r}")
+    if ".." in text.replace("\\", "/").split("/"):
+        raise ResearchPathError(f"CLI --research-dir must not contain '..': {raw_cli!r}")
+
+    ws_resolved = workspace_root.resolve()
+    candidate = Path(text).expanduser()
+    rel: Path | None = None
+    if candidate.is_relative_to(ws_resolved):
+        rel = candidate.relative_to(ws_resolved)
+    else:
+        # Walk top-down so an OS ancestor alias (e.g. /tmp -> /private/tmp) matches
+        # workspace_root first, preventing an in-repo symlink-to-root from stripping itself.
+        for cur in (*reversed(candidate.parents), candidate):
+            try:
+                if cur.resolve(strict=False) == ws_resolved:
+                    rel = candidate.relative_to(cur)
+                    break
+            except (OSError, ValueError):
+                continue
+    if rel is None:
+        raise ResearchPathError(
+            f"CLI --research-dir escapes workspace root {ws_resolved}: {raw_cli!r}"
+        )
+    rel_str = validate_relative_research_dir(rel.as_posix())
+    verify_contained_dir_nofollow(ws_resolved, tuple(rel_str.split("/")))
+    return rel_str
+
+
+def _read_repo_research_config(
+    workspace_root: Path,
+    *,
+    strict_config: bool,
+    warnings: list[str],
+) -> dict[str, Any]:
+    try:
+        raw_bytes = read_regular_contained(
+            workspace_root,
+            tuple(RESEARCH_CONFIG_REL.split("/")),
+            max_bytes=1024 * 1024,
+        )
+    except FileNotFoundError:
+        return {}
+    except ResearchPathError:
+        raise
+
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        if strict_config:
+            raise ResearchConfigError(f"Invalid JSON in {RESEARCH_CONFIG_REL}: {exc}") from exc
+        warnings.append(f"Ignored malformed {RESEARCH_CONFIG_REL}: {exc}")
+        return {}
+
+    if not isinstance(parsed, dict):
+        if strict_config:
+            raise ResearchConfigError(f"{RESEARCH_CONFIG_REL} must contain a JSON object")
+        warnings.append(f"Ignored non-object {RESEARCH_CONFIG_REL}")
+        return {}
+
+    unknown = sorted(set(parsed.keys()) - _REPO_CONFIG_KNOWN_KEYS)
+    if unknown:
+        warnings.append(f"Unknown keys in {RESEARCH_CONFIG_REL}: {', '.join(unknown)}")
+    return parsed
+
+
+def _apply_policy_layer(policy: dict[str, Any], raw: Mapping[str, Any], *, strict_paths: bool) -> str:
+    """Merge non-empty policy fields from one config layer; return validated root_dir or ''."""
+    found_dir = ""
+    for dir_key in ("root_dir", "default_dir", "research_dir", "rootDir", "defaultDir", "researchDir"):
+        if dir_key not in raw:
+            continue
+        raw_dir = raw.get(dir_key)
+        if raw_dir is None:
+            continue
+        if not isinstance(raw_dir, str):
+            if strict_paths:
+                raise ResearchPathError(f"Research {dir_key} must be a string, got {type(raw_dir).__name__}")
+            continue
+        if raw_dir.strip():
+            found_dir = validate_relative_research_dir(raw_dir)
+            break
+
+    for key, alt in (
+        ("inject_directive", "injectDirective"),
+        ("inject_context", "injectContext"),
+        ("auto_index_on_closeout", "autoIndexOnCloseout"),
+        ("preserve_race_losers", "preserveRaceLosers"),
+    ):
+        val = raw.get(key, raw.get(alt))
+        if isinstance(val, bool):
+            policy[key] = val
+
+    raw_topics = raw.get("max_context_topics", raw.get("maxContextTopics"))
+    if raw_topics is not None and not isinstance(raw_topics, bool):
+        policy["max_context_topics"] = _clamp_int(
+            raw_topics, 0, 50, policy["max_context_topics"],
+        )
+
+    raw_chars = raw.get("max_context_chars", raw.get("maxContextChars"))
+    if raw_chars is not None and not isinstance(raw_chars, bool):
+        policy["max_context_chars"] = _clamp_int(
+            raw_chars, 0, 8000, policy["max_context_chars"],
+        )
+
+    raw_privacy = raw.get("privacy_check", raw.get("privacyCheck"))
+    if isinstance(raw_privacy, str) and raw_privacy.strip():
+        norm_p = raw_privacy.strip().lower()
+        if norm_p in RESEARCH_PRIVACY_MODES:
+            policy["privacy_check"] = norm_p
+
+    raw_slug = raw.get("topic_slug", raw.get("topicSlug"))
+    if isinstance(raw_slug, str) and raw_slug.strip():
+        policy["topic_slug"] = raw_slug.strip()
+
+    return found_dir
+
+
+def resolve_research_root(
+    repo_path: str | Path,
+    *,
+    cli_research_dir: str | None = None,
+    spec_policy: Any = None,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    allow_absolute_cli: bool = True,
+    strict_config: bool = False,
+) -> ResearchRootResolution:
+    """Resolve the project research root using the 7-level precedence chain.
+
+    Precedence (highest -> lowest):
+    1. ``cli`` (``--research-dir``)
+    2. ``spec`` (``ExecutionSpec.research.root_dir``)
+    3. ``env`` (``HFLOW_RESEARCH_DIR``)
+    4. ``repo_config`` (``<workspace_root>/.hflow/research.json``)
+    5. ``rule_pack`` (``$HFLOW_HOME/rules/<pack>/rule.json``)
+    6. ``user_config`` (``$HFLOW_HOME/config.json``)
+    7. ``default`` (``docs/research``)
+    """
+    workspace_root = _resolve_workspace_root(repo_path)
+    identity = resolve_repo_identity(workspace_root)
+    canonical_repo_root = Path(identity.canonical_root).resolve()
+    environ = os.environ if env is None else env
+    eff_home = _effective_home(home, environ)
+    warnings: list[str] = []
+
+    # Layer 7: Built-in default
+    relative_dir = DEFAULT_RESEARCH_DIR
+    source = "default"
+    effective_policy: dict[str, Any] = {
+        "default_dir": DEFAULT_RESEARCH_DIR,
+        "root_dir": DEFAULT_RESEARCH_DIR,
+        "topic_slug": "",
+        "inject_directive": DEFAULT_RESEARCH_INJECT_DIRECTIVE,
+        "inject_context": DEFAULT_RESEARCH_INJECT_CONTEXT,
+        "max_context_topics": DEFAULT_RESEARCH_MAX_CONTEXT_TOPICS,
+        "max_context_chars": DEFAULT_RESEARCH_MAX_CONTEXT_CHARS,
+        "auto_index_on_closeout": DEFAULT_RESEARCH_AUTO_INDEX_ON_CLOSEOUT,
+        "privacy_check": DEFAULT_RESEARCH_PRIVACY_CHECK,
+        "preserve_race_losers": DEFAULT_RESEARCH_PRESERVE_RACE_LOSERS,
+    }
+
+    # Layer 6: Machine user config ($HFLOW_HOME/config.json)
+    user_cfg = _load_user_config_for_home(eff_home)
+    raw_user_research = user_cfg.get("research")
+    if isinstance(raw_user_research, dict):
+        validated_cfg = research_config(user_cfg)
+        for key in (
+            "inject_directive", "inject_context", "max_context_topics", "max_context_chars",
+            "auto_index_on_closeout", "privacy_check", "preserve_race_losers",
+        ):
+            effective_policy[key] = validated_cfg[key]
+        user_dir = _apply_policy_layer(effective_policy, raw_user_research, strict_paths=True)
+        if user_dir:
+            relative_dir = user_dir
+            source = "user_config"
+
+    # Layer 5: Local repo rule pack ($HFLOW_HOME/rules/<pack>/rule.json)
+    try:
+        _, matched_packs = match_rule_packs(workspace_root, home=eff_home)
+    except ValueError as exc:
+        if strict_config:
+            raise ResearchConfigError(f"Failed loading repo rule packs: {exc}") from exc
+        warnings.append(f"Skipped rule packs due to error: {exc}")
+        matched_packs = []
+
+    pack_research_by_id: dict[str, dict[str, Any]] = {}
+    rule_dir_chosen = ""
+    # matched_packs is sorted highest-priority first; apply reversed so higher-priority packs win every field.
+    for pack in reversed(matched_packs):
+        if not pack.research:
+            continue
+        pack_research_by_id[pack.pack_id] = dict(pack.research)
+        pack_dir = _apply_policy_layer(effective_policy, pack.research, strict_paths=True)
+        effective_policy["source_pack"] = pack.pack_id
+        if pack_dir:
+            rule_dir_chosen = pack_dir
+    if rule_dir_chosen:
+        relative_dir = rule_dir_chosen
+        source = "rule_pack"
+
+    # Layer 4: Project repo config (<workspace_root>/.hflow/research.json)
+    repo_cfg = _read_repo_research_config(workspace_root, strict_config=strict_config, warnings=warnings)
+    if repo_cfg:
+        repo_dir = _apply_policy_layer(effective_policy, repo_cfg, strict_paths=True)
+        if repo_dir:
+            relative_dir = repo_dir
+            source = "repo_config"
+
+    # Layer 3: Environment variable (HFLOW_RESEARCH_DIR)
+    raw_env_dir = environ.get(ENV_HFLOW_RESEARCH_DIR)
+    if raw_env_dir is not None and raw_env_dir.strip():
+        relative_dir = validate_relative_research_dir(raw_env_dir)
+        source = "env"
+
+    # Layer 2: ExecutionSpec.research / ResearchPolicy
+    spec_obj = getattr(spec_policy, "research", spec_policy)
+    spec_map: dict[str, Any] = {}
+    if isinstance(spec_obj, ResearchPolicy):
+        if not spec_obj.is_default():
+            explicit = spec_obj.explicit_fields()
+            spec_dict = spec_obj.to_dict()
+            src_pack_cfg = pack_research_by_id.get(spec_obj.source_pack, {}) if spec_obj.source_pack else {}
+            for key, val in spec_dict.items():
+                if key in ("_explicit_fields", "source_pack"):
+                    continue
+                if val is None or val == "":
+                    continue
+                # If this policy was enriched from a rule pack, skip fields still identical
+                # to the pack so Layer 5 does not erroneously override Layers 3/4.
+                if spec_obj.source_pack and key in src_pack_cfg and src_pack_cfg.get(key) == val:
+                    continue
+                if not explicit or key in explicit:
+                    spec_map[key] = val
+    elif isinstance(spec_obj, Mapping):
+        spec_map = dict(spec_obj)
+    if spec_map:
+        spec_dir = _apply_policy_layer(effective_policy, spec_map, strict_paths=True)
+        if spec_dir:
+            relative_dir = spec_dir
+            source = "spec"
+
+    # Layer 1: CLI --research-dir
+    if cli_research_dir is not None and str(cli_research_dir).strip():
+        relative_dir = _resolve_cli_research_dir(
+            str(cli_research_dir), workspace_root, allow_absolute=allow_absolute_cli,
+        )
+        source = "cli"
+
+    # HFLOW_RESEARCH_CONTEXT overrides inject_context at highest precedence
+    env_ctx = _coerce_bool_env(environ.get(ENV_HFLOW_RESEARCH_CONTEXT))
+    if env_ctx is not None:
+        effective_policy["inject_context"] = env_ctx
+
+    effective_policy["root_dir"] = relative_dir
+    effective_policy["default_dir"] = relative_dir
+    if warnings:
+        effective_policy["warnings"] = warnings
+
+    research_root = verify_contained_dir_nofollow(workspace_root, tuple(relative_dir.split("/")))
+    return ResearchRootResolution(
+        workspace_root=workspace_root,
+        canonical_repo_root=canonical_repo_root,
+        research_root=research_root,
+        relative_dir=relative_dir,
+        source=source,
+        effective_policy=effective_policy,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib restricted YAML 1.2 frontmatter parser & renderer
+# ---------------------------------------------------------------------------
+
+
+def _strip_inline_yaml_comment(raw: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(raw):
+        if escaped:
+            escaped = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "#" and (idx == 0 or raw[idx - 1].isspace()):
+                return raw[:idx].rstrip()
+    return raw.strip()
+
+
+def _parse_yaml_scalar(raw: str) -> Any:
+    cleaned = _strip_inline_yaml_comment(raw.strip())
+    if not cleaned:
+        return ""
+    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+        try:
+            return json.loads(cleaned)
+        except ValueError:
+            return cleaned[1:-1]
+    if len(cleaned) >= 2 and cleaned[0] == "'" and cleaned[-1] == "'":
+        return cleaned[1:-1].replace("''", "'")
+    low = cleaned.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low in ("null", "~"):
+        return None
+    if _INT_RE.fullmatch(cleaned):
+        return int(cleaned)
+    return cleaned
+
+
+def _parse_inline_yaml_list(raw: str) -> list[Any]:
+    cleaned = _strip_inline_yaml_comment(raw.strip())
+    if not (cleaned.startswith("[") and cleaned.endswith("]")):
+        return [_parse_yaml_scalar(cleaned)]
+    try:
+        loaded = json.loads(cleaned)
+        if isinstance(loaded, list):
+            return loaded
+    except ValueError:
+        pass
+    inner = cleaned[1:-1].strip()
+    if not inner:
+        return []
+    items: list[Any] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    for ch in inner:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+        elif ch == "'":
+            in_single = True
+            buf.append(ch)
+        elif ch == ",":
+            token = "".join(buf).strip()
+            if token:
+                items.append(_parse_yaml_scalar(token))
+            buf.clear()
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(_parse_yaml_scalar(tail))
+    return items
+
+
+def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    """Parse restricted YAML 1.2 frontmatter from a Markdown document.
+
+    Returns ``(metadata_dict, body_markdown)``. If no valid leading ``---`` block
+    is present, returns ``({}, text)`` without raising.
+    """
+    if not isinstance(text, str) or not text:
+        return {}, ""
+    raw = text.lstrip("\ufeff")
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    if not lines or lines[0].strip() != "---":
+        return {}, text
+
+    closing_idx = -1
+    for idx in range(1, len(lines)):
+        stripped = lines[idx].strip()
+        if stripped in ("---", "..."):
+            closing_idx = idx
+            break
+    if closing_idx == -1:
+        return {}, text
+
+    fm_lines = lines[1:closing_idx]
+    body = "\n".join(lines[closing_idx + 1 :])
+    meta: dict[str, Any] = {}
+    i = 0
+    while i < len(fm_lines):
+        line = fm_lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        match = _FRONTMATTER_KEY_RE.match(line)
+        if not match:
+            i += 1
+            continue
+        key = match.group(1).strip()
+        rest = match.group(2).strip()
+        rest_no_comment = _strip_inline_yaml_comment(rest)
+        if not rest_no_comment:
+            items: list[Any] = []
+            j = i + 1
+            while j < len(fm_lines):
+                sub = fm_lines[j]
+                sub_stripped = sub.strip()
+                if not sub_stripped or sub_stripped.startswith("#"):
+                    j += 1
+                    continue
+                if sub_stripped == "-" or sub_stripped.startswith("- ") or sub_stripped.startswith("-\t"):
+                    item_raw = sub_stripped[1:].strip()
+                    items.append(_parse_yaml_scalar(item_raw))
+                    j += 1
+                    continue
+                break
+            meta[key] = items if items else ""
+            i = j
+            continue
+        if rest_no_comment.startswith("[") and rest_no_comment.endswith("]"):
+            meta[key] = _parse_inline_yaml_list(rest_no_comment)
+        else:
+            meta[key] = _parse_yaml_scalar(rest)
+        i += 1
+
+    # Do not strip a non-frontmatter `--- ... ---` block that had content but no valid key: value pairs.
+    if not meta and any(l.strip() and not l.strip().startswith("#") for l in fm_lines):
+        return {}, text
+    return meta, body
+
+
+def _format_yaml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, (list, tuple)):
+        return json.dumps(list(value), ensure_ascii=False)
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def render_frontmatter(meta: Mapping[str, Any]) -> str:
+    """Render a mapping into canonical restricted YAML 1.2 frontmatter."""
+    ordered_keys: list[str] = []
+    seen: set[str] = set()
+    for key in _FRONTMATTER_KEY_ORDER:
+        if key in meta and meta[key] is not None:
+            ordered_keys.append(key)
+            seen.add(key)
+    for key in sorted(meta.keys()):
+        if key not in seen and meta[key] is not None:
+            ordered_keys.append(key)
+    lines = ["---"]
+    for key in ordered_keys:
+        lines.append(f"{key}: {_format_yaml_value(meta[key])}")
+    lines.append("---")
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Slug, topic discovery, CRUD, and deterministic INDEX.md sync
+# ---------------------------------------------------------------------------
+
+
+def normalize_slug(raw: str, *, allow_hash_fallback: bool = False) -> str:
+    """Normalize ``raw`` into ASCII kebab-case matching ``^[a-z0-9][a-z0-9-]{1,79}$``."""
+    text = str(raw or "").strip()
+    decomposed = unicodedata.normalize("NFKD", text)
+    ascii_only = decomposed.encode("ascii", "ignore").decode("ascii").lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_only).strip("-")
+    if len(slug) > 80:
+        slug = slug[:80].rstrip("-")
+    if len(slug) < 2 or not _SLUG_RE.fullmatch(slug):
+        if allow_hash_fallback and text:
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+            return f"topic-{digest}"
+        raise ResearchError(
+            f"Slug must yield 2..80 ASCII alphanumeric/hyphen characters (got {raw!r}); "
+            "pass an explicit ASCII --slug."
+        )
+    return slug
+
+
+def _validate_iso_date(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        raise ResearchError(f"Invalid ISO date (expected YYYY-MM-DD): {raw!r}")
+    try:
+        date_cls.fromisoformat(text)
+    except ValueError as exc:
+        raise ResearchError(f"Invalid calendar date: {raw!r}") from exc
+    return text
+
+
+def _dedup_str_list(raw: Any, *, lowercase: bool = False, sort_items: bool = False) -> list[str]:
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",") if part.strip()]
+    elif isinstance(raw, (list, tuple)):
+        items = [str(item).strip() for item in raw if str(item).strip()]
+    else:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        val = item.lower() if lowercase else item
+        if val and val not in seen:
+            seen.add(val)
+            out.append(val)
+    if sort_items:
+        out.sort()
+    return out
+
+
+def _scalar_str(val: Any) -> str:
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return str(val).strip()
+    return ""
+
+
+def _clean_single_line(text: str, *, max_len: int = 0) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or ""))
+    collapsed = " ".join(cleaned.split()).strip()
+    if max_len > 0 and len(collapsed) > max_len:
+        return collapsed[: max_len - 1].rstrip() + "…"
+    return collapsed
+
+
+def _extract_markdown_heading_and_excerpt(body: str) -> tuple[str, str]:
+    title = ""
+    excerpt = ""
+    in_code = False
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if line.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or not line or line.startswith("<!--"):
+            continue
+        if line.startswith("# ") and not title:
+            title = _clean_single_line(line[2:], max_len=160)
+            continue
+        if not line.startswith("#") and not line.startswith("|") and not line.startswith(">") and not excerpt:
+            excerpt = _clean_single_line(line, max_len=240)
+            if title:
+                break
+    return title, excerpt
+
+
+def _walk_contained_rel_files_nofollow(
+    root_resolved: Path,
+    base_parts: tuple[str, ...],
+    *,
+    skip_hidden: bool = True,
+    exclude_top_names: frozenset[str] = frozenset(),
+    warnings: list[str] | None = None,
+) -> list[str]:
+    """Walk ``root_resolved/base_parts`` using ``dir_fd`` + ``O_NOFOLLOW``, returning relative POSIX paths."""
+    try:
+        start_fd = _open_dir_chain_nofollow(root_resolved, base_parts)
+    except FileNotFoundError:
+        return []
+
+    found: list[str] = []
+
+    def _recurse(dir_fd: int, rel_prefix: tuple[str, ...]) -> None:
+        try:
+            names = sorted(os.listdir(dir_fd))
+        except OSError as exc:
+            if warnings is not None:
+                warnings.append(f"Could not read directory {'/'.join((*base_parts, *rel_prefix))}: {exc}")
+            return
+        for name in names:
+            if skip_hidden and name.startswith("."):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=dir_fd)
+            except OSError as exc:
+                if warnings is not None:
+                    warnings.append(f"Could not stat {name}: {exc}")
+                continue
+            rel_next = (*rel_prefix, name)
+            if stat.S_ISLNK(st.st_mode):
+                if warnings is not None:
+                    warnings.append(f"Skipped symlink: {'/'.join(rel_next)}")
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                try:
+                    sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                except OSError as exc:
+                    if warnings is not None:
+                        warnings.append(f"Skipped unreadable directory {'/'.join(rel_next)}: {exc}")
+                    continue
+                try:
+                    _recurse(sub_fd, rel_next)
+                finally:
+                    os.close(sub_fd)
+            elif stat.S_ISREG(st.st_mode):
+                if not rel_prefix and name in exclude_top_names:
+                    continue
+                found.append("/".join(rel_next))
+
+    try:
+        _recurse(start_fd, ())
+    finally:
+        os.close(start_fd)
+    found.sort()
+    return found
+
+
+def _list_topic_documents_nofollow(
+    workspace_root: Path,
+    topic_rel_parts: tuple[str, ...],
+    warnings: list[str],
+) -> list[str]:
+    return _walk_contained_rel_files_nofollow(
+        workspace_root.resolve(),
+        topic_rel_parts,
+        skip_hidden=True,
+        exclude_top_names=frozenset({SUMMARY_FILENAME}),
+        warnings=warnings,
+    )
+
+
+def _scan_topics(resolution: ResearchRootResolution) -> tuple[list[TopicRecord], list[str]]:
+    """Scan all topic directories under ``resolution.research_root`` via ``dir_fd`` + ``O_NOFOLLOW``."""
+    scan_warnings: list[str] = []
+    research_parts = tuple(resolution.relative_dir.split("/"))
+    try:
+        rroot_fd = _open_dir_chain_nofollow(resolution.workspace_root, research_parts)
+    except FileNotFoundError:
+        return [], scan_warnings
+
+    try:
+        try:
+            child_names = sorted(os.listdir(rroot_fd))
+        except OSError as exc:
+            raise ResearchPathError(
+                f"Cannot list research directory {resolution.relative_dir}: {exc}"
+            ) from exc
+
+        topic_dir_names: list[str] = []
+        for name in child_names:
+            if name.startswith(".") or name == INDEX_FILENAME:
+                continue
+            try:
+                st = os.lstat(name, dir_fd=rroot_fd)
+            except OSError as exc:
+                scan_warnings.append(f"Skipped unreadable entry {name}: {exc}")
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                scan_warnings.append(f"Skipped symlink entry under {resolution.relative_dir}: {name}")
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                topic_dir_names.append(name)
+    finally:
+        os.close(rroot_fd)
+
+    topics: list[TopicRecord] = []
+    for name in topic_dir_names:
+        topic_warnings: list[str] = []
+        topic_rel_parts = (*research_parts, name)
+
+        dir_date = ""
+        dir_slug = name
+        date_match = _DATE_PREFIX_RE.fullmatch(name)
+        if date_match:
+            try:
+                date_cls.fromisoformat(date_match.group(1))
+                dir_date = date_match.group(1)
+                dir_slug = date_match.group(2)
+            except ValueError:
+                pass
+
+        fm: dict[str, Any] = {}
+        body = ""
+        has_summary = False
+        has_frontmatter = False
+        try:
+            summary_bytes = read_regular_contained(
+                resolution.workspace_root, (*topic_rel_parts, SUMMARY_FILENAME),
+            )
+            has_summary = True
+            summary_text = summary_bytes.decode("utf-8", errors="replace")
+            fm, body = parse_frontmatter(summary_text)
+            has_frontmatter = bool(fm)
+        except FileNotFoundError:
+            pass
+        except ResearchPathError as exc:
+            topic_warnings.append(f"Skipped unsafe {SUMMARY_FILENAME}: {exc}")
+
+        discovered_docs = _list_topic_documents_nofollow(
+            resolution.workspace_root, topic_rel_parts, topic_warnings,
+        )
+
+        derived_title, derived_summary = _extract_markdown_heading_and_excerpt(body) if body else ("", "")
+        if not derived_title:
+            first_md = next((d for d in discovered_docs if d.lower().endswith(".md")), "")
+            if first_md:
+                try:
+                    raw_md = read_regular_contained(
+                        resolution.workspace_root, (*topic_rel_parts, *first_md.split("/")),
+                        max_bytes=256 * 1024,
+                    ).decode("utf-8", errors="replace")
+                    md_fm, md_body = parse_frontmatter(raw_md)
+                    derived_title = _clean_single_line(_scalar_str(md_fm.get("title")), max_len=160)
+                    if not derived_title:
+                        derived_title, fallback_sum = _extract_markdown_heading_and_excerpt(md_body)
+                        if not derived_summary:
+                            derived_summary = fallback_sum
+                except (FileNotFoundError, ResearchPathError):
+                    pass
+        if not derived_title:
+            derived_title = dir_slug.replace("-", " ").replace("_", " ").title()
+
+        fm_topic_id = _scalar_str(fm.get("topic_id"))
+        if fm_topic_id and fm_topic_id != name:
+            topic_warnings.append(
+                f"Frontmatter topic_id {fm_topic_id!r} differs from directory name {name!r}"
+            )
+
+        raw_status = (_scalar_str(fm.get("status")) or "active").lower()
+        if raw_status not in VALID_TOPIC_STATUSES:
+            topic_warnings.append(f"Unknown topic status {raw_status!r}; treating as 'active'")
+            raw_status = "active"
+
+        topic_date = _scalar_str(fm.get("date")) or dir_date
+        title_str = _clean_single_line(_scalar_str(fm.get("title")) or derived_title, max_len=160)
+        fm_summary = _scalar_str(fm.get("summary"))
+        summary_str = _clean_single_line(fm_summary) if fm_summary else derived_summary
+        tags = _dedup_str_list(fm.get("tags"), lowercase=True)
+        run_ids = _dedup_str_list(fm.get("run_ids"))
+        base_sha = _scalar_str(fm.get("base_sha"))
+        formation = _scalar_str(fm.get("formation"))
+        updated_at = _scalar_str(fm.get("updated_at"))
+
+        topics.append(
+            TopicRecord(
+                topic_id=name,
+                slug=dir_slug,
+                date=topic_date,
+                title=title_str,
+                status=raw_status,
+                summary=summary_str,
+                tags=tags,
+                run_ids=run_ids,
+                base_sha=base_sha,
+                formation=formation,
+                documents=discovered_docs,
+                updated_at=updated_at,
+                relative_path=f"{resolution.relative_dir}/{name}",
+                has_summary=has_summary,
+                has_frontmatter=has_frontmatter,
+                warnings=topic_warnings,
+            )
+        )
+
+    # Deterministic sort: (date DESC, topic_id ASC)
+    topics.sort(key=lambda t: t.topic_id)
+    topics.sort(key=lambda t: t.date, reverse=True)
+    return topics, scan_warnings
+
+
+def _find_topic(topics: Sequence[TopicRecord], topic_ref: str) -> TopicRecord:
+    ref = str(topic_ref or "").strip()
+    if not ref:
+        raise ResearchError("Topic reference must not be empty")
+    exact_id = [t for t in topics if t.topic_id == ref]
+    if len(exact_id) == 1:
+        return exact_id[0]
+    exact_slug = [t for t in topics if t.slug == ref]
+    if len(exact_slug) == 1:
+        return exact_slug[0]
+    if len(exact_slug) > 1:
+        ids = ", ".join(t.topic_id for t in exact_slug)
+        raise ResearchError(f"Ambiguous topic reference {ref!r}; matches: {ids}")
+    try:
+        norm = normalize_slug(ref)
+    except ResearchError:
+        norm = ""
+    if norm:
+        norm_matches = [t for t in topics if t.slug == norm]
+        if len(norm_matches) == 1:
+            return norm_matches[0]
+        if len(norm_matches) > 1:
+            ids = ", ".join(t.topic_id for t in norm_matches)
+            raise ResearchError(f"Ambiguous topic reference {ref!r}; matches: {ids}")
+    raise ResearchNotFoundError(f"Research topic not found: {ref!r}")
+
+
+def _escape_md_cell(text: str) -> str:
+    cleaned = _clean_single_line(text)
+    return cleaned.replace("|", "\\|")
+
+
+def _escape_md_link_label(text: str) -> str:
+    return _escape_md_cell(text).replace("[", "\\[").replace("]", "\\]")
+
+
+def _render_index_block(topics: Sequence[TopicRecord]) -> str:
+    lines = [
+        INDEX_START_MARKER,
+        f"<!-- generated_by: hflow research index | schema_version: 1 | topics: {len(topics)} -->",
+        "",
+        "| Date | Topic | Status | Summary | Docs | Runs |",
+        "| --- | --- | --- | --- | ---: | --- |",
+    ]
+    if not topics:
+        lines.append("| — | *(No research topics yet)* | — | — | 0 | — |")
+    else:
+        for topic in topics:
+            date_cell = _escape_md_cell(topic.date or "—")
+            encoded_id = url_quote(topic.topic_id, safe="-_.~")
+            link_target = (
+                f"./{encoded_id}/{SUMMARY_FILENAME}"
+                if topic.has_summary
+                else f"./{encoded_id}/"
+            )
+            raw_slug = topic.slug or topic.topic_id
+            slug_label = _escape_md_link_label(raw_slug)
+            title_clean = _escape_md_cell(topic.title)
+            if title_clean and title_clean.lower() != _escape_md_cell(raw_slug).lower():
+                topic_cell = f"[{slug_label}]({link_target}) — {title_clean}"
+            else:
+                topic_cell = f"[{slug_label}]({link_target})"
+            status_cell = f"`{_escape_md_cell(topic.status)}`"
+            summary_cell = _escape_md_cell(topic.summary) or "—"
+            docs_cell = str(len(topic.documents))
+            runs_cell = ", ".join(f"`{_escape_md_cell(rid)}`" for rid in topic.run_ids) if topic.run_ids else "—"
+            lines.append(
+                f"| {date_cell} | {topic_cell} | {status_cell} | {summary_cell} | {docs_cell} | {runs_cell} |"
+            )
+    lines.extend(["", INDEX_END_MARKER])
+    return "\n".join(lines)
+
+
+def _splice_index_document(existing: str | None, block: str, warnings: list[str]) -> str:
+    if existing is None:
+        return (
+            "# Project Research Index\n\n"
+            "<!-- Add custom project research conventions above or below the generated block. -->\n\n"
+            + block
+            + "\n"
+        )
+    start_idx = existing.find(INDEX_START_MARKER)
+    end_idx = existing.find(INDEX_END_MARKER, start_idx + len(INDEX_START_MARKER)) if start_idx != -1 else -1
+    if start_idx != -1 and end_idx != -1:
+        return existing[:start_idx] + block + existing[end_idx + len(INDEX_END_MARKER) :]
+    warnings.append(
+        f"{INDEX_FILENAME} lacked valid sentinel markers; appended generated block without clobbering existing content."
+    )
+    prefix = existing.rstrip("\n")
+    if not prefix:
+        return block + "\n"
+    return prefix + "\n\n" + block + "\n"
+
+
+def _emit_research_event(
+    ledger: Any,
+    run_id: str,
+    event_type: str,
+    payload: dict[str, Any],
+    *,
+    task_id: str = "",
+    attempt_id: str = "",
+    subject_sha: str = "",
+    home: Path | None = None,
+) -> str:
+    if not run_id:
+        return ""
+    target_ledger = ledger
+    if target_ledger is None or getattr(target_ledger, "_read_only", False):
+        db_path = (Path(home).expanduser().resolve() / "ledger.db") if home is not None else None
+        runs_root = None
+        if target_ledger is not None:
+            if getattr(target_ledger, "db_path", None):
+                db_path = Path(target_ledger.db_path)
+            if getattr(target_ledger, "runs_root", None):
+                runs_root = Path(target_ledger.runs_root)
+        from . import ledger as ledger_mod
+
+        resolved_db = db_path if db_path is not None else ledger_mod.default_ledger_path()
+        if not resolved_db.is_file():
+            return ""
+        target_ledger = ledger_mod.Ledger(db_path=resolved_db, runs_root=runs_root, read_only=False)
+    try:
+        if target_ledger.get_run(run_id) is None:
+            return ""
+        evt = target_ledger.append_event(
+            run_id,
+            event_type,
+            "coordinator",
+            task_id=task_id,
+            attempt_id=attempt_id,
+            subject_sha=subject_sha,
+            payload=payload,
+        )
+        return str(getattr(evt, "event_id", "") or "")
+    except Exception:
+        return ""
+
+
+def _lstat_contained_exists(root_resolved: Path, parts: tuple[str, ...]) -> tuple[bool, bool]:
+    """Return ``(exists, is_symlink)`` for ``parts`` beneath ``root_resolved`` via ``O_NOFOLLOW`` parents."""
+    try:
+        dir_fd = _open_dir_chain_nofollow(root_resolved, parts[:-1])
+    except FileNotFoundError:
+        return False, False
+    try:
+        try:
+            st = os.lstat(parts[-1], dir_fd=dir_fd)
+        except FileNotFoundError:
+            return False, False
+        return True, stat.S_ISLNK(st.st_mode)
+    finally:
+        os.close(dir_fd)
+
+
+def sync_index(
+    repo_path: str | Path,
+    *,
+    check_only: bool = False,
+    dry_run: bool = False,
+    cli_research_dir: str | None = None,
+    spec_policy: Any = None,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    run_id: str = "",
+    ledger: Any = None,
+) -> dict[str, Any]:
+    """Deterministically rebuild or drift-check ``<research_dir>/INDEX.md``."""
+    resolution = resolve_research_root(
+        repo_path,
+        cli_research_dir=cli_research_dir,
+        spec_policy=spec_policy,
+        home=home,
+        env=env,
+        strict_config=True,
+    )
+    topics, warnings = _scan_topics(resolution)
+    research_parts = tuple(resolution.relative_dir.split("/"))
+    index_parts = (*research_parts, INDEX_FILENAME)
+    index_rel = f"{resolution.relative_dir}/{INDEX_FILENAME}"
+
+    existing: str | None = None
+    try:
+        existing = read_regular_contained(resolution.workspace_root, index_parts).decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        existing = None
+
+    block = _render_index_block(topics)
+    rendered = _splice_index_document(existing, block, warnings)
+    changed = existing != rendered
+
+    if check_only:
+        return {
+            "ok": not changed,
+            "action": "index",
+            "check_only": True,
+            "dry_run": False,
+            "repo_root": str(resolution.workspace_root),
+            "research_dir": resolution.relative_dir,
+            "root_source": resolution.source,
+            "index_path": index_rel,
+            "topic_count": len(topics),
+            "stale": changed,
+            "changed": changed,
+            "updated": False,
+            "warnings": warnings,
+        }
+
+    if dry_run:
+        return {
+            "ok": True,
+            "action": "index",
+            "check_only": False,
+            "dry_run": True,
+            "repo_root": str(resolution.workspace_root),
+            "research_dir": resolution.relative_dir,
+            "root_source": resolution.source,
+            "index_path": index_rel,
+            "topic_count": len(topics),
+            "stale": changed,
+            "changed": changed,
+            "would_write": changed,
+            "updated": False,
+            "warnings": warnings,
+        }
+
+    updated = False
+    event_id = ""
+    if changed:
+        atomic_write_contained(resolution.workspace_root, index_parts, rendered)
+        updated = True
+        event_id = _emit_research_event(
+            ledger,
+            run_id,
+            "research.indexed",
+            {
+                "research_dir": resolution.relative_dir,
+                "index_path": index_rel,
+                "topic_count": len(topics),
+            },
+            home=home,
+        )
+
+    return {
+        "ok": True,
+        "action": "index",
+        "check_only": False,
+        "dry_run": False,
+        "repo_root": str(resolution.workspace_root),
+        "research_dir": resolution.relative_dir,
+        "root_source": resolution.source,
+        "index_path": index_rel,
+        "topic_count": len(topics),
+        "stale": False,
+        "changed": changed,
+        "updated": updated,
+        "event_id": event_id,
+        "warnings": warnings,
+    }
+
+
+def init_topic(
+    repo_path: str | Path,
+    slug: str,
+    *,
+    title: str = "",
+    date: str = "",
+    tags: Sequence[str] = (),
+    status: str = "",
+    summary: str = "",
+    run_id: str = "",
+    docs: Sequence[str] = (),
+    reuse: bool = False,
+    dry_run: bool = False,
+    cli_research_dir: str | None = None,
+    spec_policy: Any = None,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    ledger: Any = None,
+    formation: str = "",
+) -> dict[str, Any]:
+    """Scaffold ``<research_dir>/<YYYY-MM-DD>-<slug>/SUMMARY.md`` (+ optional stubs) and update ``INDEX.md``."""
+    resolution = resolve_research_root(
+        repo_path,
+        cli_research_dir=cli_research_dir,
+        spec_policy=spec_policy,
+        home=home,
+        env=env,
+        strict_config=True,
+    )
+    norm_slug = normalize_slug(slug)
+    date_str = _validate_iso_date(date)
+    requested_status = str(status or "").strip().lower()
+    if requested_status and requested_status not in VALID_TOPIC_STATUSES:
+        raise ResearchError(
+            f"Invalid topic status {status!r}; expected one of: {', '.join(VALID_TOPIC_STATUSES)}"
+        )
+
+    topic_id = f"{date_str}-{norm_slug}"
+    research_parts = tuple(resolution.relative_dir.split("/"))
+    topic_parts = (*research_parts, topic_id)
+    verify_contained_dir_nofollow(resolution.workspace_root, topic_parts)
+
+    existed, is_sym = _lstat_contained_exists(resolution.workspace_root, topic_parts)
+    if is_sym:
+        raise ResearchPathError(f"Topic path is a symbolic link: {'/'.join(topic_parts)}")
+    if existed and not reuse:
+        raise ResearchConflictError(
+            f"Research topic already exists: {resolution.relative_dir}/{topic_id} (pass --reuse to update)"
+        )
+
+    validated_docs: list[tuple[str, ...]] = []
+    for doc_name in docs:
+        doc_parts = _validate_topic_subpath(doc_name, allow_nested=True, forbid_summary=True)
+        validated_docs.append(doc_parts)
+
+    existing_fm: dict[str, Any] = {}
+    existing_body = ""
+    summary_exists = False
+    if existed:
+        try:
+            raw_sum = read_regular_contained(
+                resolution.workspace_root, (*topic_parts, SUMMARY_FILENAME),
+            ).decode("utf-8", errors="replace")
+            existing_fm, existing_body = parse_frontmatter(raw_sum)
+            summary_exists = True
+        except FileNotFoundError:
+            summary_exists = False
+
+    norm_status = requested_status or _scalar_str(existing_fm.get("status")).lower() or "active"
+    if norm_status not in VALID_TOPIC_STATUSES:
+        norm_status = "active"
+
+    topic_title = _clean_single_line(
+        title or _scalar_str(existing_fm.get("title")) or norm_slug.replace("-", " ").title(),
+        max_len=160,
+    )
+    merged_tags = _dedup_str_list(
+        [*(_dedup_str_list(existing_fm.get("tags"), lowercase=True)), *tags],
+        lowercase=True,
+        sort_items=True,
+    )
+    merged_runs = _dedup_str_list(
+        [*(_dedup_str_list(existing_fm.get("run_ids"))), *([run_id] if run_id.strip() else [])],
+    )
+    base_sha = _scalar_str(existing_fm.get("base_sha")) or _git_head_sha(resolution.workspace_root)
+    eff_formation = str(formation or _scalar_str(existing_fm.get("formation"))).strip()
+    eff_summary = _clean_single_line(summary or _scalar_str(existing_fm.get("summary")))
+
+    existing_docs: list[str] = []
+    warnings: list[str] = []
+    if existed:
+        existing_docs = _list_topic_documents_nofollow(resolution.workspace_root, topic_parts, warnings)
+    planned_doc_rels = sorted(set(existing_docs) | {"/".join(parts) for parts in validated_docs})
+
+    # Start from existing_fm so superseded_by and custom keys survive --reuse
+    meta: dict[str, Any] = dict(existing_fm)
+    meta.update({
+        "schema_version": 1,
+        "topic_id": topic_id,
+        "title": topic_title,
+        "date": date_str,
+        "status": norm_status,
+        "summary": eff_summary,
+    })
+    if merged_tags:
+        meta["tags"] = merged_tags
+    if merged_runs:
+        meta["run_ids"] = merged_runs
+    if base_sha:
+        meta["base_sha"] = base_sha
+    if eff_formation:
+        meta["formation"] = eff_formation
+    if planned_doc_rels:
+        meta["documents"] = planned_doc_rels
+    meta["updated_at"] = utc_now_iso()
+
+    body = existing_body.lstrip("\n") if existing_body.strip() else (
+        f"# {topic_title}\n\n"
+        f"{eff_summary or '<!-- Summarize key findings, decisions, and references here. -->'}\n"
+    )
+    summary_content = render_frontmatter(meta) + "\n" + body
+    if not summary_content.endswith("\n"):
+        summary_content += "\n"
+
+    summary_rel = f"{resolution.relative_dir}/{topic_id}/{SUMMARY_FILENAME}"
+    created_files: list[str] = []
+    if not summary_exists:
+        created_files.append(summary_rel)
+    for doc_parts in validated_docs:
+        full_doc_parts = (*topic_parts, *doc_parts)
+        doc_exists, doc_is_sym = _lstat_contained_exists(resolution.workspace_root, full_doc_parts)
+        if doc_is_sym:
+            raise ResearchPathError(f"Stub path is a symbolic link: {'/'.join(full_doc_parts)}")
+        if not doc_exists:
+            created_files.append(f"{resolution.relative_dir}/{topic_id}/{'/'.join(doc_parts)}")
+
+    if dry_run:
+        return {
+            "ok": True,
+            "action": "init",
+            "dry_run": True,
+            "reused": existed,
+            "repo_root": str(resolution.workspace_root),
+            "research_dir": resolution.relative_dir,
+            "root_source": resolution.source,
+            "topic_id": topic_id,
+            "topic_path": f"{resolution.relative_dir}/{topic_id}",
+            "summary_path": summary_rel,
+            "created_files": created_files,
+            "index_updated": True,
+            "warnings": warnings,
+        }
+
+    mkdir_contained_nofollow(resolution.workspace_root, topic_parts)
+    atomic_write_contained(resolution.workspace_root, (*topic_parts, SUMMARY_FILENAME), summary_content)
+    for doc_parts in validated_docs:
+        full_doc_parts = (*topic_parts, *doc_parts)
+        try:
+            fd, _ = open_regular_contained_nofollow(resolution.workspace_root, full_doc_parts)
+            os.close(fd)
+        except FileNotFoundError:
+            stem_title = Path(doc_parts[-1]).stem.replace("-", " ").replace("_", " ").title()
+            atomic_write_contained(resolution.workspace_root, full_doc_parts, f"# {stem_title}\n")
+
+    index_res = sync_index(
+        resolution.workspace_root,
+        dry_run=False,
+        cli_research_dir=resolution.relative_dir,
+        spec_policy=spec_policy,
+        home=home,
+        env=env,
+    )
+    event_id = _emit_research_event(
+        ledger,
+        run_id,
+        "research.initialized",
+        {
+            "topic_id": topic_id,
+            "research_dir": resolution.relative_dir,
+            "topic_path": f"{resolution.relative_dir}/{topic_id}",
+            "reused": existed,
+        },
+        subject_sha=base_sha,
+        home=home,
+    )
+    return {
+        "ok": True,
+        "action": "init",
+        "dry_run": False,
+        "reused": existed,
+        "repo_root": str(resolution.workspace_root),
+        "research_dir": resolution.relative_dir,
+        "root_source": resolution.source,
+        "topic_id": topic_id,
+        "topic_path": f"{resolution.relative_dir}/{topic_id}",
+        "summary_path": summary_rel,
+        "created_files": created_files,
+        "index_updated": bool(index_res.get("updated", False)),
+        "event_id": event_id,
+        "warnings": [*warnings, *index_res.get("warnings", [])],
+    }
+
+
+def list_topics(
+    repo_path: str | Path,
+    *,
+    status: str = "",
+    tag: str = "",
+    run_id: str = "",
+    since: str = "",
+    limit: int | None = None,
+    cli_research_dir: str | None = None,
+    spec_policy: Any = None,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """List research topics in the repository with optional filters (read-only)."""
+    norm_status = str(status or "").strip().lower()
+    if norm_status and norm_status not in VALID_TOPIC_STATUSES:
+        raise ResearchError(
+            f"Invalid status filter {status!r}; expected one of: {', '.join(VALID_TOPIC_STATUSES)}"
+        )
+    norm_since = _validate_iso_date(since) if str(since or "").strip() else ""
+    norm_tag = str(tag or "").strip().lower()
+    norm_run = str(run_id or "").strip()
+
+    resolution = resolve_research_root(
+        repo_path,
+        cli_research_dir=cli_research_dir,
+        spec_policy=spec_policy,
+        home=home,
+        env=env,
+        strict_config=True,
+    )
+    topics, warnings = _scan_topics(resolution)
+    filtered: list[TopicRecord] = []
+    for topic in topics:
+        if norm_status and topic.status != norm_status:
+            continue
+        if norm_tag and norm_tag not in topic.tags:
+            continue
+        if norm_run and norm_run not in topic.run_ids:
+            continue
+        if norm_since and (not topic.date or topic.date < norm_since):
+            continue
+        filtered.append(topic)
+
+    total = len(filtered)
+    if limit is not None and limit >= 0:
+        filtered = filtered[:limit]
+
+    return {
+        "ok": True,
+        "action": "list",
+        "repo_root": str(resolution.workspace_root),
+        "research_dir": resolution.relative_dir,
+        "root_source": resolution.source,
+        "total": total,
+        "topics": [t.to_dict() for t in filtered],
+        "warnings": warnings,
+    }
+
+
+def show_topic(
+    repo_path: str | Path,
+    topic_ref: str,
+    *,
+    full: bool = False,
+    doc: str = "",
+    cli_research_dir: str | None = None,
+    spec_policy: Any = None,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Read a topic's metadata, ``SUMMARY.md``, document inventory, or a specific document."""
+    resolution = resolve_research_root(
+        repo_path,
+        cli_research_dir=cli_research_dir,
+        spec_policy=spec_policy,
+        home=home,
+        env=env,
+        strict_config=True,
+    )
+    topics, warnings = _scan_topics(resolution)
+    topic = _find_topic(topics, topic_ref)
+    research_parts = tuple(resolution.relative_dir.split("/"))
+    topic_parts = (*research_parts, topic.topic_id)
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "action": "show",
+        "repo_root": str(resolution.workspace_root),
+        "research_dir": resolution.relative_dir,
+        "root_source": resolution.source,
+        "topic": topic.to_dict(),
+        "warnings": [*warnings, *topic.warnings],
+    }
+
+    if doc and doc.strip():
+        doc_parts = _validate_topic_subpath(doc, allow_nested=True, forbid_summary=False)
+        try:
+            raw = read_regular_contained(resolution.workspace_root, (*topic_parts, *doc_parts))
+        except FileNotFoundError as exc:
+            raise ResearchNotFoundError(
+                f"Document {doc!r} not found in topic {topic.topic_id}"
+            ) from exc
+        doc_rel = "/".join(doc_parts)
+        result["doc"] = doc_rel
+        result["doc_path"] = f"{topic.relative_path}/{doc_rel}"
+        result["doc_content"] = raw.decode("utf-8", errors="replace")
+        return result
+
+    summary_markdown = ""
+    if topic.has_summary:
+        try:
+            summary_markdown = read_regular_contained(
+                resolution.workspace_root, (*topic_parts, SUMMARY_FILENAME),
+            ).decode("utf-8", errors="replace")
+        except FileNotFoundError:
+            summary_markdown = ""
+    result["summary_markdown"] = summary_markdown
+
+    if full:
+        docs_content: dict[str, str] = {}
+        for doc_rel in topic.documents:
+            if not doc_rel.lower().endswith((".md", ".markdown", ".txt")):
+                continue
+            try:
+                raw_doc = read_regular_contained(
+                    resolution.workspace_root, (*topic_parts, *doc_rel.split("/")),
+                )
+                docs_content[doc_rel] = raw_doc.decode("utf-8", errors="replace")
+            except (FileNotFoundError, ResearchPathError) as exc:
+                result["warnings"].append(f"Skipped document {doc_rel}: {exc}")
+        result["documents_content"] = docs_content
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Promotion engine (Coordinator-only)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _CandidateSource:
+    source: str
+    default_rel: str
+    data: bytes
+    sha256: str
+    origin: str  # artifact | note | worktree | external
+
+
+def _read_external_regular_nofollow(path: Path, *, max_bytes: int = MAX_RESEARCH_FILE_BYTES) -> bytes:
+    """Open an external regular file with ``O_NOFOLLOW | O_NONBLOCK`` and enforce size cap."""
+    raw_str = str(path)
+    if "\0" in raw_str:
+        raise ResearchPathError(f"Invalid NUL byte in source path: {raw_str!r}")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError as exc:
+        raise ResearchNotFoundError(f"Source file not found: {path}") from exc
+    except OSError as exc:
+        raise ResearchPathError(f"Refusing to open symlink or inaccessible file {path}: {exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ResearchPathError(f"Source path is not a regular file: {path}")
+        if info.st_size > max_bytes:
+            raise ResearchPathError(f"Source file exceeds {max_bytes} byte limit: {path}")
+        chunks: list[bytes] = []
+        total = 0
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            for chunk in iter(lambda: stream.read(65536), b""):
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ResearchPathError(f"Source file exceeded {max_bytes} byte limit: {path}")
+                chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _walk_dir_fd_nofollow(
+    root_fd: int,
+    base_display: Path,
+    *,
+    candidates: list[_CandidateSource],
+    total_bytes: list[int],
+    warnings: list[str],
+    origin: str = "external",
+    rel_prefix_start: tuple[str, ...] = (),
+    strip_research_dir: str = "",
+) -> None:
+    """Recursively collect regular files from an already-opened ``dir_fd`` without following symlinks."""
+
+    def _recurse(dir_fd: int, rel_parts: tuple[str, ...]) -> None:
+        try:
+            names = sorted(os.listdir(dir_fd))
+        except OSError as exc:
+            raise ResearchPathError(f"Cannot list source directory {base_display}: {exc}") from exc
+        for name in names:
+            if name.lower() in _IGNORED_SCRATCH_BASENAMES:
+                continue
+            rel_next = (*rel_parts, name)
+            rel_posix = "/".join(rel_next)
+            if _is_sensitive_source_path(rel_posix):
+                raise ResearchPathError(f"Refusing to promote sensitive source path: {rel_posix}")
+            try:
+                st = os.lstat(name, dir_fd=dir_fd)
+            except OSError as exc:
+                warnings.append(f"Skipped unreadable source entry {rel_posix}: {exc}")
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                raise ResearchPathError(f"Refusing to promote symbolic link inside source directory: {rel_posix}")
+            if stat.S_ISDIR(st.st_mode):
+                try:
+                    sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                except OSError as exc:
+                    raise ResearchPathError(f"Cannot traverse source subdirectory {rel_posix}: {exc}") from exc
+                try:
+                    _recurse(sub_fd, rel_next)
+                finally:
+                    os.close(sub_fd)
+            elif stat.S_ISREG(st.st_mode):
+                if len(candidates) >= MAX_PROMOTE_FILES:
+                    raise ResearchPathError(
+                        f"Promotion exceeds maximum file count ({MAX_PROMOTE_FILES})"
+                    )
+                try:
+                    file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+                except OSError as exc:
+                    raise ResearchPathError(f"Cannot open source file {rel_posix}: {exc}") from exc
+                try:
+                    info = os.fstat(file_fd)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ResearchPathError(f"Source entry is not a regular file: {rel_posix}")
+                    if info.st_size > MAX_RESEARCH_FILE_BYTES:
+                        raise ResearchPathError(f"Source file exceeds {MAX_RESEARCH_FILE_BYTES} bytes: {rel_posix}")
+                    if total_bytes[0] + info.st_size > MAX_PROMOTE_TOTAL_BYTES:
+                        raise ResearchPathError(
+                            f"Promotion exceeds maximum total size ({MAX_PROMOTE_TOTAL_BYTES} bytes)"
+                        )
+                    chunks: list[bytes] = []
+                    size = 0
+                    with os.fdopen(file_fd, "rb", closefd=False) as stream:
+                        for chunk in iter(lambda: stream.read(65536), b""):
+                            size += len(chunk)
+                            if size > MAX_RESEARCH_FILE_BYTES or total_bytes[0] + size > MAX_PROMOTE_TOTAL_BYTES:
+                                raise ResearchPathError(f"Source file exceeded size cap during read: {rel_posix}")
+                            chunks.append(chunk)
+                    data = b"".join(chunks)
+                    total_bytes[0] += size
+                    default_rel = (
+                        _strip_research_topic_prefix(rel_posix, strip_research_dir)
+                        if strip_research_dir
+                        else rel_posix
+                    )
+                    candidates.append(
+                        _CandidateSource(
+                            source=str(base_display.joinpath(*rel_next)),
+                            default_rel=default_rel,
+                            data=data,
+                            sha256=hashlib.sha256(data).hexdigest(),
+                            origin=origin,
+                        )
+                    )
+                finally:
+                    os.close(file_fd)
+
+    _recurse(root_fd, rel_prefix_start)
+
+
+def _walk_external_dir_nofollow(
+    base_dir: Path,
+    *,
+    candidates: list[_CandidateSource],
+    total_bytes: list[int],
+    warnings: list[str],
+) -> None:
+    """Open ``base_dir`` with ``O_DIRECTORY | O_NOFOLLOW`` and collect files safely."""
+    try:
+        root_fd = os.open(base_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError as exc:
+        raise ResearchNotFoundError(f"Source directory not found: {base_dir}") from exc
+    except OSError as exc:
+        raise ResearchPathError(f"Refusing to open symlink or non-directory {base_dir}: {exc}") from exc
+    try:
+        _walk_dir_fd_nofollow(
+            root_fd,
+            base_dir,
+            candidates=candidates,
+            total_bytes=total_bytes,
+            warnings=warnings,
+            origin="external",
+        )
+    finally:
+        os.close(root_fd)
+
+
+def _strip_research_topic_prefix(rel_posix: str, research_dir: str) -> str:
+    norm = rel_posix.replace("\\", "/").lstrip("/")
+    prefix = f"{research_dir}/"
+    if norm.startswith(prefix):
+        rest = norm[len(prefix) :]
+        parts = rest.split("/", 1)
+        if len(parts) == 2 and parts[1]:
+            return parts[1]
+        return rest
+    return norm
+
+
+def _decode_text_variants_for_privacy(name: str, data: bytes) -> list[str]:
+    """Decode text payloads (including UTF-16 BOM and text-ext files with NUL bytes) for privacy scanning."""
+    if not data:
+        return []
+    raw_text: str | None = None
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        raw_text = data.decode("utf-16", errors="replace")
+    elif data.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        raw_text = data.decode("utf-32", errors="replace")
+    elif Path(name).suffix.lower() in _TEXT_EXTS:
+        raw_text = data.decode("utf-8", errors="replace")
+    else:
+        sample = data[:8192]
+        if b"\x00" in sample:
+            return []
+        try:
+            codecs.getincrementaldecoder("utf-8")().decode(sample, final=False)
+        except UnicodeDecodeError:
+            return []
+        raw_text = data.decode("utf-8", errors="replace")
+    if "\x00" not in raw_text:
+        return [raw_text]
+    return [raw_text.replace("\x00", " "), raw_text.replace("\x00", "")]
+
+
+def _collect_run_notes(ledger: Any, run_id: str, task_id: str = "") -> list[dict[str, Any]]:
+    notes: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    query_all = getattr(ledger, "_all", None)
+    if callable(query_all):
+        try:
+            if task_id:
+                rows = query_all(
+                    "SELECT note_id, run_id, task_id, attempt_id, author, content, path, created_at "
+                    "FROM notes WHERE run_id = ? AND task_id = ? ORDER BY rowid",
+                    (run_id, task_id),
+                )
+            else:
+                rows = query_all(
+                    "SELECT note_id, run_id, task_id, attempt_id, author, content, path, created_at "
+                    "FROM notes WHERE run_id = ? ORDER BY rowid",
+                    (run_id,),
+                )
+            for row in rows:
+                rec = dict(row)
+                nid = str(rec.get("note_id") or "")
+                if nid:
+                    seen_ids.add(nid)
+                notes.append(rec)
+        except Exception:
+            pass
+    if not notes and hasattr(ledger, "list_events"):
+        try:
+            events = ledger.list_events(
+                run_id,
+                event_types=["note.added"],
+                task_id=(task_id or None),
+                limit=500,
+            )
+            for ev in events:
+                payload = ev.payload if isinstance(ev.payload, dict) else {}
+                nid = str(payload.get("note_id") or ev.event_id)
+                if nid in seen_ids:
+                    continue
+                seen_ids.add(nid)
+                content = str(payload.get("content") or payload.get("text") or "")
+                path_str = str(ev.payload_ref or payload.get("path") or "")
+                if not content and path_str:
+                    p = Path(path_str)
+                    try:
+                        content = _read_external_regular_nofollow(p, max_bytes=MAX_TEXT_READ_BYTES).decode(
+                            "utf-8", errors="replace",
+                        )
+                    except ResearchError:
+                        content = ""
+                if content:
+                    notes.append({
+                        "note_id": nid,
+                        "task_id": ev.task_id,
+                        "attempt_id": ev.attempt_id,
+                        "author": ev.actor,
+                        "content": content,
+                        "path": path_str,
+                        "created_at": ev.ts,
+                    })
+        except Exception:
+            pass
+    return notes
+
+
+def _collect_from_worktree(
+    worktree_path: Path,
+    *,
+    research_dir: str,
+    worktree_paths: Sequence[str],
+    include_ignored: bool,
+    base_sha: str,
+    candidates: list[_CandidateSource],
+    total_bytes: list[int],
+    warnings: list[str],
+) -> None:
+    raw_wt = worktree_path.expanduser()
+    if raw_wt.is_symlink():
+        raise ResearchPathError(f"Refusing to promote from symbolic link worktree: {worktree_path}")
+    if not raw_wt.exists():
+        raise ResearchNotFoundError(f"Worktree directory not found: {worktree_path}")
+    if not raw_wt.is_dir():
+        raise ResearchPathError(f"Worktree path is not a directory: {worktree_path}")
+    wt = raw_wt.resolve()
+
+    rel_targets: list[str] = []
+    if worktree_paths:
+        for raw_rel in worktree_paths:
+            parts = _validate_topic_subpath(raw_rel, allow_nested=True, forbid_summary=False)
+            rel_posix = "/".join(parts)
+            if _is_sensitive_source_path(rel_posix):
+                raise ResearchPathError(f"Refusing to promote sensitive worktree path: {rel_posix}")
+            try:
+                parent_fd = _open_dir_chain_nofollow(wt, parts[:-1])
+            except FileNotFoundError as exc:
+                raise ResearchNotFoundError(f"Worktree path not found: {rel_posix}") from exc
+            try:
+                try:
+                    st = os.lstat(parts[-1], dir_fd=parent_fd)
+                except FileNotFoundError as exc:
+                    raise ResearchNotFoundError(f"Worktree path not found: {rel_posix}") from exc
+                if stat.S_ISLNK(st.st_mode):
+                    raise ResearchPathError(f"Refusing to promote symlink from worktree: {rel_posix}")
+                if stat.S_ISDIR(st.st_mode):
+                    try:
+                        sub_fd = os.open(
+                            parts[-1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd,
+                        )
+                    except OSError as exc:
+                        raise ResearchPathError(f"Cannot open worktree subdirectory {rel_posix}: {exc}") from exc
+                    try:
+                        _walk_dir_fd_nofollow(
+                            sub_fd,
+                            wt,
+                            candidates=candidates,
+                            total_bytes=total_bytes,
+                            warnings=warnings,
+                            origin="worktree",
+                            rel_prefix_start=parts,
+                            strip_research_dir=research_dir,
+                        )
+                    finally:
+                        os.close(sub_fd)
+                elif stat.S_ISREG(st.st_mode):
+                    rel_targets.append(rel_posix)
+                else:
+                    raise ResearchPathError(f"Unsupported worktree entry type: {rel_posix}")
+            finally:
+                os.close(parent_fd)
+    else:
+        disc = discover_worktree_research(wt, research_dir=research_dir, base_sha=base_sha)
+        seen: set[str] = set()
+        buckets = ("committed_new", "dirty_tracked", "untracked", *(("ignored",) if include_ignored else ()))
+        for bucket in buckets:
+            for rel in disc.get(bucket, ()):
+                if Path(rel).name == INDEX_FILENAME:
+                    continue
+                if rel not in seen:
+                    seen.add(rel)
+                    rel_targets.append(rel)
+        if not rel_targets:
+            status_args = [
+                "--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
+            ]
+            if include_ignored:
+                status_args.append("--ignored")
+            res = _run_git(wt, *status_args)
+            if res.returncode == 0 and res.stdout:
+                for entry in res.stdout.split("\0"):
+                    if len(entry) < 4:
+                        continue
+                    code = entry[:2]
+                    rel = entry[3:].replace("\\", "/").lstrip("/")
+                    if rel.startswith(".hflow/"):
+                        continue
+                    if rel.endswith("/"):
+                        if code == "!!" and include_ignored:
+                            dir_parts = tuple(p for p in rel.strip("/").split("/") if p)
+                            if dir_parts and not _is_sensitive_source_path(rel):
+                                try:
+                                    for sub in _walk_contained_rel_files_nofollow(wt, dir_parts, skip_hidden=False):
+                                        full_sub = f"{'/'.join(dir_parts)}/{sub}"
+                                        if full_sub.lower().endswith(".md") and full_sub not in seen:
+                                            seen.add(full_sub)
+                                            rel_targets.append(full_sub)
+                                except ResearchPathError:
+                                    pass
+                        continue
+                    if not rel.lower().endswith(".md"):
+                        continue
+                    if rel not in seen:
+                        seen.add(rel)
+                        rel_targets.append(rel)
+
+    for rel in rel_targets:
+        if _is_sensitive_source_path(rel):
+            raise ResearchPathError(f"Refusing to promote sensitive worktree path: {rel}")
+        if len(candidates) >= MAX_PROMOTE_FILES:
+            raise ResearchPathError(f"Promotion exceeds maximum file count ({MAX_PROMOTE_FILES})")
+        parts = tuple(p for p in rel.replace("\\", "/").split("/") if p)
+        try:
+            data = read_regular_contained(wt, parts, max_bytes=MAX_RESEARCH_FILE_BYTES)
+        except FileNotFoundError:
+            warnings.append(f"Skipped missing worktree file: {rel}")
+            continue
+        if total_bytes[0] + len(data) > MAX_PROMOTE_TOTAL_BYTES:
+            raise ResearchPathError(f"Promotion exceeds maximum total size ({MAX_PROMOTE_TOTAL_BYTES} bytes)")
+        total_bytes[0] += len(data)
+        default_rel = _strip_research_topic_prefix(rel, research_dir)
+        candidates.append(
+            _CandidateSource(
+                source=str(wt.joinpath(*parts)),
+                default_rel=default_rel,
+                data=data,
+                sha256=hashlib.sha256(data).hexdigest(),
+                origin="worktree",
+            )
+        )
+
+
+def _route_destination_rel(default_rel: str, *, target_name: str, assets_subdir: bool) -> str:
+    if target_name:
+        parts = _validate_topic_subpath(target_name, allow_nested=True, forbid_summary=False)
+        cleaned = "/".join(parts)
+        if assets_subdir and len(parts) == 1 and Path(cleaned).suffix.lower() in _ASSETS_MEDIA_EXTS:
+            return f"assets/{cleaned}"
+        return cleaned
+    parts = _validate_topic_subpath(default_rel, allow_nested=True, forbid_summary=False)
+    cleaned = "/".join(parts)
+    if (
+        assets_subdir
+        and parts[0].lower() != "assets"
+        and Path(cleaned).suffix.lower() in _ASSETS_MEDIA_EXTS
+    ):
+        return f"assets/{parts[-1]}"
+    return cleaned
+
+
+def _next_renamed_rel(
+    workspace_root: Path,
+    topic_parts: tuple[str, ...],
+    dest_rel: str,
+    reserved: set[str],
+) -> str:
+    dest_path = Path(dest_rel)
+    parent_str = dest_path.parent.as_posix()
+    prefix = "" if parent_str in ("", ".") else f"{parent_str}/"
+    stem = dest_path.stem
+    suffix = dest_path.suffix
+    counter = 2
+    while True:
+        candidate = f"{prefix}{stem}-{counter}{suffix}"
+        cand_parts = (*topic_parts, *candidate.split("/"))
+        exists, _ = _lstat_contained_exists(workspace_root, cand_parts)
+        if candidate not in reserved and not exists:
+            return candidate
+        counter += 1
+
+
+def promote_research(
+    repo_path: str | Path,
+    *,
+    topic_ref: str,
+    create_topic: bool = False,
+    title: str = "",
+    date: str = "",
+    from_run: str = "",
+    artifact_id: str = "",
+    task_id: str = "",
+    kind: str = "",
+    include_notes: bool = False,
+    from_worktree: str | Path | None = None,
+    worktree_paths: Sequence[str] = (),
+    include_ignored: bool = False,
+    from_paths: Sequence[str | Path] = (),
+    target_name: str = "",
+    assets_subdir: bool = True,
+    on_conflict: str = "fail",
+    privacy_check: str = "",
+    dry_run: bool = False,
+    cli_research_dir: str | None = None,
+    spec_policy: Any = None,
+    ledger: Any = None,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Promote research files from a run, isolated worktree, or external paths into a project topic."""
+    if on_conflict not in ("fail", "overwrite", "rename"):
+        raise ResearchError(f"Invalid on_conflict mode {on_conflict!r}; expected fail, overwrite, or rename")
+
+    has_source = bool(from_run.strip() or from_worktree is not None or list(from_paths))
+    if not has_source:
+        raise ResearchError("At least one source is required (--from-run, --from-worktree, or --from)")
+
+    environ = os.environ if env is None else env
+    eff_home = _effective_home(home, environ)
+    resolution = resolve_research_root(
+        repo_path,
+        cli_research_dir=cli_research_dir,
+        spec_policy=spec_policy,
+        home=eff_home,
+        env=environ,
+        strict_config=True,
+    )
+    eff_privacy = (
+        privacy_check.strip().lower()
+        if isinstance(privacy_check, str) and privacy_check.strip()
+        else str(resolution.effective_policy.get("privacy_check") or DEFAULT_RESEARCH_PRIVACY_CHECK)
+    )
+    if eff_privacy not in RESEARCH_PRIVACY_MODES:
+        raise ResearchError(
+            f"Invalid privacy_check mode {eff_privacy!r}; expected one of: {', '.join(RESEARCH_PRIVACY_MODES)}"
+        )
+
+    topics, scan_warnings = _scan_topics(resolution)
+    warnings: list[str] = list(scan_warnings)
+
+    topic_created = False
+    existing_topic: TopicRecord | None = None
+    try:
+        existing_topic = _find_topic(topics, topic_ref)
+        topic_id = existing_topic.topic_id
+        topic_date = existing_topic.date
+        topic_slug = existing_topic.slug
+    except ResearchNotFoundError:
+        if not create_topic:
+            raise ResearchNotFoundError(
+                f"Research topic not found: {topic_ref!r} (pass --create to initialize it)"
+            )
+        ref_clean = str(topic_ref or "").strip()
+        date_match = _DATE_PREFIX_RE.fullmatch(ref_clean)
+        if date_match:
+            try:
+                prefix_date = _validate_iso_date(date_match.group(1))
+                topic_date = _validate_iso_date(date) if date.strip() else prefix_date
+                topic_slug = normalize_slug(date_match.group(2), allow_hash_fallback=bool(title))
+            except ResearchError:
+                topic_date = _validate_iso_date(date)
+                topic_slug = normalize_slug(ref_clean, allow_hash_fallback=bool(title))
+        else:
+            topic_date = _validate_iso_date(date)
+            topic_slug = normalize_slug(ref_clean, allow_hash_fallback=bool(title))
+        topic_id = f"{topic_date}-{topic_slug}"
+        topic_created = True
+
+    research_parts = tuple(resolution.relative_dir.split("/"))
+    topic_parts = (*research_parts, topic_id)
+    verify_contained_dir_nofollow(resolution.workspace_root, topic_parts)
+
+    candidates: list[_CandidateSource] = []
+    total_bytes = [0]
+    active_ledger = ledger
+
+    # Source 1: --from-run (read-only during Phase 0; RW only on final event write)
+    run_id_clean = from_run.strip()
+    if run_id_clean:
+        if active_ledger is None:
+            from . import ledger as ledger_mod
+
+            db_path = (eff_home / "ledger.db") if eff_home is not None else ledger_mod.default_ledger_path()
+            if not db_path.is_file():
+                raise ResearchNotFoundError(f"Ledger database not found for run {run_id_clean}: {db_path}")
+            active_ledger = ledger_mod.Ledger(db_path=db_path, read_only=True)
+        run_rec = active_ledger.get_run(run_id_clean)
+        if run_rec is None:
+            raise ResearchNotFoundError(f"Unknown run: {run_id_clean}")
+
+        manifests = active_ledger.list_manifests(run_id_clean, task_id=(task_id.strip() or None))
+        seen_uris: set[str] = set()
+        for manifest in manifests:
+            if artifact_id.strip() and manifest.manifest_id != artifact_id.strip():
+                continue
+            for entry in manifest.entries:
+                if kind.strip():
+                    if entry.kind != kind.strip():
+                        continue
+                elif not artifact_id.strip():
+                    if entry.kind not in RESEARCH_ARTIFACT_KINDS and (
+                        entry.kind.startswith(_NON_RESEARCH_UI_PREFIX) or entry.kind in _NON_RESEARCH_AUTO_KINDS
+                    ):
+                        continue
+                uri = str(entry.uri or "").strip()
+                if not uri or uri in seen_uris:
+                    continue
+                seen_uris.add(uri)
+                src_path = Path(uri)
+                if _is_sensitive_source_path(src_path.name):
+                    raise ResearchPathError(f"Refusing to promote sensitive artifact: {src_path.name}")
+                if len(candidates) >= MAX_PROMOTE_FILES:
+                    raise ResearchPathError(f"Promotion exceeds maximum file count ({MAX_PROMOTE_FILES})")
+                try:
+                    data = _read_external_regular_nofollow(src_path, max_bytes=MAX_RESEARCH_FILE_BYTES)
+                except ResearchNotFoundError:
+                    warnings.append(f"Skipped missing artifact file: {uri}")
+                    continue
+                if total_bytes[0] + len(data) > MAX_PROMOTE_TOTAL_BYTES:
+                    raise ResearchPathError(f"Promotion exceeds maximum total size ({MAX_PROMOTE_TOTAL_BYTES} bytes)")
+                total_bytes[0] += len(data)
+                candidates.append(
+                    _CandidateSource(
+                        source=uri,
+                        default_rel=src_path.name,
+                        data=data,
+                        sha256=hashlib.sha256(data).hexdigest(),
+                        origin="artifact",
+                    )
+                )
+
+        if include_notes:
+            for note in _collect_run_notes(active_ledger, run_id_clean, task_id=task_id.strip()):
+                content = str(note.get("content") or "").strip()
+                if not content:
+                    continue
+                if len(candidates) >= MAX_PROMOTE_FILES:
+                    raise ResearchPathError(f"Promotion exceeds maximum file count ({MAX_PROMOTE_FILES})")
+                nid = str(note.get("note_id") or "note")
+                ntask = str(note.get("task_id") or "").strip()
+                safe_name = f"note-{ntask}-{nid}.md" if ntask else f"{nid}.md"
+                safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", safe_name)
+                data = (content + "\n").encode("utf-8")
+                if total_bytes[0] + len(data) > MAX_PROMOTE_TOTAL_BYTES:
+                    raise ResearchPathError(f"Promotion exceeds maximum total size ({MAX_PROMOTE_TOTAL_BYTES} bytes)")
+                total_bytes[0] += len(data)
+                candidates.append(
+                    _CandidateSource(
+                        source=str(note.get("path") or f"note:{nid}"),
+                        default_rel=safe_name,
+                        data=data,
+                        sha256=hashlib.sha256(data).hexdigest(),
+                        origin="note",
+                    )
+                )
+
+        # Surviving local attempt worktrees (only when neither --artifact nor --kind restricts selection)
+        if not artifact_id.strip() and not kind.strip():
+            run_base_sha = str(run_rec.get("base_sha") or "")
+            seen_wts: set[Path] = {resolution.workspace_root}
+            try:
+                attempts = active_ledger.list_attempts(run_id_clean, task_id=(task_id.strip() or None))
+            except Exception:
+                attempts = []
+            for attempt in attempts:
+                if str(attempt.get("host") or "local") not in ("", "local"):
+                    continue
+                wt_str = str(attempt.get("work_dir") or "").strip()
+                if not wt_str:
+                    continue
+                wt_path = Path(wt_str).expanduser()
+                if wt_path.is_symlink() or not wt_path.is_dir():
+                    continue
+                wt_resolved = wt_path.resolve()
+                if wt_resolved in seen_wts:
+                    continue
+                seen_wts.add(wt_resolved)
+                try:
+                    disc = discover_worktree_research(
+                        wt_resolved, research_dir=resolution.relative_dir, base_sha=run_base_sha,
+                    )
+                except ResearchError as exc:
+                    warnings.append(f"Skipped attempt worktree {wt_resolved.name}: {exc}")
+                    continue
+                wt_files = list(dict.fromkeys([
+                    *disc["committed_new"],
+                    *disc["dirty_tracked"],
+                    *disc["untracked"],
+                    *(disc["ignored"] if include_ignored else ()),
+                ]))
+                for rel in wt_files:
+                    if Path(rel).name == INDEX_FILENAME:
+                        continue
+                    if _is_sensitive_source_path(rel):
+                        raise ResearchPathError(f"Refusing to promote sensitive worktree file: {rel}")
+                    if len(candidates) >= MAX_PROMOTE_FILES:
+                        raise ResearchPathError(f"Promotion exceeds maximum file count ({MAX_PROMOTE_FILES})")
+                    try:
+                        data = read_regular_contained(
+                            wt_resolved,
+                            tuple(p for p in rel.split("/") if p),
+                            max_bytes=MAX_RESEARCH_FILE_BYTES,
+                        )
+                    except (FileNotFoundError, ResearchPathError) as exc:
+                        warnings.append(f"Skipped attempt worktree file {rel}: {exc}")
+                        continue
+                    if total_bytes[0] + len(data) > MAX_PROMOTE_TOTAL_BYTES:
+                        raise ResearchPathError(f"Promotion exceeds maximum total size ({MAX_PROMOTE_TOTAL_BYTES} bytes)")
+                    total_bytes[0] += len(data)
+                    candidates.append(
+                        _CandidateSource(
+                            source=str(wt_resolved / rel),
+                            default_rel=_strip_research_topic_prefix(rel, resolution.relative_dir),
+                            data=data,
+                            sha256=hashlib.sha256(data).hexdigest(),
+                            origin="worktree",
+                        )
+                    )
+
+    # Source 2: --from-worktree
+    if from_worktree is not None:
+        _collect_from_worktree(
+            Path(from_worktree),
+            research_dir=resolution.relative_dir,
+            worktree_paths=worktree_paths,
+            include_ignored=include_ignored,
+            base_sha="",
+            candidates=candidates,
+            total_bytes=total_bytes,
+            warnings=warnings,
+        )
+
+    # Source 3: --from <file|dir>
+    for raw_src in from_paths:
+        src = Path(raw_src).expanduser()
+        if "\0" in str(src):
+            raise ResearchPathError(f"Invalid NUL byte in source path: {raw_src!r}")
+        try:
+            st = os.lstat(src)
+        except FileNotFoundError as exc:
+            raise ResearchNotFoundError(f"Source path not found: {raw_src}") from exc
+        except OSError as exc:
+            raise ResearchPathError(f"Cannot stat source path {raw_src}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise ResearchPathError(f"Refusing to promote symbolic link: {raw_src}")
+        if stat.S_ISDIR(st.st_mode):
+            if _is_sensitive_source_path(src.name):
+                raise ResearchPathError(f"Refusing to promote sensitive directory: {src.name}")
+            _walk_external_dir_nofollow(src, candidates=candidates, total_bytes=total_bytes, warnings=warnings)
+        elif stat.S_ISREG(st.st_mode):
+            if _is_sensitive_source_path(src.name):
+                raise ResearchPathError(f"Refusing to promote sensitive file: {src.name}")
+            if len(candidates) >= MAX_PROMOTE_FILES:
+                raise ResearchPathError(f"Promotion exceeds maximum file count ({MAX_PROMOTE_FILES})")
+            data = _read_external_regular_nofollow(src, max_bytes=MAX_RESEARCH_FILE_BYTES)
+            if total_bytes[0] + len(data) > MAX_PROMOTE_TOTAL_BYTES:
+                raise ResearchPathError(f"Promotion exceeds maximum total size ({MAX_PROMOTE_TOTAL_BYTES} bytes)")
+            total_bytes[0] += len(data)
+            candidates.append(
+                _CandidateSource(
+                    source=str(src),
+                    default_rel=src.name,
+                    data=data,
+                    sha256=hashlib.sha256(data).hexdigest(),
+                    origin="external",
+                )
+            )
+        else:
+            raise ResearchPathError(f"Unsupported source file type: {raw_src}")
+
+    if target_name.strip() and len(candidates) > 1:
+        raise ResearchError("--as / target_name can only be used when promoting a single file")
+
+    if not candidates:
+        return {
+            "ok": True,
+            "action": "promote",
+            "dry_run": dry_run,
+            "repo_root": str(resolution.workspace_root),
+            "research_dir": resolution.relative_dir,
+            "root_source": resolution.source,
+            "topic_id": topic_id,
+            "topic_path": f"{resolution.relative_dir}/{topic_id}",
+            "topic_created": False,
+            "privacy_check": eff_privacy,
+            "items": [],
+            "index_updated": False,
+            "event_id": "",
+            "warnings": [*warnings, "No matching research files found to promote."],
+        }
+
+    # Phase 1: Privacy check across all candidates BEFORE any filesystem mutation
+    privacy_failures: list[dict[str, Any]] = []
+    item_violations: list[list[str]] = []
+    selftest_mod = None
+    if eff_privacy in ("block", "warn"):
+        from . import selftest as selftest_mod
+
+    for cand in candidates:
+        violations: list[str] = []
+        if selftest_mod is not None:
+            seen_v: set[str] = set()
+            for decoded_text in _decode_text_variants_for_privacy(cand.default_rel, cand.data):
+                for item in selftest_mod.assert_privacy_clean(
+                    decoded_text, strict=True, allow_test_placeholders=False,
+                ):
+                    if item not in seen_v:
+                        seen_v.add(item)
+                        violations.append(item)
+        item_violations.append(violations)
+        if violations:
+            if eff_privacy == "block":
+                privacy_failures.append({"source": cand.source, "violations": violations})
+            else:
+                warnings.append(
+                    f"Privacy warning in {cand.default_rel}: {', '.join(violations[:5])}"
+                )
+
+    if privacy_failures:
+        detail = "; ".join(
+            f"{entry['source']} ({', '.join(entry['violations'][:3])})"
+            for entry in privacy_failures[:5]
+        )
+        raise ResearchPrivacyError(
+            f"Privacy check blocked promotion of {len(privacy_failures)} file(s): {detail}",
+            violations=privacy_failures,
+        )
+
+    # Phase 2: Destination planning, SHA-256 idempotency, and conflict validation (atomic before writes)
+    planned_writes: list[tuple[str, _CandidateSource, str, list[str]]] = []
+    reserved_dests: dict[str, str] = {}
+
+    for cand, violations in zip(candidates, item_violations):
+        dest_rel = _route_destination_rel(
+            cand.default_rel, target_name=target_name.strip(), assets_subdir=assets_subdir,
+        )
+        dest_parts = (*topic_parts, *dest_rel.split("/"))
+        dest_repo_rel = f"{resolution.relative_dir}/{topic_id}/{dest_rel}"
+
+        existing_sha: str | None = None
+        if dest_rel in reserved_dests:
+            existing_sha = reserved_dests[dest_rel]
+        else:
+            try:
+                existing_bytes = read_regular_contained(
+                    resolution.workspace_root, dest_parts, max_bytes=MAX_RESEARCH_FILE_BYTES,
+                )
+                existing_sha = hashlib.sha256(existing_bytes).hexdigest()
+            except FileNotFoundError:
+                existing_sha = None
+
+        if existing_sha is not None:
+            if existing_sha == cand.sha256:
+                status = "unchanged"
+            elif on_conflict == "fail":
+                raise ResearchConflictError(
+                    f"Destination file already exists with different content: {dest_repo_rel} "
+                    "(use --overwrite or --rename-on-conflict)"
+                )
+            elif on_conflict == "overwrite":
+                status = "would_overwrite" if dry_run else "overwritten"
+            else:
+                dest_rel = _next_renamed_rel(
+                    resolution.workspace_root, topic_parts, dest_rel, set(reserved_dests.keys()),
+                )
+                status = "would_create" if dry_run else "renamed"
+        else:
+            status = "would_create" if dry_run else "created"
+
+        reserved_dests[dest_rel] = cand.sha256
+        planned_writes.append((dest_rel, cand, status, violations))
+
+    items_out = [
+        {
+            "source": cand.source,
+            "origin": cand.origin,
+            "dest": f"{resolution.relative_dir}/{topic_id}/{dest_rel}",
+            "sha256": cand.sha256,
+            "size_bytes": len(cand.data),
+            "status": status,
+            "privacy_violations": violations,
+        }
+        for dest_rel, cand, status, violations in planned_writes
+    ]
+
+    if dry_run:
+        any_mutation = topic_created or any(status != "unchanged" for _, _, status, _ in planned_writes)
+        return {
+            "ok": True,
+            "action": "promote",
+            "dry_run": True,
+            "repo_root": str(resolution.workspace_root),
+            "research_dir": resolution.relative_dir,
+            "root_source": resolution.source,
+            "topic_id": topic_id,
+            "topic_path": f"{resolution.relative_dir}/{topic_id}",
+            "topic_created": topic_created,
+            "privacy_check": eff_privacy,
+            "items": items_out,
+            "index_updated": any_mutation,
+            "event_id": "",
+            "warnings": warnings,
+        }
+
+    # Phase 3: Commit writes atomically
+    mkdir_contained_nofollow(resolution.workspace_root, topic_parts)
+    if topic_created and run_id_clean:
+        _emit_research_event(
+            active_ledger,
+            run_id_clean,
+            "research.initialized",
+            {
+                "topic_id": topic_id,
+                "research_dir": resolution.relative_dir,
+                "topic_path": f"{resolution.relative_dir}/{topic_id}",
+                "reused": False,
+            },
+            subject_sha=_git_head_sha(resolution.workspace_root),
+            home=eff_home,
+        )
+
+    wrote_any = False
+    for dest_rel, cand, status, _ in planned_writes:
+        if status == "unchanged":
+            continue
+        atomic_write_contained(
+            resolution.workspace_root,
+            (*topic_parts, *dest_rel.split("/")),
+            cand.data,
+        )
+        wrote_any = True
+
+    # Refresh SUMMARY.md frontmatter idempotently (no updated_at churn when nothing changed)
+    summary_parts = (*topic_parts, SUMMARY_FILENAME)
+    try:
+        raw_summary = read_regular_contained(resolution.workspace_root, summary_parts).decode("utf-8", errors="replace")
+        fm, body = parse_frontmatter(raw_summary)
+        has_sum = True
+    except FileNotFoundError:
+        raw_summary, fm, body, has_sum = "", {}, "", False
+
+    if has_sum or topic_created:
+        current_docs = _list_topic_documents_nofollow(resolution.workspace_root, topic_parts, warnings)
+        prior_runs = _dedup_str_list(fm.get("run_ids"))
+        prior_docs = _dedup_str_list(fm.get("documents"))
+        merged_runs = _dedup_str_list([*prior_runs, *([run_id_clean] if run_id_clean else [])])
+        topic_title_str = _clean_single_line(
+            title
+            or _scalar_str(fm.get("title"))
+            or (existing_topic.title if existing_topic else topic_slug.replace("-", " ").title()),
+            max_len=160,
+        )
+        updated_fm = dict(fm)
+        updated_fm.setdefault("schema_version", 1)
+        updated_fm["topic_id"] = topic_id
+        updated_fm.setdefault("title", topic_title_str)
+        updated_fm.setdefault("date", topic_date)
+        updated_fm.setdefault("status", existing_topic.status if existing_topic else "active")
+        updated_fm.setdefault("summary", _scalar_str(fm.get("summary")))
+        if merged_runs:
+            updated_fm["run_ids"] = merged_runs
+        if topic_created and not updated_fm.get("base_sha"):
+            head_sha = _git_head_sha(resolution.workspace_root)
+            if head_sha:
+                updated_fm["base_sha"] = head_sha
+        updated_fm["documents"] = current_docs
+        meta_changed = (
+            wrote_any
+            or topic_created
+            or merged_runs != prior_runs
+            or current_docs != prior_docs
+        )
+        if meta_changed:
+            updated_fm["updated_at"] = utc_now_iso()
+        summary_body = body.lstrip("\n") if body.strip() else (
+            f"# {topic_title_str}\n\n"
+            "<!-- Summarize key findings, decisions, and references here. -->\n"
+        )
+        new_summary = render_frontmatter(updated_fm) + "\n" + summary_body
+        if not new_summary.endswith("\n"):
+            new_summary += "\n"
+        if meta_changed or not has_sum:
+            atomic_write_contained(resolution.workspace_root, summary_parts, new_summary)
+
+    index_res = sync_index(
+        resolution.workspace_root,
+        dry_run=False,
+        cli_research_dir=resolution.relative_dir,
+        spec_policy=spec_policy,
+        home=eff_home,
+        env=environ,
+    )
+
+    event_ids: list[str] = []
+    if run_id_clean:
+        # Chunk promotion events so ledger's 16 KiB payload cap never truncates sha256s/source_uris
+        for start in range(0, len(items_out), _PROMOTE_EVENT_CHUNK_SIZE):
+            chunk = items_out[start : start + _PROMOTE_EVENT_CHUNK_SIZE]
+            eid = _emit_research_event(
+                active_ledger,
+                run_id_clean,
+                "research.promoted",
+                {
+                    "topic_id": topic_id,
+                    "research_dir": resolution.relative_dir,
+                    "topic_path": f"{resolution.relative_dir}/{topic_id}",
+                    "promoted_files": [item["dest"] for item in chunk],
+                    "source_uris": [item["source"] for item in chunk],
+                    "sha256s": [item["sha256"] for item in chunk],
+                },
+                home=eff_home,
+            )
+            if eid:
+                event_ids.append(eid)
+
+    return {
+        "ok": True,
+        "action": "promote",
+        "dry_run": False,
+        "repo_root": str(resolution.workspace_root),
+        "research_dir": resolution.relative_dir,
+        "root_source": resolution.source,
+        "topic_id": topic_id,
+        "topic_path": f"{resolution.relative_dir}/{topic_id}",
+        "topic_created": topic_created,
+        "privacy_check": eff_privacy,
+        "items": items_out,
+        "index_updated": bool(index_res.get("updated", False)),
+        "event_id": event_ids[0] if event_ids else "",
+        "event_ids": event_ids,
+        "warnings": [*warnings, *index_res.get("warnings", [])],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Worker prompt directive & bounded INDEX.md continuity context builders
+# ---------------------------------------------------------------------------
+
+
+def _resolve_runner_cli(runner: str) -> str:
+    raw = (runner or "").strip()
+    if not raw:
+        return ""
+    base = raw.partition(":")[0].strip().lower()
+    if base == "mock":
+        return "mock"
+    slot = canonical_slot(base)
+    rule = DEFAULT_SLOT_RULES.get(slot)
+    if rule is not None:
+        return rule.cli
+    if base.startswith("cursor") or base in ("opus", "sonnet", "glm", "glm-5.2"):
+        return "cursor-agent"
+    for prefix in ("agy", "codex", "claude", "grok", "omp"):
+        if base == prefix or base.startswith(f"{prefix}-"):
+            return prefix
+    return base
+
+
+def _is_qa_fix_role(role: str | None) -> bool:
+    return str(role or "").strip().lower() in ("qa_fix", "qa-fix")
+
+
+def _allowed_paths_cover_research_dir(allowed_paths: Sequence[str], research_dir: str) -> bool:
+    cleaned: list[str] = []
+    for raw in allowed_paths:
+        text = str(raw or "").strip().replace("\\", "/")
+        if not text:
+            continue
+        parts = [p for p in text.split("/") if p and p != "."]
+        if not parts:
+            return True  # "." or "./" covers the entire repo
+        cleaned.append("/".join(parts))
+    if not cleaned:
+        return True
+    target = research_dir.strip("/")
+    try:
+        from . import memory as memory_mod
+
+        return memory_mod.paths_overlap(cleaned, [target, f"{target}/**"])
+    except Exception:
+        for pattern in cleaned:
+            if pattern in ("*", "**") or pattern == target or pattern.startswith(f"{target}/") or target.startswith(f"{pattern}/"):
+                return True
+        return False
+
+
+def build_worker_research_persistence_directive(
+    *,
+    research_dir: str = DEFAULT_RESEARCH_DIR,
+    runner: str = "",
+    role: str = "worker",
+    readonly: bool = False,
+    allowed_paths: Sequence[str] = (),
+    topic_dir: str = "",
+    is_v1: bool = False,
+) -> str:
+    """Build mandatory role- and scope-aware research persistence instructions for workers.
+
+    Returns ``""`` for ``mock`` runners so mock tests stay untouched.
+    """
+    if _resolve_runner_cli(runner) == "mock":
+        return ""
+    norm_dir = normalize_research_root_dir(research_dir) or DEFAULT_RESEARCH_DIR
+
+    if _is_qa_fix_role(role):
+        return (
+            f"{WORKER_RESEARCH_PERSISTENCE_HEADER}\n"
+            "- 禁止将排查结论、报告或计划写入 `.claude/`、`~/.claude/plans/`、宿主 `brain/scratch` 或 `/tmp` 等私有/临时目录。\n"
+            "- 本次为定点修复，仅修改缺陷相关文件，简短结论通过 `hflow note add` 或最终回复反馈主控。"
+        )
+
+    if readonly:
+        return (
+            f"{WORKER_RESEARCH_PERSISTENCE_HEADER}\n"
+            "- 当前为只读角色，严格保持仓库文件只读不动（Keep all repository files unchanged）。\n"
+            "- 禁止将最终调研/审计结论仅存放在 `.claude/`、`~/.claude/plans/`、宿主 `brain/scratch`、`.gemini/`、`.codex/` 或 `/tmp`（`$TMPDIR`）等私有临时目录。\n"
+            "- 所有发现、证据与建议统一输出在结构化 verdict 的 `summary`/`defects`（或 `hflow note add`）中，由外层主控沉淀至项目内 "
+            f"`{norm_dir}/`。"
+        )
+
+    if _allowed_paths_cover_research_dir(allowed_paths, norm_dir):
+        safe_topic_dir = _clean_single_line(topic_dir, max_len=200).replace("`", "")
+        dest_hint = safe_topic_dir or f"{norm_dir}/<YYYY-MM-DD>-<slug>/"
+        return (
+            f"{WORKER_RESEARCH_PERSISTENCE_HEADER}\n"
+            "- 严禁将最终研究报告、架构设计、RFC 或调研结论沉淀在 `.claude/`、`~/.claude/plans/`、宿主 `brain/scratch`、`.gemini/`、`.codex/`、`/tmp`（`$TMPDIR`）或仅留在 `$HFLOW_HOME/runs/<id>/artifacts`。\n"
+            f"- 最终 Markdown 研究文档直接写入项目仓库内的 `{dest_hint}`，文中一律使用隐私干净的仓库相对路径（禁止个人家目录路径、内网地址或凭据）。\n"
+            "- `hflow note add` 仅用于简短交接摘要（下游仅可见最近 2 条且截断至 280 字符），不要替代完整研究文档。"
+        )
+
+    if is_v1:
+        escalation = "若产生超出当前改动范围的深度调研结论，请精炼写入最终回复交由外层主控通过 `hflow research promote` 沉淀。"
+    else:
+        escalation = (
+            "若产生超出当前改动范围的深度调研报告，请暂存于工作区并通过 `hflow artifact add --file <path> --kind research` 发布，"
+            "同时在 `hflow note add` 留下路径指引，由外层主控通过 `hflow research promote` 沉淀。"
+        )
+    return (
+        f"{WORKER_RESEARCH_PERSISTENCE_HEADER}\n"
+        f"- 严禁将调研报告或计划写入 `.claude/`、`~/.claude/plans/`、宿主 `brain/scratch` 或 `/tmp`（`$TMPDIR`）；"
+        f"同时严格遵守 `allowed_paths`，不要越界直接写入 `{norm_dir}/`。\n"
+        f"- {escalation}"
+    )
+
+
+def _sanitize_context_field(text: str, *, max_len: int) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or ""))
+    cleaned = cleaned.replace("```", "").replace("`", "'").replace("[", "(").replace("]", ")")
+    collapsed = " ".join(cleaned.split()).strip()
+    if len(collapsed) > max_len:
+        return collapsed[: max_len - 1].rstrip() + "…"
+    return collapsed
+
+
+def format_briefing_research_context(
+    repo_path: str | Path,
+    *,
+    research_dir: str | None = None,
+    max_topics: int | None = None,
+    max_chars: int | None = None,
+    role: str = "worker",
+    runner: str = "",
+    spec_policy: Any = None,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Format a bounded, sanitized read-only summary of existing research topics for briefings.
+
+    Returns ``""`` when disabled via ``HFLOW_RESEARCH_CONTEXT=0`` or policy, for
+    ``qa_fix`` / ``mock`` workers, or when 0 eligible topics exist.
+    """
+    if _is_qa_fix_role(role) or _resolve_runner_cli(runner) == "mock":
+        return ""
+    environ = os.environ if env is None else env
+    env_flag = _coerce_bool_env(environ.get(ENV_HFLOW_RESEARCH_CONTEXT))
+    if env_flag is False:
+        return ""
+
+    try:
+        resolution = resolve_research_root(
+            repo_path,
+            cli_research_dir=research_dir,
+            spec_policy=spec_policy,
+            home=home,
+            env=environ,
+            strict_config=False,
+        )
+    except ResearchError:
+        return ""
+
+    eff_inject = True if env_flag is True else bool(resolution.effective_policy.get("inject_context", True))
+    if not eff_inject:
+        return ""
+
+    eff_max_topics = (
+        _clamp_int(max_topics, 0, 50, DEFAULT_RESEARCH_MAX_CONTEXT_TOPICS)
+        if max_topics is not None
+        else _clamp_int(
+            resolution.effective_policy.get("max_context_topics"),
+            0, 50, DEFAULT_RESEARCH_MAX_CONTEXT_TOPICS,
+        )
+    )
+    eff_max_chars = (
+        _clamp_int(max_chars, 0, 8000, DEFAULT_RESEARCH_MAX_CONTEXT_CHARS)
+        if max_chars is not None
+        else _clamp_int(
+            resolution.effective_policy.get("max_context_chars"),
+            0, 8000, DEFAULT_RESEARCH_MAX_CONTEXT_CHARS,
+        )
+    )
+    if eff_max_topics <= 0 or eff_max_chars <= 0:
+        return ""
+
+    try:
+        topics, _ = _scan_topics(resolution)
+    except ResearchError:
+        return ""
+
+    active = [t for t in topics if t.status == "active"]
+    completed = [t for t in topics if t.status == "completed"]
+    ordered = [*active, *completed][:eff_max_topics]
+    if not ordered:
+        return ""
+
+    header_lines = [
+        RESEARCH_CONTEXT_HEADER,
+        f"目录: `{resolution.relative_dir}/`（只读历史研究索引；如需详情请运行 `hflow research show <topic_id>` 或直接读取对应文件；请以当前代码库现状为准。）",
+    ]
+    base_text = "\n".join(header_lines)
+    if len(base_text) >= eff_max_chars:
+        return ""
+
+    lines = list(header_lines)
+    current_len = len(base_text)
+    added_topics = 0
+    for topic in ordered:
+        tid = _sanitize_context_field(topic.topic_id, max_len=96)
+        tdate = _sanitize_context_field(topic.date or "undated", max_len=16)
+        tstatus = _sanitize_context_field(topic.status, max_len=16)
+        ttitle = _sanitize_context_field(topic.title, max_len=100)
+        tsummary = _sanitize_context_field(topic.summary, max_len=140)
+        doc_count = len(topic.documents)
+        entry = f"- {tdate} `{tid}` ({tstatus}, {doc_count} docs): {ttitle}"
+        if tsummary:
+            entry = f"{entry} — {tsummary}"
+        needed = 1 + len(entry)
+        if current_len + needed > eff_max_chars:
+            remaining = eff_max_chars - current_len - 1
+            if remaining >= 32:
+                lines.append(entry[: remaining - 1].rstrip() + "…")
+                added_topics += 1
+            break
+        lines.append(entry)
+        current_len += needed
+        added_topics += 1
+
+    if added_topics == 0:
+        return ""
+    return "\n".join(lines)[:eff_max_chars]
+
+
+# ---------------------------------------------------------------------------
+# Lifecycle discovery, audit, and pre-teardown salvage helpers
+# ---------------------------------------------------------------------------
+
+
+def discover_worktree_research(
+    worktree_path: str | Path,
+    *,
+    research_dir: str = "",
+    base_sha: str = "",
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Return committed_new, dirty_tracked, untracked, and ignored files under ``<research_dir>``."""
+    raw_wt = Path(worktree_path).expanduser()
+    if raw_wt.is_symlink():
+        raise ResearchPathError(f"Worktree path must not be a symbolic link: {worktree_path}")
+    wt = raw_wt.resolve()
+
+    if research_dir and research_dir.strip():
+        rel_dir = validate_relative_research_dir(research_dir)
+    else:
+        try:
+            rel_dir = resolve_research_root(wt, home=home, env=env, strict_config=False).relative_dir
+        except ResearchError:
+            rel_dir = DEFAULT_RESEARCH_DIR
+
+    empty: dict[str, Any] = {
+        "worktree_path": str(wt),
+        "research_dir": rel_dir,
+        "base_sha": base_sha,
+        "exists": wt.is_dir(),
+        "committed_new": [],
+        "dirty_tracked": [],
+        "untracked": [],
+        "ignored": [],
+        "all_files": [],
+        "has_research": False,
+        "has_uncommitted_research": False,
+    }
+    if not wt.is_dir():
+        return empty
+
+    rel_dir_parts = tuple(rel_dir.split("/"))
+    verify_contained_dir_nofollow(wt, rel_dir_parts)
+    prefix = f"{rel_dir}/"
+
+    committed_new: list[str] = []
+    dirty_tracked: list[str] = []
+    untracked: list[str] = []
+    ignored: list[str] = []
+
+    status_res = _run_git(
+        wt,
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--ignored=matching",
+        "--",
+        rel_dir,
+    )
+    if status_res.returncode == 0:
+        for entry in status_res.stdout.split("\0"):
+            if len(entry) < 4:
+                continue
+            code = entry[:2]
+            rel = entry[3:].replace("\\", "/").lstrip("/")
+            if rel.endswith("/"):
+                stripped = rel.rstrip("/")
+                if code == "!!" and (stripped == rel_dir or stripped.startswith(prefix)):
+                    dir_parts = tuple(p for p in stripped.split("/") if p)
+                    try:
+                        for sub in _walk_contained_rel_files_nofollow(wt, dir_parts, skip_hidden=False):
+                            ignored.append(f"{stripped}/{sub}")
+                    except ResearchPathError:
+                        pass
+                continue
+            if not (rel == rel_dir or rel.startswith(prefix)):
+                continue
+            if code == "!!":
+                ignored.append(rel)
+            elif code == "??":
+                untracked.append(rel)
+            else:
+                dirty_tracked.append(rel)
+    else:
+        for sub in _walk_contained_rel_files_nofollow(wt, rel_dir_parts, skip_hidden=True):
+            untracked.append(f"{rel_dir}/{sub}")
+
+    clean_base = base_sha.strip()
+    if clean_base and not clean_base.startswith("-"):
+        diff_res = _run_git(
+            wt,
+            "diff",
+            "--name-only",
+            "-z",
+            "--diff-filter=ACMR",
+            f"{clean_base}..HEAD",
+            "--",
+            rel_dir,
+        )
+        if diff_res.returncode == 0 and diff_res.stdout:
+            for item in diff_res.stdout.split("\0"):
+                rel = item.strip().replace("\\", "/").lstrip("/")
+                if rel and rel.startswith(prefix):
+                    committed_new.append(rel)
+
+    committed_new = sorted(set(committed_new))
+    dirty_tracked = sorted(set(dirty_tracked))
+    untracked = sorted(set(untracked))
+    ignored = sorted(set(ignored))
+    all_files = sorted(set(committed_new) | set(dirty_tracked) | set(untracked) | set(ignored))
+
+    return {
+        "worktree_path": str(wt),
+        "research_dir": rel_dir,
+        "base_sha": base_sha,
+        "exists": True,
+        "committed_new": committed_new,
+        "dirty_tracked": dirty_tracked,
+        "untracked": untracked,
+        "ignored": ignored,
+        "all_files": all_files,
+        "has_research": bool(all_files),
+        "has_uncommitted_research": bool(dirty_tracked or untracked or ignored),
+    }
+
+
+def audit_run_research(
+    repo_path: str | Path,
+    *,
+    ledger: Any = None,
+    run_id: str = "",
+    work_dir: str | Path | None = None,
+    research_dir: str | None = None,
+    spec_policy: Any = None,
+    base_sha: str = "",
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Summarize committed, dirty, unpromoted artifact, secondary-worktree research files & INDEX staleness."""
+    primary_root = Path(work_dir).expanduser().resolve() if work_dir is not None else Path(repo_path).expanduser().resolve()
+    resolution = resolve_research_root(
+        primary_root,
+        cli_research_dir=research_dir,
+        spec_policy=spec_policy,
+        home=home,
+        env=env,
+        strict_config=False,
+    )
+
+    eff_base_sha = base_sha.strip()
+    active_ledger = ledger
+    if not eff_base_sha and active_ledger is not None and run_id:
+        try:
+            run_rec = active_ledger.get_run(run_id)
+            if isinstance(run_rec, dict):
+                eff_base_sha = str(run_rec.get("base_sha") or "")
+        except Exception:
+            pass
+
+    primary = discover_worktree_research(
+        resolution.workspace_root,
+        research_dir=resolution.relative_dir,
+        base_sha=eff_base_sha,
+        home=home,
+        env=env,
+    )
+
+    index_stale = False
+    try:
+        topics, _ = _scan_topics(resolution)
+        idx_exists, _ = _lstat_contained_exists(
+            resolution.workspace_root, (*tuple(resolution.relative_dir.split("/")), INDEX_FILENAME),
+        )
+        if topics or idx_exists:
+            idx_check = sync_index(
+                resolution.workspace_root,
+                check_only=True,
+                cli_research_dir=resolution.relative_dir,
+                spec_policy=spec_policy,
+                home=home,
+                env=env,
+            )
+            index_stale = bool(idx_check.get("stale", False))
+    except ResearchError:
+        index_stale = False
+
+    promoted_sha256s: set[str] = set()
+    promoted_uris: set[str] = set()
+    unpromoted_artifacts: list[dict[str, Any]] = []
+    secondary_worktrees: list[dict[str, Any]] = []
+
+    if active_ledger is not None and run_id:
+        try:
+            for ev in active_ledger.list_events(run_id, event_types=["research.promoted"], limit=500):
+                payload = ev.payload if isinstance(ev.payload, dict) else {}
+                for sha in payload.get("sha256s") or ():
+                    if isinstance(sha, str) and sha:
+                        promoted_sha256s.add(sha)
+                for uri in payload.get("source_uris") or ():
+                    if isinstance(uri, str) and uri:
+                        promoted_uris.add(uri)
+        except Exception:
+            pass
+
+        try:
+            for manifest in active_ledger.list_manifests(run_id):
+                for entry in manifest.entries:
+                    if entry.kind not in RESEARCH_ARTIFACT_KINDS:
+                        continue
+                    if entry.sha256 in promoted_sha256s or entry.uri in promoted_uris:
+                        continue
+                    unpromoted_artifacts.append({
+                        "manifest_id": manifest.manifest_id,
+                        "task_id": manifest.task_id,
+                        "attempt_id": manifest.attempt_id,
+                        "kind": entry.kind,
+                        "uri": entry.uri,
+                        "sha256": entry.sha256,
+                        "size_bytes": entry.size_bytes,
+                    })
+        except Exception:
+            pass
+
+        try:
+            repo_ws = _resolve_workspace_root(repo_path)
+        except ResearchError:
+            repo_ws = Path(repo_path).expanduser().resolve()
+        seen_wts = {resolution.workspace_root, repo_ws}
+        try:
+            attempts = active_ledger.list_attempts(run_id)
+        except Exception:
+            attempts = []
+        for attempt in attempts:
+            if str(attempt.get("host") or "local") not in ("", "local"):
+                continue
+            wt_str = str(attempt.get("work_dir") or "").strip()
+            if not wt_str:
+                continue
+            wt_path = Path(wt_str).expanduser()
+            if wt_path.is_symlink() or not wt_path.is_dir():
+                continue
+            wt_resolved = wt_path.resolve()
+            if wt_resolved in seen_wts:
+                continue
+            seen_wts.add(wt_resolved)
+            try:
+                sec = discover_worktree_research(
+                    wt_resolved,
+                    research_dir=resolution.relative_dir,
+                    base_sha=eff_base_sha,
+                    home=home,
+                    env=env,
+                )
+            except ResearchError:
+                continue
+            sec_files = [f for f in sec["all_files"] if Path(f).name != INDEX_FILENAME]
+            if sec_files:
+                secondary_worktrees.append({
+                    "attempt_id": str(attempt.get("attempt_id") or ""),
+                    "task_id": str(attempt.get("task_id") or ""),
+                    "work_dir": str(wt_resolved),
+                    "branch": str(attempt.get("branch") or ""),
+                    "files": sec_files,
+                })
+
+    dirty_files = sorted(set(primary["dirty_tracked"]) | set(primary["untracked"]) | set(primary["ignored"]))
+    committed_files = list(primary["committed_new"])
+    secondary_file_count = sum(len(item["files"]) for item in secondary_worktrees)
+
+    notes: list[str] = []
+    branch_files = sorted(set(committed_files) | set(dirty_files))
+    if branch_files:
+        notes.append(f"Research docs in branch: {len(branch_files)} file(s) under {resolution.relative_dir}")
+    if index_stale:
+        notes.append(f"Research {INDEX_FILENAME} is stale and will be updated on --apply")
+    if unpromoted_artifacts:
+        hint = f"hflow research promote --from-run {run_id} --topic <slug>" if run_id else "hflow research promote"
+        notes.append(f"Unpromoted research artifacts ({len(unpromoted_artifacts)}) — run: {hint}")
+    if secondary_file_count:
+        notes.append(
+            f"Secondary worktree research files ({secondary_file_count}) will be salvaged to run artifacts before cleanup"
+        )
+
+    has_activity = bool(branch_files or index_stale or unpromoted_artifacts or secondary_worktrees)
+    promote_hint = (
+        f"hflow research promote --from-run {run_id} --topic <slug>"
+        if run_id and (unpromoted_artifacts or secondary_worktrees)
+        else ""
+    )
+    return {
+        "run_id": run_id,
+        "research_dir": resolution.relative_dir,
+        "root_source": resolution.source,
+        "primary_worktree": primary,
+        "committed_files": committed_files,
+        "dirty_files": dirty_files,
+        "index_stale": index_stale,
+        "unpromoted_artifacts": unpromoted_artifacts,
+        "secondary_worktrees": secondary_worktrees,
+        "promoted_count": len(promoted_sha256s),
+        "has_activity": has_activity,
+        "notes": notes,
+        "promote_hint": promote_hint,
+    }
+
+
+def salvage_worktree_research(
+    worktree_path: str | Path,
+    *,
+    ledger: Any,
+    memory: Any = None,
+    run_id: str,
+    task_id: str,
+    attempt_id: str,
+    research_dir: str = "",
+    base_sha: str = "",
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Before force-removing a worktree, copy unmerged/untracked/ignored research files into run artifacts."""
+    raw_wt = Path(worktree_path).expanduser()
+    if raw_wt.is_symlink():
+        raise ResearchPathError(f"Worktree path must not be a symbolic link: {worktree_path}")
+    wt = raw_wt.resolve()
+    disc = discover_worktree_research(
+        wt, research_dir=research_dir, base_sha=base_sha, home=home, env=env,
+    )
+    rel_files = [f for f in disc["all_files"] if Path(f).name != INDEX_FILENAME]
+    if not rel_files:
+        return {
+            "salvaged": False,
+            "count": 0,
+            "manifest_id": "",
+            "files": [],
+            "uris": [],
+            "event_id": "",
+            "promote_hint": "",
+        }
+
+    attempt = ledger.get_attempt(attempt_id) if hasattr(ledger, "get_attempt") else None
+    attempt_matches_wt = bool(
+        isinstance(attempt, dict)
+        and attempt.get("work_dir")
+        and Path(str(attempt["work_dir"])).expanduser().resolve() == wt
+    )
+
+    verified_rels: list[str] = []
+    verified_payloads: list[tuple[str, bytes]] = []
+    total_size = 0
+    for rel in rel_files:
+        if len(verified_rels) >= MAX_PROMOTE_FILES:
+            break
+        parts = tuple(p for p in rel.split("/") if p)
+        if attempt_matches_wt:
+            try:
+                fd, info = open_regular_contained_nofollow(wt, parts)
+                os.close(fd)
+            except (FileNotFoundError, ResearchPathError):
+                continue
+            if info.st_size > MAX_RESEARCH_FILE_BYTES or total_size + info.st_size > MAX_PROMOTE_TOTAL_BYTES:
+                continue
+            total_size += info.st_size
+            verified_rels.append(rel)
+        else:
+            try:
+                data = read_regular_contained(wt, parts, max_bytes=MAX_RESEARCH_FILE_BYTES)
+            except (FileNotFoundError, ResearchPathError):
+                continue
+            if total_size + len(data) > MAX_PROMOTE_TOTAL_BYTES:
+                continue
+            total_size += len(data)
+            verified_rels.append(rel)
+            verified_payloads.append((rel, data))
+
+    if not verified_rels:
+        return {
+            "salvaged": False,
+            "count": 0,
+            "manifest_id": "",
+            "files": [],
+            "uris": [],
+            "event_id": "",
+            "promote_hint": "",
+        }
+
+    mem = memory
+    if mem is None:
+        from . import memory as memory_mod
+
+        mem = memory_mod.SharedMemory(ledger)
+
+    head_sha = _git_head_sha(wt)
+    run_dir = ledger.run_dir(run_id)
+    if run_dir.is_symlink():
+        raise ResearchPathError(f"Run directory must not be a symbolic link: {run_dir}")
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    staged_dir: Path | None = None
+    try:
+        publish_files: list[tuple[str, Path | str]] = []
+        if attempt_matches_wt:
+            for rel in verified_rels:
+                publish_files.append(("research_salvage", wt.joinpath(*rel.split("/"))))
+        else:
+            staged_dir = Path(tempfile.mkdtemp(prefix=".salvage-", dir=run_dir))
+            used_names: set[str] = set()
+            for rel, data in verified_payloads:
+                base_name = Path(rel).name
+                name = base_name
+                counter = 2
+                while name in used_names:
+                    name = f"{counter}-{base_name}"
+                    counter += 1
+                used_names.add(name)
+                dest = staged_dir / name
+                dest.write_bytes(data)
+                publish_files.append(("research_salvage", dest))
+
+        manifest = mem.publish_artifact(
+            run_id,
+            task_id,
+            attempt_id,
+            base_sha=base_sha,
+            subject_sha=head_sha,
+            files=publish_files,
+            actor="coordinator",
+        )
+    finally:
+        if staged_dir is not None:
+            shutil.rmtree(staged_dir, ignore_errors=True)
+
+    promote_hint = f"hflow research promote --from-run {run_id} --topic <slug>"
+    event_id = _emit_research_event(
+        ledger,
+        run_id,
+        "research.salvaged",
+        {
+            "worktree_path": str(wt),
+            "research_dir": disc["research_dir"],
+            "manifest_id": manifest.manifest_id,
+            "files": verified_rels,
+            "uris": [entry.uri for entry in manifest.entries],
+            "promote_hint": promote_hint,
+        },
+        task_id=task_id,
+        attempt_id=attempt_id,
+        subject_sha=head_sha,
+        home=home,
+    )
+    return {
+        "salvaged": True,
+        "count": len(manifest.entries),
+        "manifest_id": manifest.manifest_id,
+        "files": verified_rels,
+        "uris": [entry.uri for entry in manifest.entries],
+        "event_id": event_id,
+        "promote_hint": promote_hint,
+    }
+
+
+__all__ = [
+    "DEFAULT_RESEARCH_DIR",
+    "RESEARCH_CONFIG_REL",
+    "INDEX_FILENAME",
+    "SUMMARY_FILENAME",
+    "INDEX_START_MARKER",
+    "INDEX_END_MARKER",
+    "WORKER_RESEARCH_PERSISTENCE_HEADER",
+    "RESEARCH_CONTEXT_HEADER",
+    "VALID_TOPIC_STATUSES",
+    "RESEARCH_ARTIFACT_KINDS",
+    "FORBIDDEN_RESEARCH_ROOTS",
+    "RESEARCH_PRIVACY_MODES",
+    "MAX_RESEARCH_FILE_BYTES",
+    "MAX_PROMOTE_FILES",
+    "MAX_PROMOTE_TOTAL_BYTES",
+    "ResearchError",
+    "ResearchConfigError",
+    "ResearchNotFoundError",
+    "ResearchPathError",
+    "ResearchConflictError",
+    "ResearchPrivacyError",
+    "ResearchRootResolution",
+    "TopicRecord",
+    "validate_relative_research_dir",
+    "verify_contained_dir_nofollow",
+    "mkdir_contained_nofollow",
+    "open_regular_contained_nofollow",
+    "read_regular_contained",
+    "atomic_write_contained",
+    "resolve_research_root",
+    "parse_frontmatter",
+    "render_frontmatter",
+    "normalize_slug",
+    "init_topic",
+    "list_topics",
+    "show_topic",
+    "sync_index",
+    "promote_research",
+    "build_worker_research_persistence_directive",
+    "format_briefing_research_context",
+    "discover_worktree_research",
+    "audit_run_research",
+    "salvage_worktree_research",
+]
