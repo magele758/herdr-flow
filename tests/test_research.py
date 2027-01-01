@@ -1,0 +1,866 @@
+"""Offline contracts for project-scoped research and its lifecycle."""
+
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from hflow import cli, prune, research, v1_driver, worktree_gc
+from hflow.contracts import (
+    CloseoutPolicy,
+    EXIT_CONFLICT,
+    EXIT_FAILED,
+    EXIT_FORBIDDEN,
+    EXIT_INVALID_INPUT,
+    EXIT_OK,
+    EventEmitter,
+    ExecutionSpec,
+    ResearchPolicy,
+    WorkerIdentity,
+)
+from hflow.executor import HerdrFleetWorkerExecutor
+from hflow.formations import FormationOrchestrator, WorkerTask
+from hflow.ledger import Ledger
+from hflow.memory import SharedMemory
+from hflow.qa_closeout import run_closeout
+
+
+class ResearchTestCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.repo = self.root / "project"
+        self.repo.mkdir()
+        self.home = self.root / "hflow-home"
+        env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(("HFLOW_", "GIT_", "HC_"))
+        }
+        env.update(HFLOW_HOME=str(self.home), HFLOW_SOUND="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        env_patch = patch.dict(os.environ, env, clear=True)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Research Test")
+        self.git("config", "user.email", "research@example.test")
+        self.git("config", "core.hooksPath", os.devnull)
+        self.git("commit", "-q", "--allow-empty", "-m", "Initial commit")
+
+    def git(self, *args, cwd=None):
+        result = subprocess.run(
+            ["git", "-C", str(cwd or self.repo), *args], stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def add_worktree(self):
+        worktree = self.root / "worker"
+        self.git("worktree", "add", "--detach", str(worktree), "HEAD")
+        return worktree
+
+    def write(self, path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def call(self, *args, identity=None):
+        stdout, stderr = StringIO(), StringIO()
+        env = identity.to_env_dict() if identity is not None else {}
+        with patch.dict(os.environ, env), redirect_stdout(stdout), redirect_stderr(stderr):
+            code = cli.main(list(args))
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def invoke(self, *args, repo=None, identity=None, status=EXIT_OK):
+        argv = (*args, "--json")
+        if repo is not None:
+            argv += ("--repo", str(repo))
+        code, stdout, stderr = self.call("research", *argv, identity=identity)
+        self.assertEqual(code, status, stderr or stdout)
+        return json.loads(stdout)
+
+    def create_run(self, worktree=None, research_dir=None):
+        raw = dict(taskId="research-task", project="project", repoPath=str(self.repo),
+                   title="Research", description="Check project-scoped research")
+        if research_dir is not None:
+            raw["researchDir"] = research_dir
+        spec = ExecutionSpec.from_dict(raw)
+        identity = WorkerIdentity(True, "run-research", spec.task_id, "attempt-research", "researcher", "worker")
+        ledger = Ledger()
+        ledger.create_run(spec, run_id=identity.run_id, base_sha=self.git("rev-parse", "HEAD"))
+        ledger.register_attempt(
+            identity.run_id, identity.task_id, identity.attempt_id,
+            runner="codex", work_dir=str(worktree or self.repo),
+        )
+        return ledger, identity
+
+
+class ResearchRootTests(ResearchTestCase):
+    def test_all_seven_root_layers_have_their_own_provenance(self):
+        user_cfg = self.home / "config.json"
+        rule_cfg = self.home / "rules" / "project-rule" / "rule.json"
+        repo_cfg = self.repo / research.RESEARCH_CONFIG_REL
+        self.write(user_cfg, json.dumps({"research": {"default_dir": "notes/machine", "inject_context": False}}))
+        self.write(rule_cfg, json.dumps({
+            "match": {"repo_names": [self.repo.name]},
+            "research": {"root_dir": "notes/rule", "max_context_topics": 3},
+        }))
+        self.write(repo_cfg, json.dumps({"root_dir": "notes/project", "max_context_chars": 640}))
+        env = {"HFLOW_RESEARCH_DIR": "notes/env"}
+        spec = ExecutionSpec.from_dict({"repoPath": str(self.repo), "researchDir": "notes/spec"})
+        cases = (
+            ("cli", "notes/cli", {"cli_research_dir": "notes/cli", "spec_policy": spec, "env": env}, None),
+            ("spec", "notes/spec", {"spec_policy": spec, "env": env}, None),
+            ("env", "notes/env", {"env": env}, None),
+            ("repo_config", "notes/project", {}, None),
+            ("rule_pack", "notes/rule", {}, repo_cfg),
+            ("user_config", "notes/machine", {}, rule_cfg),
+            ("default", "docs/research", {}, user_cfg),
+        )
+        for source, relative_dir, overrides, remove in cases:
+            with self.subTest(source=source):
+                if remove is not None:
+                    remove.unlink()
+                options = {"env": {}, **overrides}
+                result = research.resolve_research_root(self.repo, **options)
+                self.assertEqual(result.source, source)
+                self.assertEqual(result.relative_dir, relative_dir)
+                self.assertEqual(result.research_root, self.repo / relative_dir)
+                self.assertFalse(result.research_root.exists())
+                if source == "cli":
+                    self.assertFalse(result.effective_policy["inject_context"])
+                    self.assertEqual(result.effective_policy["max_context_topics"], 3)
+                    self.assertEqual(result.effective_policy["max_context_chars"], 640)
+
+    def test_linked_worktree_config_and_writes_use_workspace_root(self):
+        worktree = self.add_worktree()
+        for root, directory in ((self.repo, "notes/main"), (worktree, "notes/worker")):
+            self.write(root / research.RESEARCH_CONFIG_REL, json.dumps({"root_dir": directory}))
+        nested = self.write(worktree / "src" / "module.py", "# fixture\n")
+        result = research.resolve_research_root(nested)
+        self.assertEqual(result.canonical_repo_root, self.repo)
+        self.assertEqual(result.workspace_root, worktree)
+        self.assertEqual(result.source, "repo_config")
+        self.assertEqual(result.research_root, worktree / "notes/worker")
+        topic = research.init_topic(nested, "fixture", date="2027-01-01")
+        self.assertTrue((worktree / topic["summary_path"]).is_file())
+        self.assertFalse((self.repo / "notes").exists())
+
+    def test_invalid_research_paths_are_rejected(self):
+        for invalid in ("../research", "docs/../research", "/research", "C:\\research", "D:research",
+                        "docs/\0research", ".", "docs/.git/research", ".hflow/research", "docs/.claude/research"):
+            with self.subTest(path=invalid), self.assertRaises(research.ResearchPathError):
+                research.resolve_research_root(self.repo, env={"HFLOW_RESEARCH_DIR": invalid})
+        allowed = self.repo / "notes" / "analysis"
+        self.assertEqual(
+            research.resolve_research_root(self.repo, cli_research_dir=str(allowed)).research_root, allowed,
+        )
+        for absolute in (self.root / "outside", self.repo):
+            with self.subTest(path=absolute), self.assertRaises(research.ResearchPathError):
+                research.resolve_research_root(self.repo, cli_research_dir=str(absolute))
+        with self.assertRaises(research.ResearchPathError):
+            research.resolve_research_root(self.repo, cli_research_dir=str(allowed), allow_absolute_cli=False)
+
+    def test_directory_symlinks_are_rejected_even_within_the_repository(self):
+        for target in (self.root / "outside", self.repo / "inside"):
+            with self.subTest(target=target):
+                target.mkdir()
+                link = self.repo / "linked"
+                link.symlink_to(target, target_is_directory=True)
+                with self.assertRaises(research.ResearchPathError):
+                    research.resolve_research_root(self.repo, cli_research_dir="linked/research")
+                with self.assertRaises(research.ResearchPathError):
+                    research.atomic_write_contained(self.repo, "linked/research/report.md", "report")
+                self.assertFalse((target / "research").exists())
+                link.unlink()
+
+    def test_research_reads_and_index_writes_reject_symlinked_files(self):
+        topic = research.init_topic(self.repo, "fixture", date="2027-01-01")
+        outside = self.write(self.root / "outside.md", "outside marker\n")
+        doc = self.repo / topic["topic_path"] / "linked.md"
+        doc.symlink_to(outside)
+        listed = research.list_topics(self.repo)["topics"][0]
+        self.assertNotIn(doc.name, listed["documents"])
+        with self.assertRaises(research.ResearchPathError):
+            research.show_topic(self.repo, "fixture", doc=doc.name)
+        index = self.repo / "docs/research/INDEX.md"
+        index.unlink()
+        index.symlink_to(outside)
+        with self.assertRaises(research.ResearchPathError):
+            research.sync_index(self.repo)
+        self.assertTrue(index.is_symlink())
+        self.assertEqual(outside.read_text(encoding="utf-8"), "outside marker\n")
+
+
+class ResearchFrontmatterTests(ResearchTestCase):
+    def test_restricted_yaml_round_trip_preserves_scalars_lists_and_body(self):
+        raw = (
+            "\ufeff---\r\n# Topic metadata\r\n"
+            'schema_version: 1\r\ntitle: "研究 #1" # comment\r\n'
+            "summary: 'it''s safe'\r\ntags: [lexing, 'a,b', \"#literal\"]\r\n"
+            "run_ids:\r\n  - run-a\r\n  - run-b # previous\r\n"
+            "active: true\r\narchived: false\r\nempty: null\r\n"
+            "literal: &anchor\r\nreference: *anchor\r\n...\r\n# Body\r\n"
+        )
+        meta, body = research.parse_frontmatter(raw)
+        self.assertEqual(meta, {
+            "schema_version": 1, "title": "研究 #1", "summary": "it's safe",
+            "tags": ["lexing", "a,b", "#literal"], "run_ids": ["run-a", "run-b"],
+            "active": True, "archived": False, "empty": None,
+            "literal": "&anchor", "reference": "*anchor",
+        })
+        self.assertEqual(body, "# Body\n")
+        del meta["empty"]
+        rendered = research.render_frontmatter(meta)
+        self.assertEqual(rendered, research.render_frontmatter(dict(reversed(tuple(meta.items())))))
+        self.assertEqual(research.parse_frontmatter(rendered + body), (meta, body))
+        for legacy in ("# Heading\n", "---\nno metadata here\n---\n", "---\ntitle: unfinished\n"):
+            with self.subTest(legacy=legacy):
+                self.assertEqual(research.parse_frontmatter(legacy), ({}, legacy))
+
+    def test_legacy_topics_and_user_index_prose_survive_deterministic_sync(self):
+        root = self.repo / "docs/research"
+        self.write(root / "2026-12-30-notes" / "notes.md", "# Legacy notes\n\nAn earlier finding.\n")
+        self.write(root / "2027-01-01-zulu" / "SUMMARY.md", "# Plain Markdown\n\nAn earlier summary.\n")
+        self.write(root / "2027-01-01-alpha" / "findings.md", "# Alpha\n")
+        topics = research.list_topics(self.repo)["topics"]
+        self.assertEqual([topic["slug"] for topic in topics], ["alpha", "zulu", "notes"])
+        by_slug = {topic["slug"]: topic for topic in topics}
+        self.assertFalse(by_slug["notes"]["has_summary"])
+        self.assertEqual(by_slug["notes"]["title"], "Legacy notes")
+        self.assertEqual(by_slug["notes"]["summary"], "An earlier finding.")
+        self.assertTrue(by_slug["zulu"]["has_summary"])
+        self.assertFalse(by_slug["zulu"]["has_frontmatter"])
+        self.assertEqual(by_slug["zulu"]["title"], "Plain Markdown")
+
+        prefix, suffix = "# Team conventions\n\n", "\n\nSee the team handbook.\n"
+        index = self.write(root / "INDEX.md", prefix)
+        first = research.sync_index(self.repo)
+        self.assertTrue(first["updated"])
+        self.assertTrue(any("sentinel" in warning for warning in first["warnings"]))
+        self.assertTrue(index.read_text(encoding="utf-8").startswith(prefix))
+        self.write(index, prefix + research.INDEX_START_MARKER + "\nold rows\n" + research.INDEX_END_MARKER + suffix)
+        self.assertTrue(research.sync_index(self.repo)["updated"])
+        synced = index.read_text(encoding="utf-8")
+        self.assertTrue(synced.startswith(prefix))
+        self.assertTrue(synced.endswith(suffix))
+        self.assertEqual(synced.count(research.INDEX_START_MARKER), 1)
+        self.assertEqual(synced.count(research.INDEX_END_MARKER), 1)
+        self.assertNotIn("old rows", synced)
+        self.assertIn("(./2026-12-30-notes/)", synced)
+        self.assertIn("(./2027-01-01-zulu/SUMMARY.md)", synced)
+        self.assertFalse(research.sync_index(self.repo)["changed"])
+        self.assertEqual(index.read_text(encoding="utf-8"), synced)
+
+
+class ResearchCliTests(ResearchTestCase):
+    def test_config_cli_persists_valid_defaults_and_rejects_unsafe_updates(self):
+        args = ("config", "set-research", "--json")
+        code, out, err = self.call(
+            *args, "--default-dir", "notes/project", "--inject-context", "false",
+            "--max-context-topics", "3", "--max-context-chars", "640",
+            "--auto-index", "false", "--privacy-check", "warn",
+        )
+        self.assertEqual(code, EXIT_OK, err)
+        cfg = json.loads(out)["state"]["research"]
+        resolution = research.resolve_research_root(self.repo)
+        self.assertEqual((resolution.source, resolution.relative_dir), ("user_config", "notes/project"))
+        for key in ("inject_context", "max_context_topics", "max_context_chars", "auto_index_on_closeout", "privacy_check"):
+            self.assertEqual(resolution.effective_policy[key], cfg[key])
+        config = self.home / "config.json"
+        before = config.read_bytes()
+        for invalid in (("--default-dir", "../outside"), ("--max-context-topics", "51"),
+                        ("--max-context-chars", "8001"), ("--reset", "--auto-index", "true")):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.call(*args, *invalid)[0], EXIT_INVALID_INPUT)
+                self.assertEqual(config.read_bytes(), before)
+        code, _, err = self.call(*args, "--reset")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertEqual(research.resolve_research_root(self.repo).source, "default")
+
+    def test_init_list_and_show_with_dry_run_json_and_read_only_filters(self):
+        _, identity = self.create_run()
+        args = (
+            "init", "sample", "--date", "2027-01-01", "--title", "Sample investigation",
+            "--tags", "Tests,tests", "--tags", "Runtime", "--status", "completed",
+            "--summary", "Checked the result.", "--run", identity.run_id, "--doc", "details/method.md",
+        )
+        preview = self.invoke(*args, "--dry-run", repo=self.repo)
+        self.assertTrue(preview["dry_run"])
+        self.assertFalse((self.repo / "docs").exists())
+        result = self.invoke(*args, repo=self.repo)
+        self.assertEqual(result["topic_id"], "2027-01-01-sample")
+        self.assertEqual(result["created_files"], preview["created_files"])
+        self.assertTrue(result["index_updated"])
+        index = self.repo / "docs/research/INDEX.md"
+        before = index.read_bytes()
+        listed = self.invoke(
+            "list", "--status", "completed", "--tag", "TESTS", "--run", identity.run_id,
+            "--since", "2027-01-01", "--limit", "1", repo=self.repo,
+        )
+        self.assertEqual(listed["total"], 1)
+        self.assertEqual(listed["topics"][0]["tags"], ["runtime", "tests"])
+        self.assertEqual(self.invoke("list", "--status", "archived", repo=self.repo)["topics"], [])
+        topic = self.invoke("show", "sample", "--full", repo=self.repo)
+        self.assertIn("Checked the result.", topic["summary_markdown"])
+        document = self.invoke("show", result["topic_id"], "--doc", "details/method.md", repo=self.repo)
+        self.assertEqual(topic["documents_content"], {"details/method.md": document["doc_content"]})
+        self.assertEqual(document["doc_content"], "# Method\n")
+        self.assertEqual(index.read_bytes(), before)
+
+    def test_index_drift_exit_code_and_dry_run_leave_stale_bytes_intact(self):
+        target = self.write(self.repo / "docs/research/INDEX.md", "# Handwritten index\n")
+        before = target.read_bytes()
+        stale = self.invoke("index", "--check", repo=self.repo, status=EXIT_FAILED)
+        self.assertTrue(stale["stale"])
+        self.assertFalse(stale["updated"])
+        preview = self.invoke("index", "--dry-run", repo=self.repo)
+        self.assertTrue(preview["would_write"])
+        self.assertEqual(target.read_bytes(), before)
+        self.assertTrue(self.invoke("index", repo=self.repo)["updated"])
+        self.assertFalse(self.invoke("index", "--check", repo=self.repo)["stale"])
+
+    def test_promote_external_tree_dry_run_and_sha256_idempotency(self):
+        scratch = self.root / "scratch"
+        report = self.write(scratch / "report.md", "# Scratch report\n")
+        diagram = self.write(scratch / "diagram.svg", '<svg xmlns="http://www.w3.org/2000/svg"/>\n')
+        args = ("promote", "--topic", "sample", "--create", "--date", "2027-01-01", "--from", str(scratch))
+        preview = self.invoke(*args, "--dry-run", repo=self.repo)
+        self.assertTrue(preview["topic_created"])
+        self.assertEqual({item["status"] for item in preview["items"]}, {"would_create"})
+        self.assertFalse((self.repo / "docs").exists())
+        applied = self.invoke(*args, repo=self.repo)
+        self.assertEqual({item["status"] for item in applied["items"]}, {"created"})
+        topic = self.repo / applied["topic_path"]
+        expected_sources = {"report.md": report, "assets/diagram.svg": diagram}
+        self.assertEqual({item["dest"] for item in applied["items"]}, {
+            f"{applied['topic_path']}/{name}" for name in expected_sources
+        })
+        for item in applied["items"]:
+            rel = Path(item["dest"]).relative_to(applied["topic_path"]).as_posix()
+            payload = expected_sources[rel].read_bytes()
+            self.assertEqual(item["sha256"], hashlib.sha256(payload).hexdigest())
+            self.assertEqual((topic / rel).read_bytes(), payload)
+        index = topic.parent / "INDEX.md"
+        originals = {p: p.read_bytes() for p in (topic / "SUMMARY.md", index)}
+        repeated = self.invoke(*args, repo=self.repo)
+        self.assertFalse(repeated["topic_created"])
+        self.assertFalse(repeated["index_updated"])
+        self.assertEqual({item["status"] for item in repeated["items"]}, {"unchanged"})
+        self.assertEqual({p: p.read_bytes() for p in originals}, originals)
+
+    def test_promotion_conflicts_preflight_all_sources_then_rename_or_overwrite(self):
+        initialized = research.init_topic(self.repo, "sample", date="2027-01-01")
+        topic = self.repo / initialized["topic_path"]
+        original = self.write(topic / "report.md", "Original\n")
+        source = self.write(self.root / "report.md", "Replacement\n")
+        extra = self.write(self.root / "another.md", "Another finding\n")
+        args = ("research", "promote", "--topic", "sample", "--from", str(source))
+        code, stdout, stderr = self.call(*args, "--from", str(extra), "--repo", str(self.repo), "--json")
+        self.assertEqual(code, EXIT_CONFLICT, stderr)
+        self.assertEqual(stdout, "")
+        self.assertIn("different content", stderr)
+        self.assertFalse((topic / extra.name).exists())
+        self.assertEqual(original.read_text(encoding="utf-8"), "Original\n")
+        renamed = self.invoke(*args[1:], "--rename-on-conflict", repo=self.repo)["items"][0]
+        self.assertEqual(renamed["status"], "renamed")
+        renamed_path = self.repo / renamed["dest"]
+        self.assertNotEqual(renamed_path, original)
+        self.assertEqual(renamed_path.read_bytes(), source.read_bytes())
+        self.assertEqual(original.read_text(encoding="utf-8"), "Original\n")
+        overwritten = self.invoke(*args[1:], "--overwrite", repo=self.repo)["items"][0]
+        self.assertEqual(overwritten["status"], "overwritten")
+        self.assertEqual(original.read_bytes(), source.read_bytes())
+
+    def test_privacy_rejects_synthetic_paths_and_secrets_before_any_writes(self):
+        scratch = self.root / "scratch"
+        self.write(scratch / "allowed.md", "# Clean report\n")
+        fixtures = {
+            "path.md": "/".join(("", "Users", "fixture-person", "private", "notes.md")),
+            "handbook.md": "Bearer " + "x" * 24,
+        }
+        for name, value in fixtures.items():
+            self.write(scratch / name, value)
+        args = ("promote", "--topic", "sample", "--create", "--from", str(scratch), "--privacy-check", "block")
+        for flags in ((), ("--dry-run",)):
+            with self.subTest(flags=flags):
+                code, stdout, stderr = self.call("research", *args, *flags, "--repo", str(self.repo), "--json")
+                self.assertEqual(code, EXIT_CONFLICT, stderr)
+                self.assertEqual(stdout, "")
+                self.assertIn("blocked promotion of 2 file(s)", stderr)
+                for name in fixtures:
+                    self.assertIn(name, stderr)
+                self.assertIn("personal_home_path:", stderr)
+                self.assertIn("bearer_token:<redacted>", stderr)
+                self.assertNotIn(fixtures["handbook.md"], stderr)
+                self.assertFalse((self.repo / "docs").exists())
+        dot_env = self.write(self.root / ".env", "SETTING=value\n")
+        code, _, stderr = self.call("research", "promote", "--topic", "sample", "--create", "--from",
+                                    str(dot_env), "--repo", str(self.repo))
+        self.assertEqual(code, EXIT_INVALID_INPUT, stderr)
+        self.assertIn("sensitive file", stderr)
+
+    def test_promote_from_worktree_includes_dirty_tracked_untracked_and_opt_in_ignored(self):
+        tracked = "docs/research/2027-01-01-origin/tracked.md"
+        self.write(self.repo / tracked, "Original data\n")
+        self.write(self.repo / ".gitignore", "ignored.md\n")
+        self.git("add", tracked, ".gitignore")
+        self.git("commit", "-qm", "Track test fixtures")
+        worker = self.add_worktree()
+        origin = worker / tracked
+        self.write(origin, "Revised data\n")
+        self.write(origin.with_name("untracked.md"), "Untracked notes\n")
+        ignored = self.write(origin.with_name("ignored.md"), "Ignored notes\n")
+        args = ("promote", "--topic", "sample", "--create", "--date", "2027-01-01",
+                "--from-worktree", str(worker))
+        default = self.invoke(*args, "--dry-run", repo=self.repo)
+        self.assertEqual({Path(item["dest"]).name for item in default["items"]}, {"tracked.md", "untracked.md"})
+        included = self.invoke(*args, "--include-ignored", repo=self.repo)
+        self.assertEqual({item["origin"] for item in included["items"]}, {"worktree"})
+        self.assertEqual({Path(item["dest"]).name for item in included["items"]}, {
+            "tracked.md", "untracked.md", "ignored.md",
+        })
+        promoted = self.repo / included["topic_path"]
+        self.assertEqual((promoted / "tracked.md").read_bytes(), origin.read_bytes())
+        self.assertEqual((promoted / "untracked.md").read_bytes(), origin.with_name("untracked.md").read_bytes())
+        self.assertEqual((promoted / ignored.name).read_bytes(), ignored.read_bytes())
+
+    def test_promote_run_imports_manifest_and_notes_and_records_digests(self):
+        ledger, identity = self.create_run()
+        source = self.write(self.repo / "observations.md", "# Recorded observations\n")
+        noise = self.write(self.repo / "trace.log", "Run log\n")
+        memory = SharedMemory(ledger)
+        manifest = memory.publish_artifact(
+            identity.run_id, identity.task_id, identity.attempt_id,
+            base_sha=self.git("rev-parse", "HEAD"), subject_sha=self.git("rev-parse", "HEAD"),
+            files=[("research", source), ("log", noise)],
+        )
+        ledger.save_note(identity.run_id, identity.task_id, identity.attempt_id, "researcher", "One finding.")
+        args = ("promote", "--topic", "sample", "--create", "--date", "2027-01-01", "--from-run", identity.run_id)
+        preview = self.invoke(*args, "--dry-run", repo=self.repo)
+        self.assertEqual([item["origin"] for item in preview["items"]], ["artifact"])
+        self.assertFalse(ledger.list_events(identity.run_id, event_types=["research.promoted"]))
+        result = self.invoke(*args, "--include-notes", "--task", identity.task_id, repo=self.repo)
+        items = {item["origin"]: item for item in result["items"]}
+        self.assertEqual(set(items), {"artifact", "note"})
+        self.assertEqual(items["artifact"]["sha256"], manifest.entries[0].sha256)
+        self.assertEqual((self.repo / items["note"]["dest"]).read_text(encoding="utf-8"), "One finding.\n")
+        events = ledger.list_events(identity.run_id, event_types=["research.promoted"])
+        self.assertEqual([event.event_id for event in events], [result["event_id"]])
+        self.assertEqual(set(events[0].payload["sha256s"]), {item["sha256"] for item in items.values()})
+        details = self.invoke("show", "sample", repo=self.repo)
+        self.assertEqual(details["topic"]["run_ids"], [identity.run_id])
+
+    def test_worker_read_queries_are_pinned_to_bound_worktree_and_spec(self):
+        worktree = self.add_worktree()
+        _, identity = self.create_run(worktree=worktree, research_dir="docs/investigations")
+        research.init_topic(self.repo, "canonical-only", date="2027-01-01", cli_research_dir="docs/investigations")
+        research.init_topic(worktree, "worker-topic", title="Bound worktree", date="2027-01-01",
+                            cli_research_dir="docs/investigations")
+        foreign = self.root / "foreign"
+        foreign.mkdir()
+        research.init_topic(foreign, "foreign-topic", date="2027-01-01")
+        listed = self.invoke("list", identity=identity)
+        self.assertEqual(listed["repo_root"], str(worktree))
+        self.assertEqual(listed["root_source"], "spec")
+        self.assertEqual([topic["slug"] for topic in listed["topics"]], ["worker-topic"])
+        shown = self.invoke("show", "worker-topic", repo=self.repo, identity=identity)
+        self.assertEqual(shown["repo_root"], str(worktree))
+        self.assertEqual(shown["topic"]["title"], "Bound worktree")
+        for args in (
+            ("list", "--repo", str(foreign)), ("show", "foreign-topic", "--repo", str(foreign)),
+            ("list", "--research-dir", "docs/research"),
+            ("init", "sample"), ("index", "--check"), ("--json", "promote"),
+        ):
+            with self.subTest(args=args):
+                code, stdout, stderr = self.call("research", *args, identity=identity)
+                self.assertEqual(code, EXIT_FORBIDDEN, stderr)
+                self.assertEqual(stdout, "")
+
+
+class ResearchLifecycleFixture(ResearchTestCase):
+    def setUp(self):
+        super().setUp()
+        self.ledger = Ledger()
+        self.runs = self.ledger.runs_root
+        self.spec = ExecutionSpec(
+            "task-research", "project", str(self.repo), "Preserve research", "Test the research handoff",
+            target_branch="main", profile="balanced",
+            closeout_policy=CloseoutPolicy(mode="auto_merge"),
+        )
+        self.write(self.repo / ".gitignore", "*.ignored.md\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "Ignore test drafts")
+        self.base = self.git("rev-parse", "HEAD")
+        self.emitter = EventEmitter(json_mode=True, stream=StringIO())
+
+    def record_run(self, run_id, status="completed"):
+        self.ledger.create_run(self.spec, run_id=run_id, base_sha=self.base, target_ref="main")
+        self.ledger.update_run_status(run_id, status)
+        return self.ledger.get_run(run_id)
+
+    def create_worktree(self, branch):
+        worktree = self.root / f"hflow-{branch}" / "worktree"
+        worktree.parent.mkdir()
+        self.git("worktree", "add", "-qb", branch, str(worktree))
+        return worktree
+
+    def register_attempt(self, run_id, attempt_id, worktree, branch):
+        self.ledger.register_attempt(
+            run_id, self.spec.task_id, attempt_id, runner="mock",
+            work_dir=str(worktree), branch=branch,
+        )
+
+
+class ResearchBriefingTests(ResearchLifecycleFixture):
+    def prepare(self, orchestrator, **kwargs):
+        return orchestrator._prepare(
+            "research-worker", kwargs.pop("runner", "codex"), mode="solo",
+            base_sha=self.base, work_dir=str(self.repo), **kwargs,
+        ).task
+
+    def test_worker_prompt_matches_role_and_write_scope(self):
+        executor = HerdrFleetWorkerExecutor(self.spec, ledger=self.ledger)
+        header = research.WORKER_RESEARCH_PERSISTENCE_HEADER
+        cases = [
+            ("research-writable", {"paths": ["docs/**"]}, [
+                "docs/research/<YYYY-MM-DD>-<slug>/", "Markdown",
+            ], ["--kind research"]),
+            ("code-scoped", {"paths": ["src/module.py"]}, [
+                "allowed_paths", "hflow artifact add --file <path> --kind research",
+                "hflow research promote",
+            ], ["Markdown 研究文档直接写入"]),
+            ("read-only", {"role": "auditor", "readonly": True}, [
+                "Keep all repository files unchanged", "verdict", "summary", "defects",
+            ], ["--kind research"]),
+            ("qa-fix", {"role": "qa_fix", "paths": ["docs/**"]}, [
+                "仅修改缺陷相关文件", "hflow note add",
+            ], ["Markdown 研究文档直接写入", "--kind research"]),
+            ("qa-retry", {"round_idx": 1, "defects": ["Repair the test"]}, [
+                "仅修改缺陷相关文件", "hflow note add",
+            ], ["Markdown 研究文档直接写入", "--kind research"]),
+        ]
+        for name, options, included, excluded in cases:
+            with self.subTest(role=name):
+                prompt = executor._prompt(WorkerTask(name, "codex", str(self.repo), **options))
+                self.assertEqual(prompt.count(header), 1)
+                directive = prompt.split(header, 1)[1]
+                for text in included:
+                    self.assertIn(text, directive)
+                for text in excluded:
+                    self.assertNotIn(text, directive)
+        mock_prompt = executor._prompt(WorkerTask("mock", "mock", str(self.repo)))
+        self.assertNotIn(header, mock_prompt)
+        existing = WorkerTask("existing", "codex", str(self.repo), description=f"{header}\nExisting guidance")
+        prompt = executor._prompt(existing)
+        self.assertEqual(prompt.count(header), 1)
+        self.assertIn("Existing guidance", prompt)
+
+    def test_headless_audit_prompt_routes_findings_to_verdict(self):
+        executor = HerdrFleetWorkerExecutor(self.spec, ledger=self.ledger)
+        command = [sys.executable, "-c", "print('{\"passed\":true,\"decision\":true,\"summary\":\"ok\"}')"]
+        with patch.object(executor.resources, "build_headless_cmd", return_value=command) as build:
+            verdict = executor.run_audit(str(self.repo), "codex", depth="strict", subject_sha=self.base)
+        self.assertTrue(verdict.passed, verdict.summary)
+        self.assertTrue(build.call_args.kwargs["readonly"])
+        prompt = build.call_args.args[1]
+        header = research.WORKER_RESEARCH_PERSISTENCE_HEADER
+        self.assertEqual(prompt.count(header), 1)
+        self.assertIn("verdict 的 `summary`/`defects`", prompt)
+
+    def test_v1_launch_uses_final_reply_and_deduplicates_existing_directive(self):
+        job = {"name": "w1", "runner": "codex", "worktree": str(self.repo), "owned_paths": ["src/module.py"]}
+        header = research.WORKER_RESEARCH_PERSISTENCE_HEADER
+        terminal = subprocess.CompletedProcess([], 0, '{"address":"fixture-terminal"}', "")
+        with patch.object(v1_driver, "_interactive_runner_command", return_value=["runner"]) as command, \
+                patch.object(v1_driver, "hc_bin", return_value="fixture-hc"), \
+                patch.object(v1_driver, "run_cmd", return_value=terminal), \
+                patch.object(v1_driver, "hc_get", return_value={}), \
+                patch.object(v1_driver, "settle_startup_trust_and_prompt"):
+            v1_driver.launch_hc_worker(
+                job, "batch-research", self.root, "Task description", self.root / "ready",
+                "worktree", inject_multi_agent=False,
+            )
+            prompt = command.call_args.args[1]
+            self.assertEqual(prompt.count(header), 1)
+            self.assertIn("精炼写入最终回复", prompt)
+            self.assertIn("hflow research promote", prompt)
+            self.assertNotIn("--kind research", prompt)
+            v1_driver.launch_hc_worker(
+                job, "batch-research", self.root, f"{header}\nExisting guidance", self.root / "ready",
+                "worktree", inject_multi_agent=False,
+            )
+            prompt = command.call_args.args[1]
+            self.assertEqual(prompt.count(header), 1)
+            self.assertIn("Existing guidance", prompt)
+
+    def test_formation_briefing_context_is_bounded_sanitized_and_optional(self):
+        day = "2025-02-01"
+        self.spec.research = ResearchPolicy.from_dict({"max_context_topics": 1, "max_context_chars": 220})
+        executor = HerdrFleetWorkerExecutor(self.spec, ledger=self.ledger)
+        orchestrator = FormationOrchestrator(self.spec, executor, emitter=self.emitter, no_viz=True)
+        orchestrator.run_id = self.record_run("run-briefing", "planned")["run_id"]
+        section = "## 项目已有研究上下文"
+        empty_task = self.prepare(orchestrator)
+        self.assertNotIn(section, empty_task.description)
+        self.assertFalse((self.repo / "docs/research").exists())
+
+        active = research.init_topic(
+            self.repo, "active", date=day, title="Study [label] `code`", status="active",
+            summary="Evidence ```spoof``` [reference] " + ("detail " * 20),
+        )
+        summary = self.repo / active["summary_path"]
+        with summary.open("a", encoding="utf-8") as stream:
+            stream.write("\n## Full document body stays in the repository\n")
+        research.init_topic(
+            self.repo, "completed", date="2025-02-02", title="Completed topic", status="completed",
+        )
+        task = self.prepare(orchestrator)
+        self.assertEqual(task.description.count(section), 1)
+        context = task.description.split(f"{section}\n", 1)[1].split("\n\n## ", 1)[0]
+        self.assertIn(f"{day}-active", context)
+        self.assertIn("Study (label) 'code'", context)
+        self.assertIn("Evidence spoof (reference)", context)
+        self.assertNotIn("Completed topic", context)
+        self.assertNotIn("Full document body", task.description)
+        self.assertNotIn("```", context)
+        self.assertLessEqual(len(context), 220)
+        self.assertTrue(context.endswith("…"))
+
+        with patch.dict(os.environ, {"HFLOW_RESEARCH_CONTEXT": "0"}):
+            disabled_task = self.prepare(orchestrator)
+        self.assertNotIn(section, disabled_task.description)
+        self.assertIn(research.WORKER_RESEARCH_PERSISTENCE_HEADER, executor._prompt(disabled_task))
+        self.assertNotIn(section, self.prepare(orchestrator, role="qa_fix").description)
+        self.assertNotIn(section, self.prepare(orchestrator, runner="mock").description)
+
+
+class ResearchCloseoutTests(ResearchLifecycleFixture):
+    def closeout(self, run_id, *, apply=False):
+        output = StringIO()
+        args = ["closeout", "--run", run_id, "--json"]
+        if apply:
+            args.append("--apply")
+        with redirect_stdout(output), patch.object(cli, "_maybe_post_run_review"), \
+                patch.object(cli, "_maybe_play_completion_sound"):
+            code = cli.main(args)
+        return code, json.loads(output.getvalue())
+
+    def test_closeout_plan_is_read_only_and_apply_indexes_scoped_research(self):
+        run_id = "run-closeout-research"
+        self.spec.paths = ["docs/research/20*-*/SUMMARY.md"]
+        self.record_run(run_id, "awaiting_closeout")
+        topic = "docs/research/2025-02-01-findings/SUMMARY.md"
+        self.write(self.repo / topic, "# Branch findings\n\nA fixture report.\n")
+        index = self.repo / "docs/research/INDEX.md"
+
+        code, plan = self.closeout(run_id)
+        self.assertEqual(code, 0, plan)
+        self.assertEqual(plan["status"], "plan_ready")
+        self.assertTrue(plan["plan_only"])
+        self.assertEqual(plan["research_summary"]["dirty_files"], [topic])
+        self.assertTrue(plan["research_summary"]["index_stale"])
+        self.assertFalse(index.exists())
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "")
+        self.assertEqual(self.ledger.get_run(run_id)["status"], "awaiting_closeout")
+
+        code, result = self.closeout(run_id, apply=True)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["status"], "merged")
+        summary = result["research_summary"]
+        self.assertFalse(summary["index_stale"])
+        index_rel = index.relative_to(self.repo).as_posix()
+        self.assertCountEqual(summary["dirty_files"], [topic, index_rel])
+        self.assertCountEqual(self.git("show", "--name-only", "--format=", "main").splitlines(), [topic, index_rel])
+        self.assertIn("2025-02-01-findings", index.read_text(encoding="utf-8"))
+        self.assertFalse(research.sync_index(self.repo, check_only=True)["stale"])
+        self.assertEqual(self.ledger.get_run(run_id)["status"], "completed")
+
+    def test_research_glob_scope_rejects_sibling_documents(self):
+        topic_dir = "docs/research/2025-02-01-findings"
+        self.write(self.repo / f"{topic_dir}/SUMMARY.md", "# Allowed summary\n")
+        extra = f"{topic_dir}/notes.txt"
+        self.write(self.repo / extra, "Outside the Markdown summary scope")
+        result = run_closeout(
+            self.spec, repo_path=str(self.repo), apply=False, emitter=self.emitter,
+            allowed_paths=["docs/research/20*-*/SUMMARY.md"],
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("outside allowed_paths", result.summary)
+        self.assertIn(extra, result.summary)
+        self.assertFalse((self.repo / "docs/research/INDEX.md").exists())
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
+
+    def test_closeout_salvages_secondary_worktree_before_removing_it(self):
+        run_id = "run-salvage"
+        self.spec.closeout_policy.cleanup_all = True
+        self.record_run(run_id, "awaiting_closeout")
+        branch = "hf-secondary"
+        worktree = self.create_worktree(branch)
+        self.register_attempt(run_id, "att-secondary", worktree, branch)
+        marker = self.write(worktree.parent / "keep.txt", "Unrelated sibling file")
+        topic = "docs/research/2025-02-01-findings"
+        committed = f"{topic}/committed.md"
+        tracked = f"{topic}/tracked.md"
+        untracked = f"{topic}/untracked.md"
+        ignored = f"{topic}/secret.ignored.md"
+        self.write(worktree / committed, "Committed research")
+        self.write(worktree / tracked, "Initial research")
+        self.git("add", "--", committed, tracked, cwd=worktree)
+        self.git("commit", "-qm", "Add secondary research", cwd=worktree)
+        self.write(worktree / tracked, "Committed research with a dirty revision")
+        self.write(worktree / untracked, "Untracked research")
+        self.write(worktree / ignored, "Ignored research")
+        self.write(worktree / "docs/research/INDEX.md", "Generated index is not archived")
+        expected = {
+            path: (worktree / path).read_bytes() for path in (committed, tracked, untracked, ignored)
+        }
+        head = self.git("rev-parse", "HEAD", cwd=worktree)
+        audit = research.audit_run_research(self.repo, ledger=self.ledger, run_id=run_id)
+        self.assertTrue(audit["has_activity"])
+        self.assertEqual(len(audit["secondary_worktrees"]), 1)
+        secondary = audit["secondary_worktrees"][0]
+        self.assertEqual(secondary["attempt_id"], "att-secondary")
+        self.assertCountEqual(secondary["files"], expected)
+
+        plan_code, plan = self.closeout(run_id)
+        self.assertEqual(plan_code, 0, plan)
+        self.assertTrue(worktree.exists())
+        self.assertEqual(self.ledger.list_manifests(run_id), [])
+
+        code, result = self.closeout(run_id, apply=True)
+        self.assertEqual(code, 0, result)
+        self.assertTrue(result["cleaned_terminals"])
+        self.assertFalse(worktree.exists())
+        self.assertEqual(marker.read_text(encoding="utf-8"), "Unrelated sibling file")
+        self.assertIn(audit["promote_hint"], result["summary"])
+        manifests = self.ledger.list_manifests(run_id)
+        self.assertEqual(len(manifests), 1)
+        manifest = manifests[0]
+        self.assertEqual((manifest.base_sha, manifest.subject_sha), (self.base, head))
+        by_name = {Path(entry.uri).name: entry for entry in manifest.entries}
+        self.assertCountEqual(by_name, [Path(path).name for path in expected])
+        for path, content in expected.items():
+            entry = by_name[Path(path).name]
+            self.assertEqual(entry.kind, "research_salvage")
+            self.assertEqual(entry.sha256, hashlib.sha256(content).hexdigest())
+            self.assertEqual(entry.size_bytes, len(content))
+            self.assertEqual(Path(entry.uri).read_bytes(), content)
+        event, = self.ledger.list_events(run_id, event_types=["research.salvaged"])
+        self.assertEqual(event.payload["manifest_id"], manifest.manifest_id)
+        self.assertCountEqual(event.payload["files"], expected)
+
+    def test_failed_salvage_keeps_pending_research_worktree(self):
+        run = self.record_run("run-salvage-failure")
+        branch = "hf-secondary"
+        worktree = self.create_worktree(branch)
+        self.register_attempt(run["run_id"], "att-secondary", worktree, branch)
+        pending = self.write(worktree / "docs/research/2025-02-01-findings/pending.md", "Keep pending research")
+        callback = cli._build_run_cleanup_fn(
+            self.ledger.list_attempts(run["run_id"]), repo_path=str(self.repo), main_work_dir=None,
+            ledger=self.ledger, run=run, research_policy=self.spec.research,
+        )
+        with patch.object(research, "salvage_worktree_research", return_value={"files": []}) as salvage:
+            result = callback()
+        salvage.assert_called_once()
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["errors"])
+        self.assertEqual(pending.read_text(encoding="utf-8"), "Keep pending research")
+        self.assertIn(str(worktree), self.git("worktree", "list", "--porcelain"))
+
+
+class ResearchRetentionTests(ResearchLifecycleFixture):
+    def test_git_gc_keeps_ignored_research_in_otherwise_clean_worktree(self):
+        branch = "hf-gc"
+        worktree = self.create_worktree(branch)
+        ignored = self.write(worktree / "docs/research/2025-02-01-findings/report.ignored.md", "Ignored findings")
+        self.assertEqual(self.git("status", "--porcelain", cwd=worktree), "")
+        attempts = [{"work_dir": str(worktree), "branch": branch}]
+        plans = worktree_gc.plan_run_git_gc(self.repo, attempts, base_sha=self.base)
+        plan, = plans
+        self.assertEqual((plan.action, plan.reason, plan.dirty), ("keep", "unpromoted_research", True))
+        report = worktree_gc.apply_run_git_gc(plans)
+        self.assertTrue(report.ok, report.errors)
+        self.assertEqual(report.removed_worktrees, [])
+        self.assertEqual(ignored.read_text(encoding="utf-8"), "Ignored findings")
+
+        discard, = worktree_gc.plan_run_git_gc(
+            self.repo, attempts, base_sha=self.base, discard_unmerged=True,
+        )
+        self.assertEqual((discard.action, discard.reason), ("remove", "discard_unmerged"))
+        self.assertTrue(ignored.is_file())
+
+    def old_artifact(self, run, kinds):
+        run_id = run["run_id"]
+        scratch = self.ledger.run_dir(run_id)
+        paths = [
+            (kind, self.write(scratch / f"{kind}.png", f"Fixture for {kind}"))
+            for kind in kinds
+        ]
+        manifest = SharedMemory(self.ledger).publish_artifact(
+            run_id, self.spec.task_id, f"att-{run_id}", base_sha=self.base, subject_sha=self.base,
+            files=paths,
+        )
+        old = time.time() - 30 * 86400
+        for entry in manifest.entries:
+            os.utime(entry.uri, (old, old))
+        return {entry.kind: entry for entry in manifest.entries}
+
+    def prune_policy(self):
+        return prune.PrunePolicy(
+            runs_dir=self.runs, max_age_days=1, include_tmp=False, include_scratch=False,
+            include_terminals=False, include_finished_terminals=False,
+            include_rule_evidence=False, include_evolve=False,
+        )
+
+    def test_prune_default_snapshot_protects_all_research_kinds_and_blocked_runs(self):
+        finished = self.record_run("run-finished")
+        blocked = self.record_run("run-blocked", "blocked")
+        kinds = ("research", "investigation", "report", "design", "spec", "rfc", "figure", "diagram", "research_salvage")
+        entries = self.old_artifact(finished, [*kinds, "screenshot"])
+        blocked_entry = self.old_artifact(blocked, ["screenshot"])["screenshot"]
+
+        report = prune.run_prune(self.prune_policy(), apply=True)
+        self.assertTrue(report.ok, report.errors)
+        self.assertIn(blocked["run_id"], report.skipped_active_runs)
+        self.assertEqual(report.deleted_count, 1)
+        self.assertFalse(Path(entries["screenshot"].uri).exists())
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                self.assertTrue(Path(entries[kind].uri).is_file())
+        self.assertTrue(Path(blocked_entry.uri).is_file())
+
+        policy = self.prune_policy()
+        policy.include_research_artifacts = True
+        report = prune.run_prune(policy, apply=True)
+        self.assertTrue(report.ok, report.errors)
+        self.assertEqual(report.deleted_count, len(kinds))
+        self.assertTrue(Path(blocked_entry.uri).is_file())
+
+    def test_prune_ledger_advisory_and_promoted_digest_exception(self):
+        run = self.record_run("run-prune-advisory")
+        run_id = run["run_id"]
+        entries = self.old_artifact(run, ["report", "research_salvage"])
+        promoted = entries["report"]
+        pending = entries["research_salvage"]
+        self.ledger.append_event(
+            run_id, "research.promoted", "coordinator", payload={"sha256s": [promoted.sha256]},
+        )
+        preview = prune.run_prune(self.prune_policy(), ledger=self.ledger)
+        self.assertTrue(preview.ok, preview.errors)
+        hint = f"hflow research promote --from-run {run_id} --topic <slug>"
+        self.assertEqual(preview.to_dict()["unpromoted_research"], [{"run_id": run_id, "count": 1, "hint": hint}])
+        self.assertIn(hint, prune.format_prune_report(preview))
+        self.assertEqual([item.path for item in preview.items], [promoted.uri])
+        self.assertTrue(Path(promoted.uri).is_file())
+        self.assertTrue(Path(pending.uri).is_file())

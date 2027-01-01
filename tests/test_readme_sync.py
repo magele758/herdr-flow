@@ -140,6 +140,22 @@ class ReadmeSyncTests(unittest.TestCase):
                     multi_agent.group(),
                 )
 
+    def test_research_and_formal_verification_documented_in_both_readmes(self):
+        for filename, reference, env_summary in (
+            ("README.md", "## Reference", "Environment variables"),
+            ("README.zh-CN.md", "## 参考手册", "环境变量"),
+        ):
+            with self.subTest(readme=filename):
+                self._assert_documented(
+                    f"{filename} {reference}", ("`hflow research`",), self._section(filename, reference),
+                )
+                env_section = self._details(filename, env_summary)
+                for variable in (contracts.ENV_HFLOW_RESEARCH_DIR, contracts.ENV_HFLOW_RESEARCH_CONTEXT):
+                    self.assertRegex(
+                        env_section, rf"(?m)^\| `{variable}` \|", f"{filename} is missing the {variable} row",
+                    )
+                self._assert_documented(filename, ("`make test-formal`",), self.readmes[filename])
+
     def test_decompose_local_ceiling_and_parallel_defaults(self):
         balanced_default = contracts.DEFAULT_MAX_CONCURRENT_JOBS
         turbo_default = contracts.TURBO_DEFAULT_MAX_CONCURRENT_JOBS

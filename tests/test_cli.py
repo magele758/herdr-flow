@@ -19,6 +19,7 @@ from hflow.contracts import (
     AuditVerdict, CloseoutResult, ComputeNodeStatus, ComputeRunResult, CONTROL_PLANE_COMMANDS, DeliveryResult,
     ExecutionSpec, EXIT_COMPAT_ERROR, EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK,
     EXIT_TIMEOUT, FleetNode, HFLOW_VERSION, MAX_QUOTA_FAILOVERS, SHORTCUT_MODES, VerifyResult, WorkerIdentity,
+    WORKER_BLOCKED_SUBCOMMANDS,
 )
 from hflow.executor import HerdrFleetWorkerExecutor
 from hflow.formations import WorkerTask
@@ -73,9 +74,9 @@ class CliTests(unittest.TestCase):
         extra = [
             ("wait", "--batch", "legacy"), ("wait",), ("wait", "--run", "run-1"),
             ("wait", "--for", "mention", "--batch", "legacy"),
-            ("board", "apply"), ("verdict", "compare"),
         ]
-        for args in [(command,) for command in sorted(CONTROL_PLANE_COMMANDS)] + extra:
+        commands = [(command,) for command in sorted(CONTROL_PLANE_COMMANDS)]
+        for args in commands + sorted(WORKER_BLOCKED_SUBCOMMANDS) + extra:
             with self.subTest(args=args), patch.object(cli.v1_driver, "setup_env") as setup, \
                     patch.object(cli.os, "chdir") as chdir, patch.object(cli, "Ledger") as ledger:
                 code, out, err = self.call("-C", "missing-directory", *args, worker=True)
@@ -85,6 +86,20 @@ class CliTests(unittest.TestCase):
                 setup.assert_not_called()
                 chdir.assert_not_called()
                 ledger.assert_not_called()
+
+    def test_worker_blocks_research_mutations_with_flags_before_action(self):
+        for flags, action in (
+            (("--repo", "list"), "init"),
+            (("--research-dir=docs/research",), "index"),
+            (("--json",), "promote"),
+        ):
+            with self.subTest(flags=flags, action=action), patch.object(cli, "build_parser") as parser:
+                code, out, err = self.call("research", *flags, action, worker=True)
+                self.assertEqual(code, EXIT_FORBIDDEN)
+                self.assertEqual(out, "")
+                self.assertIn("HFLOW_WORKER=1", err)
+                self.assertIn(f"`research {action}`", err)
+                parser.assert_not_called()
 
     def test_retro_command_wiring(self):
         self.assertIn("retro", CONTROL_PLANE_COMMANDS)
