@@ -673,13 +673,15 @@ class SharedMemory:
         with TemporaryDirectory(prefix=".publish-", dir=artifacts) as directory:
             staged = Path(directory) / "files"
             staged.mkdir()
+            staged_names_cf: set[str] = set()
             for index, (kind, source) in enumerate(files, start=1):
                 root, path = _artifact_source(Path(source), workspace, run_dir)
                 name = path.name
                 if not name:
                     raise MemoryValidationError("Artifact path must name a file")
-                while (staged / name).exists():
+                while name.casefold() in staged_names_cf or (staged / name).exists():
                     name = f"{index}-{name}"
+                staged_names_cf.add(name.casefold())
                 sha256, size = _copy_artifact(root, path, staged / name)
                 manifest.entries.append(ArtifactEntry(
                     kind=kind, uri=str(destination / name), sha256=sha256, size_bytes=size,

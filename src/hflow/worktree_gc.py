@@ -46,12 +46,16 @@ class WorktreeGcPlan:
     _git_refs: tuple[str, str] = field(default=("main", ""), init=False, repr=False, compare=False)
     _research_paths: list[str] = field(default_factory=list, init=False, repr=False, compare=False)
     _research_dir: str = field(default="", init=False, repr=False, compare=False)
+    _explicit_research_dir: str = field(default="", init=False, repr=False, compare=False)
+    _spec_policy: Any = field(default=None, init=False, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         del data["_git_refs"]
         del data["_research_paths"]
         del data["_research_dir"]
+        del data["_explicit_research_dir"]
+        del data["_spec_policy"]
         return data
 
 
@@ -408,7 +412,9 @@ def plan_run_git_gc(
         elif not registration and any(entry.branch == branch for entry in registrations):
             plan.reason = "branch_checked_out"
         else:
+            plan._explicit_research_dir = research_dir
             plan._research_dir = research_dir
+            plan._spec_policy = policy
             _plan_managed_worktree(
                 plan, path, repo, registration, target_ref, target_oid, base_oid, spec_policy=policy,
             )
@@ -456,13 +462,16 @@ def _plan_managed_worktree(
         # caller explicitly requested discard_unmerged.
         try:
             from . import research
-            if not plan._research_dir:
-                from .contracts import ResearchPolicy
-                policy_obj = ResearchPolicy.from_dict(spec_policy) if spec_policy else None
-                plan._research_dir = research.resolve_research_root(
-                    path, spec_policy=policy_obj, strict_config=True,
-                ).relative_dir
-            discovered = research.discover_worktree_research(path, research_dir=plan._research_dir)
+            from .contracts import ResearchPolicy
+            policy_obj = ResearchPolicy.from_dict(spec_policy) if spec_policy else None
+            resolved_dir = research.resolve_research_root(
+                path,
+                cli_research_dir=(plan._explicit_research_dir or None),
+                spec_policy=policy_obj,
+                strict_config=True,
+            ).relative_dir
+            plan._research_dir = resolved_dir
+            discovered = research.discover_worktree_research(path, research_dir=resolved_dir)
             research_paths = sorted(set(
                 str(item) for key in ("dirty_tracked", "untracked", "ignored")
                 for item in (discovered.get(key) or [])
@@ -520,7 +529,8 @@ def _apply_git_plan(plan: WorktreeGcPlan, report: WorktreeGcReport) -> None:
         repo, [], target_branch=target, base_sha=base, discard_unmerged=plan.discard_unmerged,
         extra_worktrees=[(str(path), plan.branch)],
         active_paths=tuple(p.worktree_path for p in report.plans if p.reason == "active_path"),
-        research_dir=plan._research_dir,
+        research_dir=plan._explicit_research_dir,
+        run=({"spec": {"research": plan._spec_policy}} if plan._spec_policy else None),
     )
     if current.action != plan.action:
         report.kept_paths.append(str(path))

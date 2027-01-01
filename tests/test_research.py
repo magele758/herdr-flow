@@ -1768,7 +1768,8 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             rel_bs = "docs/research/2027-01-01-bs/a\\b.md"
             bs_file = wt / "docs/research/2027-01-01-bs" / "a\\b.md"
             bs_file.parent.mkdir(parents=True, exist_ok=True)
-            bs_file.write_text("# Literal Backslash Report\n", encoding="utf-8")
+            raw_bs_bytes = b"# Literal Backslash Report\r\nRaw bytes: \x00\xff\xfe\n"
+            bs_file.write_bytes(raw_bs_bytes)
 
             disc = research.discover_worktree_research(wt, research_dir="docs/research")
             self.assertIn(rel_bs, disc["ignored"])
@@ -1800,10 +1801,7 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                 entry for m in manifests for entry in m.entries if entry.kind == "research_salvage"
             ]
             self.assertEqual(len(salvaged_entries), 1)
-            self.assertEqual(
-                Path(salvaged_entries[0].uri).read_text(encoding="utf-8"),
-                "# Literal Backslash Report\n",
-            )
+            self.assertEqual(Path(salvaged_entries[0].uri).read_bytes(), raw_bs_bytes)
 
         # P1 #10: qa_closeout._default_closeout_cmd preserves distinct CR and LF bytes
         from hflow import qa_closeout
@@ -1981,3 +1979,201 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         )
         self.assertIn("不要越界直接写入 `docs/research/`", directive_ws)
         self.assertNotIn("docs/research/<YYYY-MM-DD>-<slug>/", directive_ws)
+
+    def test_vrd_5e97_gc_apply_recheck_pathspec_literal_worktree_promote_and_collisions(self):
+        from hflow import worktree_gc
+
+        # P0 #1 + P1 #8: GC apply must re-validate .hflow/research.json strictly at apply time
+        # even when .hflow/ is gitignored so git status stays clean after config corruption.
+        self.write(self.repo / ".gitignore", "/.hflow/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "Ignore .hflow for GC apply recheck test")
+        gc_base = self.git("rev-parse", "HEAD")
+        wt_gc = self._branch_worktree("hf-gc-apply-drift")
+        self.write(wt_gc / ".hflow/research.json", '{"rootDir": "docs/research"}\n')
+        plans = worktree_gc.plan_run_git_gc(
+            self.repo,
+            [{"work_dir": str(wt_gc), "branch": "hf-gc-apply-drift", "host": "local"}],
+            run_id="run-gc-apply-drift",
+            target_branch="main",
+            base_sha=gc_base,
+            discard_unmerged=False,
+        )
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0].action, "remove")
+        # Corrupt ignored .hflow/research.json AFTER planning and BEFORE apply
+        self.write(wt_gc / ".hflow/research.json", "{corrupted after plan\n")
+        report = worktree_gc.apply_run_git_gc(plans)
+        self.assertFalse(report.ok)
+        self.assertEqual(report.removed_worktrees, [])
+        self.assertIn(str(wt_gc.resolve()), [str(Path(p).resolve()) for p in report.kept_paths])
+        self.assertTrue(wt_gc.is_dir())
+        self.assertTrue(any("unpromoted_research" in err for err in report.errors))
+
+        # P0 #2: Configured research root starting with Git pathspec magic ':(literal)docs/research'
+        magic_root = ":(literal)docs/research"
+        self.write(self.repo / ".gitignore", f"/.hflow/\n/{magic_root}/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "Ignore literal-magic research root")
+        magic_base = self.git("rev-parse", "HEAD")
+        wt_magic = self._branch_worktree("hf-magic-pathspec")
+        self.write(wt_magic / ".hflow/research.json", json.dumps({"rootDir": magic_root}) + "\n")
+        magic_file = self.write(wt_magic / magic_root / "2027-01-01-magic/report.md", "# Magic Root\n")
+        disc_magic = research.discover_worktree_research(wt_magic, research_dir=magic_root, base_sha=magic_base)
+        self.assertIn(f"{magic_root}/2027-01-01-magic/report.md", disc_magic["ignored"])
+        magic_plans = worktree_gc.plan_run_git_gc(
+            self.repo,
+            [{"work_dir": str(wt_magic), "branch": "hf-magic-pathspec", "host": "local"}],
+            run_id="run-magic-pathspec",
+            target_branch="main",
+            base_sha=magic_base,
+            discard_unmerged=False,
+        )
+        self.assertEqual(magic_plans[0].action, "keep")
+        self.assertEqual(magic_plans[0].reason, "unpromoted_research")
+        self.assertTrue(magic_file.is_file())
+
+        if os.sep == "/":
+            # P0 #3 + P1 #8: Explicit --path with literal POSIX backslash reads a\b.md (never a/b.md),
+            # rejects colliding/backslash destination without --as, and auto-collect never collapses a\b.md onto a/b.md.
+            wt_bs = self._branch_worktree("hf-bs-promote")
+            bs_only_bytes = b"# Literal Backslash Source\nUnique payload A\\B.\n"
+            slash_bytes = b"# Nested Slash Source\nUnique payload A/B.\n"
+            (wt_bs / "docs/research/2027-01-01-wt").mkdir(parents=True, exist_ok=True)
+            (wt_bs / "docs/research/2027-01-01-wt" / "a\\b.md").write_bytes(bs_only_bytes)
+            (wt_bs / "docs/research/2027-01-01-wt/a").mkdir(parents=True, exist_ok=True)
+            (wt_bs / "docs/research/2027-01-01-wt/a/b.md").write_bytes(slash_bytes)
+
+            # Explicit --path targeting a\b.md with --as reads a\b.md verbatim (not a/b.md)
+            res_explicit = research.promote_research(
+                self.repo,
+                topic_ref="bs-explicit",
+                create_topic=True,
+                date="2027-01-01",
+                from_worktree=wt_bs,
+                worktree_paths=["docs/research/2027-01-01-wt/a\\b.md"],
+                target_name="renamed-ab.md",
+            )
+            self.assertTrue(res_explicit["ok"])
+            self.assertEqual(
+                (self.repo / "docs/research/2027-01-01-bs-explicit/renamed-ab.md").read_bytes(),
+                bs_only_bytes,
+            )
+
+            # Explicit --path for non-existent x\y.md must NOT fall back to reading x/y.md
+            (wt_bs / "docs/research/2027-01-01-wt/x").mkdir(parents=True, exist_ok=True)
+            (wt_bs / "docs/research/2027-01-01-wt/x/y.md").write_bytes(b"# Wrong target\n")
+            with self.assertRaises(research.ResearchNotFoundError):
+                research.promote_research(
+                    self.repo,
+                    topic_ref="bs-explicit",
+                    from_worktree=wt_bs,
+                    worktree_paths=["docs/research/2027-01-01-wt/x\\y.md"],
+                    target_name="xy.md",
+                )
+
+            # Automatic collection containing both a\b.md and a/b.md must reject backslash dest (never collide)
+            with self.assertRaisesRegex(research.ResearchPathError, "backslash"):
+                research.promote_research(
+                    self.repo,
+                    topic_ref="bs-auto-fail",
+                    create_topic=True,
+                    date="2027-01-01",
+                    from_worktree=wt_bs,
+                )
+
+            # P0 #4 + P1 #8: Case-insensitive salvage collision on topic1/A\b.md vs topic2/a\B.md preserves BOTH exact payloads
+            wt_ci = self._branch_worktree("hf-salvage-case-collision")
+            payload_1 = b"# Payload One\r\n\x00\x01\xff\n"
+            payload_2 = b"# Payload Two\r\n\xfe\xfd\x02\n"
+            p1 = wt_ci / "docs/research/topic1" / "A\\b.md"
+            p2 = wt_ci / "docs/research/topic2" / "a\\B.md"
+            p1.parent.mkdir(parents=True, exist_ok=True)
+            p2.parent.mkdir(parents=True, exist_ok=True)
+            p1.write_bytes(payload_1)
+            p2.write_bytes(payload_2)
+            run_ci = self.record_run("run-salvage-ci-collision")
+            self.ledger.register_attempt(
+                run_ci["run_id"], self.spec.task_id, "att-ci", runner="mock",
+                work_dir=str(wt_ci), branch="hf-salvage-case-collision", status="completed",
+            )
+            salvage_ci = research.salvage_worktree_research(
+                wt_ci,
+                ledger=self.ledger,
+                run_id=run_ci["run_id"],
+                task_id=self.spec.task_id,
+                attempt_id="att-ci",
+                research_dir="docs/research",
+                base_sha=magic_base,
+            )
+            self.assertTrue(salvage_ci["salvaged"], salvage_ci)
+            self.assertTrue(salvage_ci["complete"], salvage_ci)
+            self.assertEqual(salvage_ci["count"], 2)
+            archived_blobs = {Path(uri).read_bytes() for uri in salvage_ci["uris"]}
+            self.assertEqual(archived_blobs, {payload_1, payload_2})
+            archived_names_cf = [Path(uri).name.casefold() for uri in salvage_ci["uris"]]
+            self.assertEqual(len(archived_names_cf), len(set(archived_names_cf)))
+
+        # P0 #5 + P1 #8: Idempotent lowercase summary.md retry succeeds without conflict, while
+        # promoting distinct summary.md against existing canonical SUMMARY.md fails closed even when
+        # a non-canonical case variant also exists in disk scan.
+        retry_src = self.write(self.root / "summary.md", "# Idempotent Summary\n\nBody preserved on retry.\n")
+        r_first = research.promote_research(
+            self.repo, topic_ref="summary-retry", create_topic=True, date="2027-01-01",
+            from_paths=[retry_src], on_conflict="fail",
+        )
+        self.assertTrue(r_first["ok"])
+        self.assertEqual(r_first["items"][0]["status"], "created")
+        r_second = research.promote_research(
+            self.repo, topic_ref="summary-retry", create_topic=True, date="2027-01-01",
+            from_paths=[retry_src], on_conflict="fail",
+        )
+        self.assertTrue(r_second["ok"])
+        self.assertEqual(r_second["items"][0]["status"], "unchanged")
+
+        # Simulate case-sensitive topic having BOTH canonical SUMMARY.md (Body A) and lowercase summary.md (Body B)
+        dual_topic = self.repo / "docs/research/2027-01-01-dual-summary"
+        canonical_text = (
+            "---\nschema_version: 1\ntopic_id: 2027-01-01-dual-summary\n"
+            "title: Canonical Title\ndate: 2027-01-01\nstatus: active\n---\n\n# Canonical Body\n\nKeep me.\n"
+        )
+        self.write(dual_topic / "SUMMARY.md", canonical_text)
+        other_src = self.write(self.root / "other-case/summary.md", "# Different Lowercase Body\n\nDo not clobber.\n")
+        real_walk = research._walk_contained_rel_files_nofollow
+
+        def walk_with_both_cases(root_res, rel_parts, **kw):
+            found = real_walk(root_res, rel_parts, **kw)
+            if rel_parts[-1] == "2027-01-01-dual-summary" and "summary.md" not in found:
+                return sorted([*found, "summary.md"])
+            return found
+
+        with patch.object(research, "_walk_contained_rel_files_nofollow", side_effect=walk_with_both_cases):
+            with self.assertRaises(research.ResearchConflictError):
+                research.promote_research(
+                    self.repo,
+                    topic_ref="dual-summary",
+                    from_paths=[other_src],
+                    on_conflict="fail",
+                )
+        self.assertEqual((dual_topic / "SUMMARY.md").read_text(encoding="utf-8"), canonical_text)
+
+        # P1 #6: Scope classifier rejects invalid absolute paths (never falls through to 'dir'),
+        # and worker directive preserves meaningful whitespace in matched file patterns.
+        self.assertEqual(
+            research._classify_research_write_scope(["/docs/research"], "docs/research"),
+            ("none", []),
+        )
+        self.assertEqual(
+            research._classify_research_write_scope(["/docs/research/**"], "docs/research"),
+            ("none", []),
+        )
+        ws_pattern = "docs/research/note.md "
+        self.assertEqual(
+            research._classify_research_write_scope([ws_pattern], "docs/research"),
+            ("files", [ws_pattern]),
+        )
+        directive_exact_ws = research.build_worker_research_persistence_directive(
+            research_dir="docs/research", runner="codex", allowed_paths=[ws_pattern],
+        )
+        self.assertIn(f"`{ws_pattern}`", directive_exact_ws)
+        self.assertNotIn("`docs/research/note.md`", directive_exact_ws)

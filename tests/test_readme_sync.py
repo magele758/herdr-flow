@@ -141,23 +141,24 @@ class ReadmeSyncTests(unittest.TestCase):
                 )
 
     def test_research_and_formal_verification_documented_in_both_readmes(self):
-        set_research_flags = (
-            "--default-dir",
-            "--inject-directive",
-            "--inject-context",
-            "--max-context-topics",
-            "--max-context-chars",
-            "--auto-index",
-            "--preserve-race-losers",
-            "--privacy-check",
+        set_research_parser = self._cli_choices(
+            self._cli_choices(cli.build_parser())["config"]
+        )["set-research"]
+        implemented_flags = sorted(
+            opt
+            for action in set_research_parser._actions
+            for opt in action.option_strings
+            if opt.startswith("--") and opt not in ("--help", "--json")
         )
-        for filename, reference, env_summary, context_marker, research_dir_prohibition in (
+        self.assertTrue(implemented_flags, "Expected CLI flags on hflow config set-research")
+        for filename, reference, env_summary, context_marker, research_dir_prohibition, paren_re in (
             (
                 "README.md",
                 "## Reference",
                 "Environment variables",
                 "frontmatter/metadata",
                 "foreign `--repo` and `--research-dir` rejected exit `3`",
+                r"`set-research`\s*\(([^)]+)\)",
             ),
             (
                 "README.zh-CN.md",
@@ -165,14 +166,23 @@ class ReadmeSyncTests(unittest.TestCase):
                 "环境变量",
                 "frontmatter/元数据",
                 "跨仓 `--repo` 与 `--research-dir` 返回退出码 `3`",
+                r"`set-research`（([^）]+)）",
             ),
         ):
             with self.subTest(readme=filename):
                 ref_section = self._section(filename, reference)
                 self._assert_documented(
                     f"{filename} {reference}",
-                    ("`hflow research`", research_dir_prohibition, *set_research_flags),
+                    ("`hflow research`", research_dir_prohibition),
                     ref_section,
+                )
+                flag_match = re.search(paren_re, ref_section)
+                self.assertIsNotNone(flag_match, f"{filename} is missing set-research flag list")
+                documented_flags = re.findall(r"`(--[a-z][a-z0-9-]*)`", flag_match.group(1))
+                self.assertCountEqual(
+                    documented_flags,
+                    implemented_flags,
+                    f"{filename} set-research flags must match parser exactly",
                 )
                 env_section = self._details(filename, env_summary)
                 for variable in (contracts.ENV_HFLOW_RESEARCH_DIR, contracts.ENV_HFLOW_RESEARCH_CONTEXT):

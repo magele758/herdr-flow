@@ -411,10 +411,14 @@ def _validate_topic_subpath(raw: str, *, allow_nested: bool = True, forbid_summa
     text = raw.strip()
     if not text or "\0" in text or any(ord(ch) < 32 for ch in text):
         raise ResearchPathError(f"Invalid relative subpath: {raw!r}")
-    if text.startswith(("/", "\\")) or ntpath.splitdrive(text)[0] or text.startswith(("//", "\\\\")):
+    if "\\" in text:
+        raise ResearchPathError(
+            f"Destination subpath must not contain backslash '\\\\': {raw!r} (pass --as to rename)"
+        )
+    if text.startswith("/") or ntpath.splitdrive(text)[0] or text.startswith("//"):
         raise ResearchPathError(f"Subpath must be relative: {raw!r}")
     parts: list[str] = []
-    for seg in text.replace("\\", "/").split("/"):
+    for seg in text.split("/"):
         if seg in ("", "."):
             continue
         if seg == "..":
@@ -428,6 +432,31 @@ def _validate_topic_subpath(raw: str, *, allow_nested: bool = True, forbid_summa
         raise ResearchPathError(f"Nested path is not allowed here: {raw!r}")
     if forbid_summary and len(parts) == 1 and parts[0].lower() == SUMMARY_FILENAME.lower():
         raise ResearchPathError(f"Target filename must not overwrite {SUMMARY_FILENAME}")
+    return tuple(parts)
+
+
+def _validate_worktree_rel_path(raw: str) -> tuple[str, ...]:
+    """Validate an explicit ``--path`` relative to a worktree without converting literal POSIX backslashes."""
+    if not isinstance(raw, str):
+        raise ResearchPathError(f"Worktree path must be a string, got {type(raw).__name__}")
+    text = raw
+    if not text or not text.strip() or "\0" in text or any(ord(ch) < 32 for ch in text):
+        raise ResearchPathError(f"Invalid worktree relative path: {raw!r}")
+    if os.sep != "/":
+        return _validate_topic_subpath(raw, allow_nested=True, forbid_summary=False)
+    if text.startswith("/") or ntpath.splitdrive(text)[0]:
+        raise ResearchPathError(f"Worktree path must be relative: {raw!r}")
+    parts: list[str] = []
+    for seg in text.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            raise ResearchPathError(f"Worktree path must not contain '..': {raw!r}")
+        if seg.lower() in FORBIDDEN_RESEARCH_ROOTS:
+            raise ResearchPathError(f"Worktree path contains forbidden component {seg!r}: {raw!r}")
+        parts.append(seg)
+    if not parts:
+        raise ResearchPathError(f"Worktree path must not be empty or '.': {raw!r}")
     return tuple(parts)
 
 
@@ -2579,7 +2608,7 @@ def _walk_external_dir_nofollow(
 
 
 def _strip_research_topic_prefix(rel_posix: str, research_dir: str) -> str:
-    norm = rel_posix.replace("\\", "/").lstrip("/")
+    norm = rel_posix.lstrip("/")
     prefix = f"{research_dir}/"
     if norm.startswith(prefix):
         rest = norm[len(prefix) :]
@@ -2703,7 +2732,7 @@ def _collect_from_worktree(
     rel_targets: list[str] = []
     if worktree_paths:
         for raw_rel in worktree_paths:
-            parts = _validate_topic_subpath(raw_rel, allow_nested=True, forbid_summary=False)
+            parts = _validate_worktree_rel_path(raw_rel)
             rel_posix = "/".join(parts)
             if is_root_index_rel(rel_posix, research_dir):
                 raise ResearchPathError(f"Refusing to promote generated root index: {rel_posix}")
@@ -3261,7 +3290,44 @@ def promote_research(
         if not topic_created
         else []
     )
-    existing_disk_cf: dict[str, str] = {doc.casefold(): doc for doc in existing_disk_all}
+    existing_disk_cf: dict[str, str] = {}
+    for doc in existing_disk_all:
+        key = doc.casefold()
+        if key not in existing_disk_cf or doc == SUMMARY_FILENAME:
+            existing_disk_cf[key] = doc
+
+    disk_bytes_by_key: dict[str, bytes | None] = {}
+    _auto_summary_fm_keys = frozenset({
+        "schema_version", "topic_id", "title", "date", "status",
+        "summary", "run_ids", "base_sha", "documents", "updated_at",
+    })
+
+    def _summary_matches_promoted_disk(existing_raw: bytes | None, cand_raw: bytes) -> bool:
+        if existing_raw is None:
+            return False
+        try:
+            disk_text = existing_raw.decode("utf-8")
+            cand_text = cand_raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        disk_fm, disk_body = parse_frontmatter(disk_text)
+        cand_fm, cand_body = parse_frontmatter(cand_text)
+        if not disk_fm or not cand_body.strip():
+            return False
+        if disk_body.lstrip("\n").rstrip("\n") != cand_body.lstrip("\n").rstrip("\n"):
+            return False
+        if cand_fm:
+            for key, val in cand_fm.items():
+                if key == "updated_at":
+                    continue
+                if disk_fm.get(key) != val:
+                    return False
+            return True
+        return (
+            set(disk_fm.keys()) <= _auto_summary_fm_keys
+            and not _scalar_str(disk_fm.get("summary"))
+            and (_scalar_str(disk_fm.get("status")).lower() or "active") == "active"
+        )
 
     for cand, violations in zip(candidates, item_violations):
         dest_rel = _route_destination_rel(
@@ -3277,15 +3343,23 @@ def promote_research(
                 existing_bytes = read_regular_contained(
                     resolution.workspace_root, dest_parts, max_bytes=MAX_RESEARCH_FILE_BYTES,
                 )
+                disk_bytes_by_key[dest_key] = existing_bytes
                 disk_shas[dest_key] = hashlib.sha256(existing_bytes).hexdigest()
             except FileNotFoundError:
+                disk_bytes_by_key[dest_key] = None
                 disk_shas[dest_key] = None
 
         existing_sha = reserved_dests[dest_key] if dest_key in reserved_dests else disk_shas[dest_key]
         idx = len(planned_writes)
 
         if existing_sha is not None:
-            if existing_sha == cand.sha256:
+            is_idempotent_summary = (
+                dest_key == SUMMARY_FILENAME.casefold()
+                and dest_key not in reserved_dests
+                and disk_rel == SUMMARY_FILENAME
+                and _summary_matches_promoted_disk(disk_bytes_by_key.get(dest_key), cand.data)
+            )
+            if existing_sha == cand.sha256 or is_idempotent_summary:
                 dest_rel = reserved_dest_names.get(dest_key, disk_rel)
                 status = "unchanged"
                 active_by_dest.setdefault(dest_key, []).append(idx)
@@ -3354,7 +3428,9 @@ def promote_research(
     promoted_summary_plan = next(
         (
             plan for plan in reversed(planned_writes)
-            if not plan.superseded and plan.dest_rel.casefold() == SUMMARY_FILENAME.casefold()
+            if not plan.superseded
+            and plan.status != "unchanged"
+            and plan.dest_rel.casefold() == SUMMARY_FILENAME.casefold()
         ),
         None,
     )
@@ -3716,18 +3792,23 @@ def _classify_research_write_scope(
     metacharacters in custom research roots and meaningful whitespace in scopes are
     never misinterpreted.
     """
-    entries: list[tuple[str, bool]] = []
-    for raw in allowed_paths:
-        text = str(raw or "")
-        if not text:
-            continue
-        trailing_slash = text.endswith("/")
-        parts = [p for p in text.split("/") if p and p != "."]
-        if not parts:
-            return "dir", []  # "." or "./" covers the entire repo
-        entries.append(("/".join(parts), trailing_slash))
-    if not entries:
+    non_empty_raw = [str(raw or "") for raw in allowed_paths if str(raw or "")]
+    if not non_empty_raw:
         return "dir", []
+
+    entries: list[tuple[str, bool]] = []
+    for text in non_empty_raw:
+        if text.startswith("/") or "\\" in text or "\0" in text or ntpath.splitdrive(text)[0]:
+            continue  # Invalid absolute/backslash scope pattern: fail closed instead of normalizing to relative.
+        trailing_slash = text.endswith("/")
+        raw_parts = [p for p in text.split("/") if p and p != "."]
+        if any(p == ".." for p in raw_parts):
+            continue
+        if not raw_parts:
+            return "dir", []  # "." or "./" covers the entire repo
+        entries.append(("/".join(raw_parts), trailing_slash))
+    if not entries:
+        return "none", []
 
     target = research_dir.strip("/")
     escaped_target = _escape_glob_literal(target)
@@ -3831,8 +3912,11 @@ def build_worker_research_persistence_directive(
         )
 
     if scope_mode == "files":
+        def _format_scope_pattern(pattern: str) -> str:
+            return pattern.replace("\r", " ").replace("\n", " ").replace("`", "")[:240]
+
         allowed_files_desc = "、".join(
-            f"`{_clean_single_line(p, max_len=240).replace('`', '')}`" for p in matched_files
+            f"`{_format_scope_pattern(p)}`" for p in matched_files
         )
         all_exact_files = all(
             not p.endswith("/")
@@ -4079,6 +4163,7 @@ def discover_worktree_research(
 
     status_res = _run_git(
         wt,
+        "--literal-pathspecs",
         "--no-optional-locks",
         "status",
         "--porcelain=v1",
@@ -4121,6 +4206,7 @@ def discover_worktree_research(
     if clean_base and not clean_base.startswith("-"):
         diff_res = _run_git(
             wt,
+            "--literal-pathspecs",
             "diff",
             "--name-only",
             "-z",
@@ -4460,17 +4546,24 @@ def salvage_worktree_research(
                 publish_files.append(("research_salvage", wt.joinpath(*rel.split("/"))))
         else:
             staged_dir = Path(tempfile.mkdtemp(prefix=".salvage-", dir=run_dir))
-            used_names: set[str] = set()
+            used_names_cf: set[str] = set()
             for rel, data in verified_payloads:
                 base_name = Path(rel).name.replace("\\", "_") or "salvaged"
                 name = base_name
                 counter = 2
-                while name in used_names:
+                while name.casefold() in used_names_cf or (staged_dir / name).exists():
                     name = f"{counter}-{base_name}"
                     counter += 1
-                used_names.add(name)
+                used_names_cf.add(name.casefold())
                 dest = staged_dir / name
-                dest.write_bytes(data)
+                fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    handle = os.fdopen(fd, "wb")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                with handle:
+                    handle.write(data)
                 publish_files.append(("research_salvage", dest))
 
         manifest = mem.publish_artifact(
