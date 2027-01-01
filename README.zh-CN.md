@@ -553,15 +553,15 @@ hflow compute clear-cache --repo .                        # 清理当前仓库�
 
 将调研、架构设计、RFC 与分析报告沉淀在目标仓库内，避免散落在临时或工具私有目录：
 
-- **7 级目录解析与路径围栏**：按优先级从高到低解析项目研究目录：`--research-dir` > `ExecutionSpec.research.root_dir` > `HFLOW_RESEARCH_DIR` > 仓库 `.hflow/research.json` > 命中的 `$HFLOW_HOME/rules/<pack>/rule.json` > `$HFLOW_HOME/config.json` 的 `research` > `docs/research`。所有读写均执行逐层 `O_NOFOLLOW` 围栏，拒绝绝对路径、`..` 与禁用目录。（提示：`qa_closeout.py` 与 `delivery.py` 在脏树暂存/自动提交时会忽略 `.hflow/`，如需共享 `.hflow/research.json` 请显式提交到 Git。）
+- **7 级目录解析与路径围栏**：按优先级从高到低解析项目研究目录：`--research-dir` > `ExecutionSpec.research.root_dir` > `HFLOW_RESEARCH_DIR` > 仓库 `.hflow/research.json` > 命中的 `$HFLOW_HOME/rules/<pack>/rule.json` > `$HFLOW_HOME/config.json` 的 `research` > `docs/research`。配置文件（`.hflow/research.json`、`rule.json`、`$HFLOW_HOME/config.json`）、`ExecutionSpec.research.root_dir` 与 `HFLOW_RESEARCH_DIR` 拒绝绝对路径；CLI `--research-dir` 支持工作区内绝对路径（归一化为仓库相对路径），且所有读写仍执行逐层 `O_NOFOLLOW` 围栏，拒绝 `..`、符号链接与禁用目录。（提示：`qa_closeout.py` 与 `delivery.py` 在脏树暂存/自动提交时会忽略 `.hflow/`，如需共享 `.hflow/research.json` 请显式提交到 Git。）
 - **标准主题结构与幂等索引**：主题目录固定为 `<research_dir>/<YYYY-MM-DD>-<slug>/`，含受限 YAML 1.2 frontmatter、`SUMMARY.md` 与哨兵围栏管理的幂等 `INDEX.md`（`<!-- hflow-research-index:start -->` / `<!-- hflow-research-index:end -->`）。通过 `hflow research init|list|show|index|promote` 管理（`list` 与 `show` 属于 Worker 只读数据面；`init`、`index`、`promote` 仅限主控）。`promote` 支持从 run 产物/笔记（`--from-run`）、隔离 worktree（`--from-worktree`）或外部文件（`--from`）沉淀，内置 SHA-256 幂等去重、冲突策略（`--overwrite` / `--rename-on-conflict`）与隐私检查（`--privacy-check block|warn|off`）；本机默认策略通过 `hflow config set-research` 配置。
 - **简报规范与连续上下文注入**：非 mock Worker 简报自动注入按角色和写范围定制的 `[项目内研究文档沉淀规范]`，严禁将报告写入 `.claude/`、`~/.claude/plans/`、宿主 `brain/scratch`、`/tmp` 等目录；非 `qa_fix`、非 mock Worker 还会注入有界且已脱敏的只读 `[项目已有研究索引摘要]`（源自 `INDEX.md` 主题，默认 `max_context_topics=8`、`max_context_chars=1600`，可用 `HFLOW_RESEARCH_CONTEXT=0|1` 覆盖）。
 - **自动索引、抢救与清理保护**：`auto_index_on_closeout` 开启且研究目录有变更时，`closeout` 与 `deliver` 自动刷新 `INDEX.md`。`worktree_gc.py` 在未显式 `hflow stop --apply --discard-unmerged` 时保护含未沉淀研究文件的 worktree（原因 `unpromoted_research`）；`salvage_worktree_research()` 在强删前将未合并/未跟踪/被忽略研究文件归档为 `research_salvage` 产物（默认 `preserve_race_losers=true`）；`hflow prune` 默认保护未沉淀研究产物，并输出带 `promote` 提示的 `unpromoted_research` 提醒。
 
 ### sTLA+ 形式化验证（`formal/`）
 
-- **4 份有界规格、25 个负向变异**：[`formal/`](formal/) 对 `herdr-flow` 最高风险并发状态机进行 sTLA+ 建模（`DeliveryGuardrails`、`DagSpeculativePipeline` 含 3 种基线模式、`WorktreeGcSafety` 与 `ComputePoolLease`），共 **6** 组基线 TLC 配置、**25** 个负向变异对照（`4 + 4 + 9 + 8`）以证明每条不变量/时序属性在护栏被破坏时确实触发、**4** 份白话视图模块（`formal/views/*.view.mjs`）以及记录 `sync_commit` 与 `19` 项已知源码问题的 `formal/manifest.json`。
-- **零依赖校验器与优雅跳过**：运行 `make test-formal`（执行 `python3 scripts/formal_check.py --require-stla`）、`python3 scripts/formal_check.py --list` 或 `python3 scripts/formal_check.py --spec <id> --skip-mutations --json`。按 `--stla-bin` > `HFLOW_STLA_BIN` > `PATH` > `~/.local/bin/stla` 查找 `stla`；TLC 在临时 `-metadir` 中以 `-workers 1 -noGenerateSpecTE` 运行（不在仓库残留 `states/` 或 `*_TTrace_*`）；未加 `--require-stla` 且缺少 `stla` 时以 `0` 退出并返回 `status="skipped_no_stla"`。
+- **4 份有界规格、27 个负向变异**：[`formal/`](formal/) 对 `herdr-flow` 最高风险并发状态机进行 sTLA+ 建模（`DeliveryGuardrails`、`DagSpeculativePipeline` 含 3 种基线模式、`WorktreeGcSafety` 与 `ComputePoolLease`），共 **6** 组基线 TLC 配置、**27** 个负向变异对照（`4 + 6 + 9 + 8`，在 `DagSpeculativePipeline` 上新增 `drop_sibling_cancel` 与 `wrong_merge_finish`）以证明每条不变量/时序属性在护栏被破坏时确实触发、**4** 份白话视图模块（`formal/views/*.view.mjs`）以及记录 `sync_commit` 与 `19` 项已知源码问题的 `formal/manifest.json`。
+- **零依赖校验器与优雅跳过**：运行 `make test-formal`（执行 `python3 scripts/formal_check.py --require-stla`）、`python3 scripts/formal_check.py --list` 或 `python3 scripts/formal_check.py --spec <id> --skip-mutations --json`。按 `--stla-bin` > `HFLOW_STLA_BIN` > `PATH` > `~/.local/bin/stla` 查找 `stla`（将 `PATH` 中发现的相对路径二进制解析为绝对路径）；遇到空清单时 fail-closed（`status="invalid_manifest"`，退出码 `1`）；TLC 在临时 `-metadir` 中以 `-workers 1 -noGenerateSpecTE` 运行（不在仓库残留 `states/` 或 `*_TTrace_*`）；未加 `--require-stla` 且缺少 `stla` 时以 `0` 退出并返回 `status="skipped_no_stla"`。
 - **仓内本地 Skill**：[`.agents/skills/verify-herdr-flow-formal/SKILL.md`](.agents/skills/verify-herdr-flow-formal/SKILL.md) 汇总了白话属性表、覆盖映射、漂移维护流程与如实记录的已知问题。该 Skill 仅保留在**本仓库内**，**不会**被 `scripts/build.py --install` 自动同步到宿主目录。
 
 <a id="quick-start"></a>
@@ -964,7 +964,7 @@ mods/hflow-graph/         Herdr Desktop GPUI 图谱 Mod（gpui-kit JS 贝塞尔 
 mods/hflow-workers/       Herdr Desktop GPUI 浮层 Mod（隐藏 Worker 列表、终端聚焦与 2×2 实况墙）
 skill/SKILL.md            主控操作手册（队形、多 Wave、自主交付与 UI 验证闭环）
 rules/AGENTS.md           主控与 Worker 自动协同规则
-formal/                   有界 sTLA+ 规格（4 份规格、25 个变异、manifest.json）与 views/*.view.mjs
+formal/                   有界 sTLA+ 规格（4 份规格、27 个变异、manifest.json）与 views/*.view.mjs
 .agents/skills/verify-herdr-flow-formal/SKILL.md  仓内形式化验证 Skill（不随 build.py 安装）
 scripts/                  build.py（单文件打包）、check.py（阶梯测试）、formal_check.py（sTLA+ 校验器）、install.sh
 tests/                    标准库 unittest 套件 + 严格脱敏故障夹具

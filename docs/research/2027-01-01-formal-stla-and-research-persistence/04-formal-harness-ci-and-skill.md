@@ -111,7 +111,7 @@ Single source of truth for:
 1. **`Makefile`**: Add `test-formal` to `.PHONY` and target:
    ```makefile
    test-formal:
-   	$(PYTHON) scripts/formal_check.py --require-stla
+       $(PYTHON) scripts/formal_check.py --require-stla
    ```
 2. **`tests/test_formal_verification.py`** (appended at the END of `scripts/check.py:TIERS["l0"]`, never disturbing Skydive/Koto adjacency):
    - Always runs (even without `stla`):
