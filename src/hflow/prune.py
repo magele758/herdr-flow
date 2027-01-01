@@ -3328,11 +3328,44 @@ def _scan_evolve(
     return chosen
 
 
+def _collect_protected_dest_inodes(targets_by_run: dict[str, _ShaDestinations]) -> set[tuple[int, int]]:
+    """Collect live ``(st_dev, st_ino)`` pairs for all verified promoted research destinations."""
+    inodes: set[tuple[int, int]] = set()
+    try:
+        from . import research as research_mod
+    except Exception:
+        return inodes
+    seen_pairs: set[tuple[str, str]] = set()
+    for targets_map in targets_by_run.values():
+        for dests in targets_map.values():
+            for raw_repo, raw_dest in dests:
+                pair = (str(raw_repo or "").strip(), str(raw_dest or "").replace("\\", "/").strip("/"))
+                if not pair[0] or not pair[1] or pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
+                parts = [p for p in pair[1].split("/") if p]
+                if not parts or any(p in (".", "..") or "\x00" in p for p in parts):
+                    continue
+                repo_path = Path(pair[0]).expanduser()
+                try:
+                    if repo_path.is_symlink() or not repo_path.is_dir():
+                        continue
+                    fd, st_info = research_mod.open_regular_contained_nofollow(repo_path.resolve(), tuple(parts))
+                    try:
+                        inodes.add((st_info.st_dev, st_info.st_ino))
+                    finally:
+                        os.close(fd)
+                except Exception:
+                    continue
+    return inodes
+
+
 def _apply_run_items(
     items: list[PruneItem], *, evolve_homes: tuple[Path, ...] = (),
     policy: PrunePolicy | None = None,
     research_digests: dict[str, str] | None = None,
     research_destinations: dict[str, list[tuple[str, str]]] | None = None,
+    protected_dest_inodes: set[tuple[int, int]] | None = None,
 ) -> tuple[int, int, list[str]]:
     deleted = 0
     reclaimed = 0
@@ -3406,6 +3439,13 @@ def _apply_run_items(
                     raise OSError("refused non-media path")
                 if not path.is_file():
                     raise OSError("media file missing")
+                if (
+                    protected_dest_inodes
+                    and not (policy is not None and policy.include_research_artifacts)
+                ):
+                    cur_st = os.lstat(path)
+                    if (cur_st.st_dev, cur_st.st_ino) in protected_dest_inodes:
+                        raise OSError("refused deleting live promoted research destination")
                 if research_digests and item.path in research_digests:
                     expected_sha = research_digests[item.path]
                     dests = (research_destinations or {}).get(item.path) or []
@@ -4192,6 +4232,9 @@ def _collect(
                     active_set.add(run_id)
                     active_ids.append(run_id)
             if run_id in active_set:
+                active_targets, _, _ = _research_run_state(opened, run_id)
+                if active_targets:
+                    research_targets_by_run[run_id] = active_targets
                 continue
             if policy.include_scratch:
                 if scratch.is_symlink():
@@ -4229,7 +4272,21 @@ def _collect(
                     manifests=manifests,
                     include_research_artifacts=policy.include_research_artifacts,
                 ))
+    protected_dest_inodes = (
+        set() if policy.include_research_artifacts else _collect_protected_dest_inodes(research_targets_by_run)
+    )
     if policy.include_media:
+        if protected_dest_inodes:
+            filtered_media: list[_Media] = []
+            for m_item in media:
+                try:
+                    m_st = os.lstat(m_item.path)
+                    if (m_st.st_dev, m_st.st_ino) in protected_dest_inodes:
+                        continue
+                except OSError:
+                    continue
+                filtered_media.append(m_item)
+            media = filtered_media
         items.extend(_select_media(media, policy, now))
 
     if policy.include_rule_evidence:
@@ -4369,6 +4426,7 @@ def _collect(
                 for item in media
                 if item.research_kind in _research_kinds()
             },
+            protected_dest_inodes=protected_dest_inodes,
         )
         errors.extend(apply_errors)
         tmp_items = [item for item in items if item.kind == "tmp"]

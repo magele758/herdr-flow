@@ -914,9 +914,10 @@ def _atomic_write_contained_with_stat(
             if preserve_mode is not None
             else (stat.S_IMODE(existing_leaf_st.st_mode) if existing_leaf_st is not None else None)
         )
-        # Create staging file privately when preserving an explicit/existing mode; for brand-new
-        # files let os.open(0o644) obey the process umask without ever widening permissions.
-        open_mode = 0o600 if effective_mode is not None else 0o644
+        # Create staging file with zero permissions on POSIX when preserving an explicit/existing
+        # mode so we never transiently grant extra owner bits (e.g. for 0400/0200 files); for
+        # brand-new files let os.open(0o644) obey the process umask without ever widening.
+        open_mode = (0o000 if os.sep == "/" else 0o600) if effective_mode is not None else 0o644
         tmp_name: str | None = None
         tmp_fd: int | None = None
         try:
@@ -965,14 +966,21 @@ def _atomic_write_contained_with_stat(
                         f"Cannot atomically create exclusive target {'/'.join(parts)}: {exc}"
                     ) from exc
                 # Unlink staging name BEFORE reading final post-publication ctime so link-count
-                # drop is already reflected in written_stat; fail closed if unlink fails so no
-                # hidden hardlink is silently stranded.
+                # drop is already reflected in written_stat; if staging unlink fails, roll back
+                # the just-linked leaf (only if it still points to our exact staging inode) and
+                # fail closed so neither a hidden hardlink nor an unpublished leaf is left behind.
                 try:
                     os.unlink(tmp_name, dir_fd=dir_fd)
                     tmp_name = None
                 except FileNotFoundError:
                     tmp_name = None
                 except OSError as exc:
+                    try:
+                        cur_leaf_st = os.lstat(leaf, dir_fd=dir_fd)
+                        if (cur_leaf_st.st_dev, cur_leaf_st.st_ino) == (fst.st_dev, fst.st_ino):
+                            os.unlink(leaf, dir_fd=dir_fd)
+                    except OSError:
+                        pass
                     raise ResearchPathError(
                         f"Unable to remove temporary staging hardlink for {'/'.join(parts)}: {exc}"
                     ) from exc
@@ -1337,6 +1345,7 @@ def _rollback_index_if_unchanged(
 
             if had_before and prior_bytes is not None:
                 restore_mode = stat.S_IMODE(prior_mode) if prior_mode is not None else stat.S_IMODE(os.fstat(cur_fd).st_mode)
+                rb_open_mode = 0o000 if os.sep == "/" else 0o600
                 tmp_name: str | None = None
                 tmp_fd: int | None = None
                 try:
@@ -1344,7 +1353,7 @@ def _rollback_index_if_unchanged(
                         cand = f".hflow-rollback-{os.getpid()}-{uuid.uuid4().hex[:12]}"
                         try:
                             tmp_fd = os.open(
-                                cand, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd,
+                                cand, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, rb_open_mode, dir_fd=dir_fd,
                             )
                             tmp_name = cand
                             break
@@ -2430,6 +2439,7 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
         paragraph_lines.clear()
 
     # CommonMark line endings are strictly CRLF, LF, or CR — never split on U+2028/U+2029/etc.
+    html_block_end_re: re.Pattern[str] | None = None
     for raw_line in (m.group(0) for m in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", existing) if m.group(0)):
         line = raw_line.rstrip("\r\n")
         stripped = line.strip(" \t\r\n")
@@ -2437,6 +2447,11 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
             if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
                 fence_char = ""
                 fence_len = 0
+            offset += len(raw_line)
+            continue
+        if html_block_end_re is not None:
+            if html_block_end_re.search(line):
+                html_block_end_re = None
             offset += len(raw_line)
             continue
         if in_indented_code:
@@ -2458,6 +2473,25 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
                 fence_len = len(marker)
                 offset += len(raw_line)
                 continue
+        # CommonMark §4.6 HTML block Type 1 (<pre>, <script>, <style>, <textarea>)
+        html1_match = re.match(r"^ {0,3}<(pre|script|style|textarea)(?:[ \t>]|$)", line, re.IGNORECASE)
+        if html1_match:
+            _flush_paragraph()
+            end_re = re.compile(rf"</{html1_match.group(1)}>", re.IGNORECASE)
+            if not end_re.search(line):
+                html_block_end_re = end_re
+            offset += len(raw_line)
+            continue
+        # CommonMark §4.6 HTML block Type 2 multi-line HTML comment (excluding our exact sentinels)
+        if (
+            re.match(r"^ {0,3}<!--", line)
+            and stripped not in (INDEX_START_MARKER, INDEX_END_MARKER)
+            and "-->" not in line[line.index("<!--") + 4 :]
+        ):
+            _flush_paragraph()
+            html_block_end_re = re.compile(r"-->")
+            offset += len(raw_line)
+            continue
         if not stripped:
             _flush_paragraph()
             offset += len(raw_line)
@@ -2919,11 +2953,13 @@ def init_topic(
         if not doc_exists:
             created_files.append(f"{resolution.relative_dir}/{topic_id}/{'/'.join(doc_parts)}")
 
-    # Validate existing INDEX.md sentinel integrity BEFORE dry_run or creating any scaffold files
+    # Validate existing root index sentinel integrity (matching exact on-disk casing such as
+    # lowercase index.md on case-sensitive FS) BEFORE dry_run or creating any scaffold files.
+    preflight_index_leaf = _resolve_existing_index_leaf(resolution.workspace_root, research_parts)
     try:
         existing_index_raw = read_regular_contained(
-            resolution.workspace_root, (*research_parts, INDEX_FILENAME),
-        ).decode("utf-8", errors="replace")
+            resolution.workspace_root, (*research_parts, preflight_index_leaf),
+        ).decode("utf-8", errors="surrogateescape")
     except FileNotFoundError:
         existing_index_raw = None
     if existing_index_raw is not None:
@@ -4386,11 +4422,13 @@ def _execute_promote_phases_2_and_3(
     prospective_all_topics.sort(key=lambda t: t.date, reverse=True)
     prospective_index_block = _render_index_block(prospective_all_topics)
 
-    # Pre-check existing INDEX.md sentinel integrity BEFORE privacy/dry_run or any writes
+    # Pre-check existing root index sentinel integrity (matching exact on-disk casing such as
+    # lowercase index.md on case-sensitive FS) BEFORE privacy/dry_run or any writes.
+    preflight_index_leaf = _resolve_existing_index_leaf(resolution.workspace_root, research_parts)
     try:
         existing_index_raw = read_regular_contained(
-            resolution.workspace_root, (*research_parts, INDEX_FILENAME),
-        ).decode("utf-8", errors="replace")
+            resolution.workspace_root, (*research_parts, preflight_index_leaf),
+        ).decode("utf-8", errors="surrogateescape")
     except FileNotFoundError:
         existing_index_raw = None
     if existing_index_raw is not None:

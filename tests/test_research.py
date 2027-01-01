@@ -3850,9 +3850,19 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             return data
 
         snap_rr: dict[str, Any] = {}
-        with patch.object(os, "read", side_effect=edit_during_sync_read):
+        with (
+            patch.object(os, "read", side_effect=edit_during_sync_read),
+            patch.object(
+                research,
+                "_atomic_write_contained_with_stat",
+                wraps=research._atomic_write_contained_with_stat,
+            ) as atomic_spy,
+        ):
             research.sync_index(self.repo, snapshot_out=snap_rr)
         self.assertTrue(did_rr["done"])
+        # Immediate post-read fstat/ctime check inside _read_existing_index retried BEFORE calling
+        # _atomic_write_contained_with_stat, so the writer ran exactly once!
+        self.assertEqual(atomic_spy.call_count, 1)
         self.assertEqual(snap_rr["prior_bytes"], b"# ReadRace 2222\n")
         self.assertIn(b"# ReadRace 2222", sync_idx.read_bytes())
 
@@ -3898,17 +3908,36 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             age_secs=90 * 86400, reason="media_age", run_id=ext_run,
         )
 
-        # Case 1: destination mutated in-place (same size/mtime) during destination hash
+        # Case 1 (via public run_prune): destination mutated in-place (same size/mtime) AFTER hashing
+        # completes (right before st_after_open fstat check during apply!) so ordinary digest matching
+        # ALREADY passed and ONLY the post-hash st_ctime_ns check can block deletion.
         real_match = hflow_prune._matches_promoted_destination
         real_fstat = os.fstat
         mutated_dest = {"done": False}
-        fstat_hits = {"n": 0}
+        in_apply_dest_check = {"active": False}
+        apply_dest_fstats = {"n": 0}
+        dest_check_seq = {"n": 0}
 
-        def mutate_dest_before_fstat_recheck(fd):
+        def track_apply_dest_check(*args, **kwargs):
+            if kwargs.get("source_dev_ino") is not None:
+                dest_check_seq["n"] += 1
+                if dest_check_seq["n"] == 2:
+                    in_apply_dest_check["active"] = True
+                    try:
+                        return real_match(*args, **kwargs)
+                    finally:
+                        in_apply_dest_check["active"] = False
+            return real_match(*args, **kwargs)
+
+        def mutate_dest_after_hash_before_ctime_recheck(fd):
             st_val = real_fstat(fd)
-            if (st_val.st_dev, st_val.st_ino) == (orig_dest_st.st_dev, orig_dest_st.st_ino):
-                fstat_hits["n"] += 1
-                if fstat_hits["n"] == 2 and not mutated_dest["done"]:
+            if in_apply_dest_check["active"] and (st_val.st_dev, st_val.st_ino) == (
+                orig_dest_st.st_dev, orig_dest_st.st_ino,
+            ):
+                apply_dest_fstats["n"] += 1
+                # Call 1 = open_regular_contained_nofollow, Call 2 = st_open (pre-hash),
+                # Call 3 = st_after_open (POST-hash, AFTER stream.read() hashed original bytes!).
+                if apply_dest_fstats["n"] == 3 and not mutated_dest["done"]:
                     mutated_dest["done"] = True
                     time.sleep(0.002)
                     with dest_file.open("r+b") as h:
@@ -3918,16 +3947,15 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                     return real_fstat(fd)
             return st_val
 
-        with patch.object(os, "fstat", side_effect=mutate_dest_before_fstat_recheck):
-            del_c1, _, err_c1 = hflow_prune._apply_run_items(
-                [ext_item],
-                policy=policy_prune_ext,
-                research_digests={str(src_art): ext_sha},
-                research_destinations={str(src_art): [(str(self.repo), dest_rel)]},
-            )
+        with (
+            patch.object(hflow_prune, "_matches_promoted_destination", side_effect=track_apply_dest_check),
+            patch.object(os, "fstat", side_effect=mutate_dest_after_hash_before_ctime_recheck),
+        ):
+            rep_c1 = hflow_prune.run_prune(policy_prune_ext, ledger=ext_ledger, apply=True)
         self.assertTrue(mutated_dest["done"])
-        self.assertEqual(del_c1, 0)
-        self.assertTrue(err_c1)
+        self.assertEqual(dest_check_seq["n"], 2)
+        self.assertEqual(rep_c1.deleted_count, 0)
+        self.assertTrue(rep_c1.errors)
         self.assertTrue(src_art.is_file())
 
         # Case 2: source replaced DURING destination hash inside _verify_and_unlink_research_media
@@ -3953,9 +3981,11 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         self.assertTrue(any("changed during verification" in e for e in rep_c2.errors), rep_c2.errors)
         self.assertEqual(src_art.read_bytes(), b"\x89PNG\r\n\x1a\nNEW-UNPROMOTED")
 
-        # P1 #8: Exclusive write fails closed if unlinking the staging hardlink raises OSError.
+        # P1 #8 + vrd-ea3f P0 #1: Exclusive write fails closed AND rolls back the newly linked leaf
+        # (never leaving a published file behind on error) if unlinking the staging hardlink raises OSError.
         real_unlink = os.unlink
         fail_staging_unlink = {"done": False}
+        excl_target = self.repo / "docs/research/2027-01-01-priv/excl-fail.md"
 
         def fail_once_on_staging(path_arg, *args, **kwargs):
             if str(path_arg).startswith(".hflow-research-") and not fail_staging_unlink["done"]:
@@ -3969,3 +3999,129 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                     self.repo, ("docs", "research", "2027-01-01-priv", "excl-fail.md"),
                     b"# Exclusive\n", exclusive=True,
                 )
+        self.assertFalse(excl_target.exists())
+
+    def test_vrd_ea3f_all_six_defects(self):
+        import stat
+        import time
+        from hflow import memory as hflow_memory, prune as hflow_prune
+
+        # P0 #2: Single prune run MUST NOT delete both a research artifact AND its distinct promoted
+        # destination when the configured research root overlaps project-local run storage as loose media.
+        overlap_home = self.repo / ".hflow-overlap"
+        ov_ledger = Ledger(db_path=overlap_home / "ledger.db", runs_root=overlap_home / "runs")
+        ov_mem = hflow_memory.SharedMemory(ov_ledger)
+        ov_run1 = "run-ov-source"
+        ov_run2 = "run-ov-loose"
+        ov_ledger.create_run(self.spec, run_id=ov_run1, base_sha=self.base)
+        ov_ledger.update_run_status(ov_run1, "completed")
+        ov_ledger.create_run(self.spec, run_id=ov_run2, base_sha=self.base)
+        ov_ledger.update_run_status(ov_run2, "completed")
+        src_p = ov_ledger.run_dir(ov_run1) / "chart.png"
+        src_p.parent.mkdir(parents=True, exist_ok=True)
+        src_p.write_bytes(b"\x89PNG\r\n\x1a\nOVERLAP-DEST-BYTES")
+        ov_man = ov_mem.publish_artifact(
+            ov_run1, "task-ov", "att-ov", base_sha=self.base, subject_sha=self.base,
+            files=[("figure", src_p)],
+        )
+        ov_src = Path(ov_man.entries[0].uri)
+        # Put the distinct promoted destination inside run2's artifacts dir (looks like loose media!)
+        loose_dest_dir = ov_ledger.run_dir(ov_run2) / "artifacts" / "loose-bucket"
+        loose_dest_dir.mkdir(parents=True, exist_ok=True)
+        ov_dest = loose_dest_dir / "chart.png"
+        ov_dest.write_bytes(ov_src.read_bytes())
+        ov_dest_rel = ov_dest.relative_to(self.repo).as_posix()
+        ov_ledger.append_event(
+            ov_run1, "research.promoted", "coordinator",
+            payload={
+                "repo_root": str(self.repo),
+                "promoted_files": [ov_dest_rel],
+                "sha256s": [ov_man.entries[0].sha256],
+            },
+        )
+        old_src_ts = time.time() - 90 * 86400
+        old_dest_ts = time.time() - 80 * 86400
+        os.utime(ov_src, (old_src_ts, old_src_ts))
+        os.utime(ov_dest, (old_dest_ts, old_dest_ts))
+        ov_pol = hflow_prune.PrunePolicy(
+            max_age_days=0.0, max_total_mb=0.0, runs_dir=overlap_home / "runs",
+            include_media=True, include_tmp=False, include_scratch=False,
+            include_rule_evidence=False, include_terminals=False, include_finished_terminals=False,
+            include_evolve=False,
+        )
+        ov_rep = hflow_prune.run_prune(ov_pol, ledger=ov_ledger, apply=True)
+        # Source may be pruned once destination is verified, but destination MUST survive!
+        self.assertTrue(ov_dest.is_file())
+        self.assertEqual(ov_dest.read_bytes(), b"\x89PNG\r\n\x1a\nOVERLAP-DEST-BYTES")
+        self.assertNotIn(str(ov_dest), [i.path for i in ov_rep.items])
+
+        # P0 #3: CommonMark Type 1 raw HTML block (<pre>, <script>, <style>, <textarea>) and multi-line
+        # HTML comments containing sentinel markers are ignored (handwritten prose is NEVER erased).
+        pre_doc = (
+            "# Docs\n\n<pre>\n"
+            f"{research.INDEX_START_MARKER}\n"
+            "handwritten inside pre\n"
+            f"{research.INDEX_END_MARKER}\n"
+            "</pre>\n"
+        )
+        self.assertIsNone(research._validate_index_sentinels(pre_doc))
+        pre_warnings: list[str] = []
+        spliced_pre = research._splice_index_document(pre_doc, f"{research.INDEX_START_MARKER}\nrow\n{research.INDEX_END_MARKER}", pre_warnings)
+        self.assertIn("handwritten inside pre", spliced_pre)
+
+        # P0 #4: Malformed lowercase index.md is caught during init_topic and promote_research preflight
+        # BEFORE dry_run succeeds or any files are written/overwritten (simulate case-sensitive FS via patch).
+        wt_mal = self._branch_worktree("hf-malformed-lc-preflight")
+        mal_dir = wt_mal / "docs/research"
+        mal_dir.mkdir(parents=True, exist_ok=True)
+        mal_lc = mal_dir / "index.md"
+        mal_lc.write_text(f"Broken {research.INDEX_START_MARKER} inline\n", encoding="utf-8")
+        # Force case-sensitive behavior: uppercase INDEX.md raises FileNotFoundError, lowercase index.md succeeds!
+        real_read_contained = research.read_regular_contained
+
+        def case_sensitive_read(root_arg, parts_arg, **kwargs):
+            if tuple(parts_arg)[-1] == "INDEX.md":
+                raise FileNotFoundError("case-sensitive miss for uppercase INDEX.md")
+            return real_read_contained(root_arg, parts_arg, **kwargs)
+
+        with patch.object(research, "read_regular_contained", side_effect=case_sensitive_read):
+            with self.assertRaisesRegex(research.ResearchError, "Malformed research index sentinel"):
+                research.init_topic(wt_mal, slug="mal-init", date="2027-01-01", dry_run=True)
+            existing_target = self.write(wt_mal / "docs/research/2027-01-01-ov/note.md", "ORIGINAL-BEFORE-OVERWRITE\n")
+            src_note = self.write(self.root / "new-note.md", "REPLACEMENT-BYTES\n")
+            with self.assertRaisesRegex(research.ResearchError, "Malformed research index sentinel"):
+                research.promote_research(
+                    wt_mal, topic_ref="2027-01-01-ov", from_paths=[src_note],
+                    target_name="note.md", on_conflict="overwrite",
+                )
+            self.assertEqual(existing_target.read_text(encoding="utf-8"), "ORIGINAL-BEFORE-OVERWRITE\n")
+
+        # P1 #6: Existing-file overwrite and rollback stage at 0o000 on POSIX (never granting extra
+        # owner bits absent from 0400/0200) and preserve final mode 0o400 cleanly.
+        if os.sep == "/":
+            ro_idx = self.repo / "docs/research/INDEX.md"
+            ro_idx.parent.mkdir(parents=True, exist_ok=True)
+            ro_idx.write_bytes(b"# Read-Only 0400 Notes\n")
+            os.chmod(ro_idx, 0o400)
+            opened_modes: list[int] = []
+            real_os_open = os.open
+
+            def spy_open(path_arg, flags, mode=0o777, **kwargs):
+                if str(path_arg).startswith((".hflow-research-", ".hflow-rollback-")):
+                    opened_modes.append(mode)
+                return real_os_open(path_arg, flags, mode, **kwargs)
+
+            snap_ro: dict[str, Any] = {}
+            with patch.object(os, "open", side_effect=spy_open):
+                research.sync_index(self.repo, snapshot_out=snap_ro)
+                self.assertEqual(stat.S_IMODE(ro_idx.stat().st_mode), 0o400)
+                rb_ro = research._rollback_index_if_unchanged(
+                    self.repo, "docs/research",
+                    written_stat=snap_ro["written_stat"], written_sha256=snap_ro["written_sha256"],
+                    had_before=snap_ro["had_before"], prior_bytes=snap_ro["prior_bytes"],
+                    index_name=snap_ro["index_name"], prior_mode=snap_ro["prior_mode"],
+                )
+            self.assertTrue(rb_ro)
+            self.assertEqual(stat.S_IMODE(ro_idx.stat().st_mode), 0o400)
+            self.assertTrue(opened_modes and all(m == 0o000 for m in opened_modes), opened_modes)
+            os.chmod(ro_idx, 0o644)
