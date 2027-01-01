@@ -18,9 +18,14 @@ Pure Python 3.10+ standard library (zero runtime dependencies). Manages:
 from __future__ import annotations
 
 import codecs
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import date as date_cls, datetime, timezone
 import errno
+try:
+    import fcntl
+except ImportError:  # Non-POSIX fallback
+    fcntl = None
 import hashlib
 import json
 import ntpath
@@ -31,7 +36,8 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from typing import Any, Mapping, Sequence
+import threading
+from typing import Any, Iterator, Mapping, Sequence
 import unicodedata
 from urllib.parse import quote as url_quote
 import uuid
@@ -644,12 +650,61 @@ def read_regular_contained(
         os.close(fd)
 
 
+_REPO_LOCKS_GUARD = threading.Lock()
+_REPO_LOCKS: dict[str, threading.Lock] = {}
+
+
+@contextmanager
+def _research_repo_lock(workspace_root: Path) -> Iterator[None]:
+    """Serialize concurrent research promotions on the same repo across threads and processes."""
+    key = str(workspace_root.expanduser().resolve())
+    with _REPO_LOCKS_GUARD:
+        tlock = _REPO_LOCKS.get(key)
+        if tlock is None:
+            tlock = threading.Lock()
+            _REPO_LOCKS[key] = tlock
+    with tlock:
+        lock_fd: int | None = None
+        if fcntl is not None:
+            digest = hashlib.sha256(key.encode("utf-8", errors="surrogateescape")).hexdigest()[:24]
+            lock_path = Path(tempfile.gettempdir()) / f"hflow-research-{digest}.lock"
+            try:
+                lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            except OSError:
+                if lock_fd is not None:
+                    try:
+                        os.close(lock_fd)
+                    except OSError:
+                        pass
+                    lock_fd = None
+        try:
+            yield
+        finally:
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+
+
 def atomic_write_contained(
     root: Path | str,
     rel_parts: Sequence[str] | str | Path,
     data: bytes | str,
+    *,
+    exclusive: bool = False,
 ) -> Path:
-    """Atomically write ``data`` to a contained regular file below ``root`` via ``dir_fd`` + ``O_NOFOLLOW``."""
+    """Atomically write ``data`` to a contained regular file below ``root`` via ``dir_fd`` + ``O_NOFOLLOW``.
+
+    When ``exclusive=True``, atomically refuses to overwrite an existing destination
+    (using kernel-atomic ``os.link`` with ``O_CREAT | O_EXCL`` fallback) and raises
+    ``ResearchConflictError`` if the target already exists or was created concurrently.
+    """
     root_resolved = Path(root).expanduser().resolve()
     parts = _coerce_rel_parts(rel_parts, allow_empty=False)
     payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
@@ -670,6 +725,8 @@ def atomic_write_contained(
                 return
             except OSError as exc:
                 raise ResearchPathError(f"Cannot stat target {'/'.join(parts)}: {exc}") from exc
+            if exclusive:
+                raise ResearchConflictError(f"Destination file already exists: {'/'.join(parts)}")
             if stat.S_ISLNK(st.st_mode):
                 raise ResearchPathError(f"Refusing to overwrite symbolic link: {'/'.join(parts)}")
             if not stat.S_ISREG(st.st_mode):
@@ -707,8 +764,39 @@ def atomic_write_contained(
                 tmp_fd = None
 
             _assert_leaf_safe()
-            os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-            tmp_name = None
+            if exclusive:
+                try:
+                    os.link(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                except FileExistsError as exc:
+                    raise ResearchConflictError(
+                        f"Destination file was created concurrently: {'/'.join(parts)}"
+                    ) from exc
+                except OSError as exc:
+                    if exc.errno not in (errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP):
+                        raise ResearchPathError(f"Cannot create target {'/'.join(parts)}: {exc}") from exc
+                    try:
+                        excl_fd = os.open(
+                            leaf,
+                            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                            0o644,
+                            dir_fd=dir_fd,
+                        )
+                    except FileExistsError as fexc:
+                        raise ResearchConflictError(
+                            f"Destination file was created concurrently: {'/'.join(parts)}"
+                        ) from fexc
+                    try:
+                        view = memoryview(payload)
+                        written = 0
+                        while written < len(view):
+                            written += os.write(excl_fd, view[written:])
+                        os.fchmod(excl_fd, 0o644)
+                        os.fsync(excl_fd)
+                    finally:
+                        os.close(excl_fd)
+            else:
+                os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                tmp_name = None
         finally:
             if tmp_fd is not None:
                 os.close(tmp_fd)
@@ -2610,7 +2698,7 @@ def _walk_external_dir_nofollow(
 def _strip_research_topic_prefix(rel_posix: str, research_dir: str) -> str:
     norm = rel_posix.lstrip("/")
     prefix = f"{research_dir}/"
-    if norm.startswith(prefix):
+    if norm.startswith(prefix) or norm.casefold().startswith(prefix.casefold()):
         rest = norm[len(prefix) :]
         parts = rest.split("/", 1)
         if len(parts) == 2 and parts[1]:
@@ -3153,12 +3241,25 @@ def promote_research(
 
     # Source 2: --from-worktree
     if from_worktree is not None:
+        wt_base_sha = ""
+        if not worktree_paths:
+            wt_p = Path(from_worktree).expanduser()
+            repo_head = _git_head_sha(resolution.workspace_root)
+            if repo_head and wt_p.is_dir() and not wt_p.is_symlink():
+                wt_res = wt_p.resolve()
+                mb = _run_git(wt_res, "merge-base", repo_head, "HEAD")
+                if mb.returncode == 0 and mb.stdout.strip():
+                    wt_base_sha = mb.stdout.strip()
+                else:
+                    cat = _run_git(wt_res, "cat-file", "-e", f"{repo_head}^{{commit}}")
+                    if cat.returncode == 0:
+                        wt_base_sha = repo_head
         _collect_from_worktree(
             Path(from_worktree),
             research_dir=resolution.relative_dir,
             worktree_paths=worktree_paths,
             include_ignored=include_ignored,
-            base_sha="",
+            base_sha=wt_base_sha,
             candidates=candidates,
             total_bytes=total_bytes,
             warnings=warnings,
@@ -3260,6 +3361,79 @@ def promote_research(
             violations=privacy_failures,
         )
 
+    # Phase 2 & 3: Serialize planning, conflict checks, atomic writes, and index sync per repo
+    with _research_repo_lock(resolution.workspace_root):
+        if not dry_run:
+            # Refresh topic list under the repo lock so concurrent topic creations are visible.
+            topics, _ = _scan_topics(resolution)
+            if topic_created:
+                existing_match = next(
+                    (t for t in topics if t.topic_id.casefold() == topic_id.casefold()),
+                    None,
+                )
+                if existing_match is not None:
+                    existing_topic = existing_match
+                    topic_id = existing_match.topic_id
+                    topic_parts = (*research_parts, topic_id)
+                    topic_created = False
+                else:
+                    dir_exists, _ = _lstat_contained_exists(resolution.workspace_root, topic_parts)
+                    topic_created = not dir_exists
+        return _execute_promote_phases_2_and_3(
+            resolution=resolution,
+            topics=topics,
+            warnings=warnings,
+            topic_created=topic_created,
+            existing_topic=existing_topic,
+            topic_id=topic_id,
+            topic_date=topic_date,
+            topic_slug=topic_slug,
+            research_parts=research_parts,
+            topic_parts=topic_parts,
+            candidates=candidates,
+            item_violations=item_violations,
+            selftest_mod=selftest_mod,
+            eff_privacy=eff_privacy,
+            eff_home=eff_home,
+            environ=environ,
+            spec_policy=spec_policy,
+            active_ledger=active_ledger,
+            run_id_clean=run_id_clean,
+            title=title,
+            target_name=target_name,
+            assets_subdir=assets_subdir,
+            on_conflict=on_conflict,
+            dry_run=dry_run,
+        )
+
+
+def _execute_promote_phases_2_and_3(
+    *,
+    resolution: ResearchRootResolution,
+    topics: list[TopicRecord],
+    warnings: list[str],
+    topic_created: bool,
+    existing_topic: TopicRecord | None,
+    topic_id: str,
+    topic_date: str,
+    topic_slug: str,
+    research_parts: tuple[str, ...],
+    topic_parts: tuple[str, ...],
+    candidates: list[_CandidateSource],
+    item_violations: list[list[str]],
+    selftest_mod: Any,
+    eff_privacy: str,
+    eff_home: Path | None,
+    environ: Mapping[str, str],
+    spec_policy: Any,
+    active_ledger: Any,
+    run_id_clean: str,
+    title: str,
+    target_name: str,
+    assets_subdir: bool,
+    on_conflict: str,
+    dry_run: bool,
+) -> dict[str, Any]:
     # Phase 2: Destination planning, SHA-256 idempotency, conflict validation, and overwrite superseding
     @dataclass
     class _PlannedWrite:
@@ -3301,6 +3475,12 @@ def promote_research(
         "schema_version", "topic_id", "title", "date", "status",
         "summary", "run_ids", "base_sha", "documents", "updated_at",
     })
+    _auto_rewritten_summary_keys = frozenset({
+        "topic_id", "documents", "updated_at", "run_ids", "base_sha", "schema_version",
+    })
+
+    def _norm_summary_body(text: str) -> str:
+        return text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
 
     def _summary_matches_promoted_disk(existing_raw: bytes | None, cand_raw: bytes) -> bool:
         if existing_raw is None:
@@ -3314,18 +3494,19 @@ def promote_research(
         cand_fm, cand_body = parse_frontmatter(cand_text)
         if not disk_fm or not cand_body.strip():
             return False
-        if disk_body.lstrip("\n").rstrip("\n") != cand_body.lstrip("\n").rstrip("\n"):
+        if _norm_summary_body(disk_body) != _norm_summary_body(cand_body):
+            return False
+        if set(disk_fm.keys()) - _auto_summary_fm_keys - set(cand_fm.keys()):
             return False
         if cand_fm:
             for key, val in cand_fm.items():
-                if key == "updated_at":
+                if key in _auto_rewritten_summary_keys:
                     continue
                 if disk_fm.get(key) != val:
                     return False
             return True
         return (
-            set(disk_fm.keys()) <= _auto_summary_fm_keys
-            and not _scalar_str(disk_fm.get("summary"))
+            not _scalar_str(disk_fm.get("summary"))
             and (_scalar_str(disk_fm.get("status")).lower() or "active") == "active"
         )
 
@@ -3498,7 +3679,7 @@ def promote_research(
         )
         if meta_changed:
             updated_fm["updated_at"] = utc_now_iso()
-        summary_body = body.lstrip("\n") if body.strip() else (
+        summary_body = body.replace("\r\n", "\n").replace("\r", "\n").lstrip("\n") if body.strip() else (
             f"# {topic_title_str}\n\n"
             "<!-- Summarize key findings, decisions, and references here. -->\n"
         )
@@ -3680,10 +3861,17 @@ def promote_research(
             resolution.workspace_root,
             (*topic_parts, *plan.dest_rel.split("/")),
             plan.cand.data,
+            exclusive=(on_conflict != "overwrite" and plan.status in ("created", "renamed")),
         )
 
     if will_write_summary:
-        atomic_write_contained(resolution.workspace_root, summary_parts, prospective_summary)
+        summary_exclusive = (not has_sum_on_disk) and (on_conflict != "overwrite")
+        atomic_write_contained(
+            resolution.workspace_root,
+            summary_parts,
+            prospective_summary,
+            exclusive=summary_exclusive,
+        )
 
     index_res = sync_index(
         resolution.workspace_root,
@@ -4114,6 +4302,63 @@ def format_briefing_research_context(
 # ---------------------------------------------------------------------------
 
 
+def _resolve_ondisk_dir_casing_nofollow(root_resolved: Path, parts: tuple[str, ...]) -> tuple[str, ...]:
+    """Resolve the real on-disk casing of existing directory components on case-insensitive FS.
+
+    Uses ``O_DIRECTORY | O_NOFOLLOW`` and only accepts a case-different directory entry
+    when ``(st_dev, st_ino)`` proves it refers to the exact same directory inode as the
+    configured component (so case-sensitive filesystems never alias distinct directories).
+    """
+    actual: list[str] = []
+    try:
+        cur_fd = os.open(root_resolved, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return parts
+    try:
+        for idx, seg in enumerate(parts):
+            try:
+                target_st = os.lstat(seg, dir_fd=cur_fd)
+            except OSError:
+                actual.extend(parts[idx:])
+                break
+            if not stat.S_ISDIR(target_st.st_mode):
+                actual.extend(parts[idx:])
+                break
+            chosen = seg
+            try:
+                with os.scandir(cur_fd) as it:
+                    entries = list(it)
+            except OSError:
+                entries = []
+            exact = any(e.name == seg for e in entries)
+            if not exact:
+                seg_cf = seg.casefold()
+                for entry in entries:
+                    if entry.name.casefold() != seg_cf:
+                        continue
+                    try:
+                        est = os.lstat(entry.name, dir_fd=cur_fd)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(est.st_mode) and (est.st_dev, est.st_ino) == (
+                        target_st.st_dev,
+                        target_st.st_ino,
+                    ):
+                        chosen = entry.name
+                        break
+            actual.append(chosen)
+            try:
+                next_fd = os.open(chosen, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except OSError:
+                actual.extend(parts[idx + 1 :])
+                break
+            os.close(cur_fd)
+            cur_fd = next_fd
+    finally:
+        os.close(cur_fd)
+    return tuple(actual)
+
+
 def discover_worktree_research(
     worktree_path: str | Path,
     *,
@@ -4154,7 +4399,14 @@ def discover_worktree_research(
 
     rel_dir_parts = tuple(rel_dir.split("/"))
     verify_contained_dir_nofollow(wt, rel_dir_parts)
-    prefix = f"{rel_dir}/"
+    ondisk_parts = _resolve_ondisk_dir_casing_nofollow(wt, rel_dir_parts)
+    ondisk_rel_dir = "/".join(ondisk_parts)
+    query_dirs = list(dict.fromkeys([rel_dir, ondisk_rel_dir]))
+    match_dirs = set(query_dirs)
+    match_prefixes = tuple(f"{d}/" for d in query_dirs)
+
+    def _under_research_root(path_rel: str) -> bool:
+        return path_rel in match_dirs or any(path_rel.startswith(p) for p in match_prefixes)
 
     committed_new: list[str] = []
     dirty_tracked: list[str] = []
@@ -4172,7 +4424,7 @@ def discover_worktree_research(
         "--untracked-files=all",
         "--ignored=matching",
         "--",
-        rel_dir,
+        *query_dirs,
     )
     if status_res.returncode == 0:
         for entry in status_res.stdout.split("\0"):
@@ -4182,15 +4434,28 @@ def discover_worktree_research(
             rel = entry[3:].lstrip("/")
             if rel.endswith("/"):
                 stripped = rel.rstrip("/")
-                if code == "!!" and (stripped == rel_dir or stripped.startswith(prefix)):
-                    dir_parts = tuple(p for p in stripped.split("/") if p)
-                    try:
-                        for sub in _walk_contained_rel_files_nofollow(wt, dir_parts, skip_hidden=False):
-                            ignored.append(f"{stripped}/{sub}")
-                    except ResearchPathError:
-                        pass
+                if code == "!!":
+                    if _under_research_root(stripped):
+                        dir_parts = tuple(p for p in stripped.split("/") if p)
+                        try:
+                            for sub in _walk_contained_rel_files_nofollow(wt, dir_parts, skip_hidden=False):
+                                ignored.append(f"{stripped}/{sub}")
+                        except ResearchPathError:
+                            pass
+                    else:
+                        # An ancestor directory of the research root is ignored (e.g. '/Docs/').
+                        # Walk only the research root itself rather than unrelated siblings.
+                        anc_prefix = f"{stripped}/"
+                        for target_dir in query_dirs:
+                            if target_dir.startswith(anc_prefix):
+                                dir_parts = tuple(p for p in target_dir.split("/") if p)
+                                try:
+                                    for sub in _walk_contained_rel_files_nofollow(wt, dir_parts, skip_hidden=False):
+                                        ignored.append(f"{target_dir}/{sub}")
+                                except ResearchPathError:
+                                    pass
                 continue
-            if not (rel == rel_dir or rel.startswith(prefix)):
+            if not _under_research_root(rel):
                 continue
             if code == "!!":
                 ignored.append(rel)
@@ -4199,8 +4464,8 @@ def discover_worktree_research(
             else:
                 dirty_tracked.append(rel)
     else:
-        for sub in _walk_contained_rel_files_nofollow(wt, rel_dir_parts, skip_hidden=True):
-            untracked.append(f"{rel_dir}/{sub}")
+        for sub in _walk_contained_rel_files_nofollow(wt, ondisk_parts, skip_hidden=True):
+            untracked.append(f"{ondisk_rel_dir}/{sub}")
 
     clean_base = base_sha.strip()
     if clean_base and not clean_base.startswith("-"):
@@ -4213,12 +4478,12 @@ def discover_worktree_research(
             "--diff-filter=ACMR",
             f"{clean_base}..HEAD",
             "--",
-            rel_dir,
+            *query_dirs,
         )
         if diff_res.returncode == 0 and diff_res.stdout:
             for item in diff_res.stdout.split("\0"):
                 rel = item.lstrip("/")
-                if rel and rel.startswith(prefix):
+                if rel and any(rel.startswith(p) for p in match_prefixes):
                     committed_new.append(rel)
 
     committed_new = sorted(set(committed_new))

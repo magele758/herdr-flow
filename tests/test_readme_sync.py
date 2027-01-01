@@ -148,7 +148,7 @@ class ReadmeSyncTests(unittest.TestCase):
             opt
             for action in set_research_parser._actions
             for opt in action.option_strings
-            if opt.startswith("--") and opt not in ("--help", "--json")
+            if opt.startswith("--") and opt != "--help"
         )
         self.assertTrue(implemented_flags, "Expected CLI flags on hflow config set-research")
         for filename, reference, env_summary, context_marker, research_dir_prohibition, paren_re in (

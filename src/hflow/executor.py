@@ -3525,9 +3525,8 @@ class HerdrFleetWorkerExecutor:
         removed: list[str] = []
         run_payload = {"spec": self.spec.to_dict()}
         for path, (repo, branch, base) in meta_items:
-            resolved_research_dir = ""
             try:
-                resolved_research_dir = self._research_policy_root(path, strict_config=True).relative_dir
+                self._research_policy_root(path, strict_config=True)
             except Exception:
                 # Fail closed: preserve checkout if repo research config is invalid/unreadable.
                 continue
@@ -3539,7 +3538,6 @@ class HerdrFleetWorkerExecutor:
                 base_sha=str(base or ""),
                 discard_unmerged=False,
                 run=run_payload,
-                research_dir=resolved_research_dir,
             )
             report = worktree_gc.apply_run_git_gc(plans)
             errors.extend(report.errors)

@@ -1368,9 +1368,25 @@ def _allowed_research_path(rel_path: str, allowed_paths: list[str]) -> bool:
         return False
     raw = str(rel_path or "")
     normalized = raw.lstrip("/")
+    non_bs_patterns: list[str] = []
+    for raw_pat in allowed_paths:
+        pat = str(raw_pat or "")
+        if not pat:
+            continue
+        if "\\" in pat:
+            # Literal POSIX backslash scope: match strictly via Path.is_relative_to (never translate \ -> /).
+            try:
+                if Path(normalized).is_relative_to(Path(pat)):
+                    return True
+            except ValueError:
+                pass
+            continue
+        non_bs_patterns.append(pat)
+    if not non_bs_patterns:
+        return False
     from . import memory
     try:
-        return bool(memory.path_matches_scope(normalized, allowed_paths))
+        return bool(memory.path_matches_scope(normalized, non_bs_patterns))
     except Exception:
         return False
 

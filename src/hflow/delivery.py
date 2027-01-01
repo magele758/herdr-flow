@@ -363,9 +363,24 @@ def _path_in_allowed(rel_path: str, allowed_paths: list[str]) -> bool:
         return True
     if not allowed_paths:
         return False
+    non_bs_patterns: list[str] = []
+    for raw_pat in allowed_paths:
+        pat = str(raw_pat or "")
+        if not pat:
+            continue
+        if "\\" in pat:
+            try:
+                if Path(norm_path).is_relative_to(Path(pat)):
+                    return True
+            except ValueError:
+                pass
+            continue
+        non_bs_patterns.append(pat)
+    if not non_bs_patterns:
+        return False
     from . import memory
     try:
-        return bool(memory.path_matches_scope(norm_path, allowed_paths))
+        return bool(memory.path_matches_scope(norm_path, non_bs_patterns))
     except Exception:
         # Fail closed on malformed scope patterns instead of falling back to slash-crossing fnmatch.
         return False

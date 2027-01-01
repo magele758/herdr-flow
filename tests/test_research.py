@@ -2010,17 +2010,23 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         self.assertTrue(wt_gc.is_dir())
         self.assertTrue(any("unpromoted_research" in err for err in report.errors))
 
-        # P0 #2: Configured research root starting with Git pathspec magic ':(literal)docs/research'
+        # P0 #2 + P1 #8: Configured research root starting with Git pathspec magic ':(literal)docs/research'
+        # exercises BOTH ignored-file status discovery and committed-file diff discovery.
         magic_root = ":(literal)docs/research"
-        self.write(self.repo / ".gitignore", f"/.hflow/\n/{magic_root}/\n")
+        self.write(self.repo / ".gitignore", f"/.hflow/\n/{magic_root}/2027-01-01-magic/ignored.md\n")
         self.git("add", ".gitignore")
-        self.git("commit", "-qm", "Ignore literal-magic research root")
+        self.git("commit", "-qm", "Ignore literal-magic research file")
         magic_base = self.git("rev-parse", "HEAD")
         wt_magic = self._branch_worktree("hf-magic-pathspec")
         self.write(wt_magic / ".hflow/research.json", json.dumps({"rootDir": magic_root}) + "\n")
-        magic_file = self.write(wt_magic / magic_root / "2027-01-01-magic/report.md", "# Magic Root\n")
+        magic_committed = self.write(wt_magic / magic_root / "2027-01-01-magic/committed.md", "# Magic Committed\n")
+        self.git("--literal-pathspecs", "add", "--", f"{magic_root}/2027-01-01-magic/committed.md", cwd=wt_magic)
+        self.git("commit", "-qm", "Commit under literal-magic research root", cwd=wt_magic)
+        magic_file = self.write(wt_magic / magic_root / "2027-01-01-magic/ignored.md", "# Magic Ignored\n")
         disc_magic = research.discover_worktree_research(wt_magic, research_dir=magic_root, base_sha=magic_base)
-        self.assertIn(f"{magic_root}/2027-01-01-magic/report.md", disc_magic["ignored"])
+        self.assertIn(f"{magic_root}/2027-01-01-magic/ignored.md", disc_magic["ignored"])
+        self.assertIn(f"{magic_root}/2027-01-01-magic/committed.md", disc_magic["committed_new"])
+        self.assertTrue(magic_committed.is_file())
         magic_plans = worktree_gc.plan_run_git_gc(
             self.repo,
             [{"work_dir": str(wt_magic), "branch": "hf-magic-pathspec", "host": "local"}],
@@ -2132,14 +2138,17 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         self.assertEqual(r_second["items"][0]["status"], "unchanged")
 
         # Simulate case-sensitive topic having BOTH canonical SUMMARY.md (Body A) and lowercase summary.md (Body B)
+        # with distinct payloads even on case-insensitive APFS so reading summary.md would have returned Body B.
         dual_topic = self.repo / "docs/research/2027-01-01-dual-summary"
         canonical_text = (
             "---\nschema_version: 1\ntopic_id: 2027-01-01-dual-summary\n"
             "title: Canonical Title\ndate: 2027-01-01\nstatus: active\n---\n\n# Canonical Body\n\nKeep me.\n"
         )
         self.write(dual_topic / "SUMMARY.md", canonical_text)
-        other_src = self.write(self.root / "other-case/summary.md", "# Different Lowercase Body\n\nDo not clobber.\n")
+        lower_payload = "# Different Lowercase Body\n\nDo not clobber.\n"
+        other_src = self.write(self.root / "other-case/summary.md", lower_payload)
         real_walk = research._walk_contained_rel_files_nofollow
+        real_read = research.read_regular_contained
 
         def walk_with_both_cases(root_res, rel_parts, **kw):
             found = real_walk(root_res, rel_parts, **kw)
@@ -2147,7 +2156,16 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                 return sorted([*found, "summary.md"])
             return found
 
-        with patch.object(research, "_walk_contained_rel_files_nofollow", side_effect=walk_with_both_cases):
+        def read_with_distinct_lower(root_res, rel_parts, **kw):
+            parts_tuple = tuple(rel_parts) if not isinstance(rel_parts, (str, Path)) else tuple(str(rel_parts).split("/"))
+            if len(parts_tuple) >= 2 and parts_tuple[-2] == "2027-01-01-dual-summary" and parts_tuple[-1] == "summary.md":
+                return lower_payload.encode("utf-8")
+            return real_read(root_res, rel_parts, **kw)
+
+        with (
+            patch.object(research, "_walk_contained_rel_files_nofollow", side_effect=walk_with_both_cases),
+            patch.object(research, "read_regular_contained", side_effect=read_with_distinct_lower),
+        ):
             with self.assertRaises(research.ResearchConflictError):
                 research.promote_research(
                     self.repo,
@@ -2177,3 +2195,200 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         )
         self.assertIn(f"`{ws_pattern}`", directive_exact_ws)
         self.assertNotIn("`docs/research/note.md`", directive_exact_ws)
+
+    def test_vrd_64e0_fast_abort_root_switch_case_alias_concurrent_promote_crlf_and_closeout_bs(self):
+        from hflow import delivery, qa_closeout, worktree_gc
+        from hflow.executor import HerdrFleetWorkerExecutor
+
+        # P0 #1: Fast-abort GC must NOT pass config-derived research_dir as explicit override;
+        # if .hflow/research.json switches to a different valid root with ignored files between
+        # planning and apply, apply re-resolves the new root and refuses removal.
+        self.write(self.repo / ".gitignore", "/.hflow/\n/alt/findings/\n/Docs/Research/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "Ignore .hflow, alt/findings, and Docs/Research")
+        base_sha = self.git("rev-parse", "HEAD")
+
+        wt_switch = self._branch_worktree("hf-fast-abort-root-switch")
+        self.write(wt_switch / ".hflow/research.json", '{"rootDir": "docs/research"}\n')
+        spec_fa = ExecutionSpec(
+            "task-fa-switch", "proj", str(self.repo), "Fast abort root switch", "Re-resolve root on apply",
+            target_branch="main",
+        )
+        ex_fa = HerdrFleetWorkerExecutor(spec_fa, ledger=self.ledger)
+        ex_fa._worktrees[str(wt_switch)] = str(self.repo)
+        ex_fa._worktree_meta[str(wt_switch)] = (str(self.repo), "hf-fast-abort-root-switch", base_sha)
+
+        real_apply = worktree_gc.apply_run_git_gc
+
+        def mutate_root_before_apply(plans, **kw):
+            self.assertEqual(len(plans), 1)
+            self.assertEqual(plans[0].action, "remove")
+            # Switch .hflow/research.json to another valid root containing an ignored report
+            self.write(wt_switch / ".hflow/research.json", '{"rootDir": "alt/findings"}\n')
+            self.write(wt_switch / "alt/findings/2027-01-01-new/secret-study.md", "# Unpromoted\n")
+            return real_apply(plans, **kw)
+
+        with patch.object(worktree_gc, "apply_run_git_gc", side_effect=mutate_root_before_apply):
+            errs = ex_fa._fast_abort_prune_worktrees()
+        self.assertTrue(any("unpromoted_research" in e for e in errs), errs)
+        self.assertTrue(wt_switch.is_dir())
+        self.assertTrue((wt_switch / "alt/findings/2027-01-01-new/secret-study.md").is_file())
+
+        # P0 #2: Case-insensitive APFS case alias (Docs/Research on disk vs docs/research config)
+        # must still discover ignored files and salvage/preserve cleanly.
+        wt_alias = self._branch_worktree("hf-case-alias-root")
+        alias_file = self.write(wt_alias / "Docs/Research/2027-01-01-alias/report.md", "# Case Alias Report\n")
+        # Check if this filesystem is case-insensitive
+        is_ci_fs = (wt_alias / "docs/research/2027-01-01-alias/report.md").exists()
+        if is_ci_fs:
+            disc_alias = research.discover_worktree_research(
+                wt_alias, research_dir="docs/research", base_sha=base_sha,
+            )
+            self.assertEqual(disc_alias["ignored"], ["Docs/Research/2027-01-01-alias/report.md"])
+            run_alias = self.record_run("run-alias-salvage")
+            self.ledger.register_attempt(
+                run_alias["run_id"], self.spec.task_id, "att-alias", runner="mock",
+                work_dir=str(wt_alias), branch="hf-case-alias-root", status="completed",
+            )
+            salvage_alias = research.salvage_worktree_research(
+                wt_alias, ledger=self.ledger, run_id=run_alias["run_id"],
+                task_id=self.spec.task_id, attempt_id="att-alias",
+                research_dir="docs/research", base_sha=base_sha,
+            )
+            self.assertTrue(salvage_alias["salvaged"], salvage_alias)
+            self.assertTrue(salvage_alias["complete"], salvage_alias)
+            self.assertEqual(salvage_alias["count"], 1)
+            self.assertEqual(Path(salvage_alias["uris"][0]).read_bytes(), b"# Case Alias Report\n")
+        self.assertTrue(alias_file.is_file())
+
+        # P0 #3: Concurrent promotions under default on_conflict="fail" must never both succeed
+        # and silently overwrite one payload (verified both via atomic_write_contained(exclusive=True)
+        # deterministic interleaving AND real two-thread concurrent promote_research).
+        research.init_topic(self.repo, slug="concurrent-topic", date="2027-01-01", title="Concurrent Topic")
+        conc_a = self.write(self.root / "conc_a/report.md", "# Payload A\nFirst writer.\n")
+        conc_b = self.write(self.root / "conc_b/report.md", "# Payload B\nSecond writer.\n")
+        # Direct deterministic interleaving: file created right before atomic_write_contained commits
+        real_write = research.atomic_write_contained
+        interleaved_once = {"done": False}
+
+        def interleave_writer(root, rel_parts, data, **kw):
+            parts_t = tuple(rel_parts) if not isinstance(rel_parts, (str, Path)) else tuple(str(rel_parts).split("/"))
+            if not interleaved_once["done"] and parts_t[-1] == "report.md":
+                interleaved_once["done"] = True
+                real_write(root, parts_t, b"# Concurrent Winner\n")
+            return real_write(root, rel_parts, data, **kw)
+
+        with patch.object(research, "atomic_write_contained", side_effect=interleave_writer):
+            with self.assertRaises(research.ResearchConflictError):
+                research.promote_research(
+                    self.repo, topic_ref="concurrent-topic", from_paths=[conc_a], on_conflict="fail",
+                )
+        self.assertEqual(
+            (self.repo / "docs/research/2027-01-01-concurrent-topic/report.md").read_bytes(),
+            b"# Concurrent Winner\n",
+        )
+
+        # Real two-thread concurrent promote_research on a fresh filename: exactly 1 succeeds, 1 raises conflict
+        import threading as _threading
+        t_a = self.write(self.root / "th_a/race.md", "# Thread A\n")
+        t_b = self.write(self.root / "th_b/race.md", "# Thread B\n")
+        barrier = _threading.Barrier(2)
+        outcomes: list[tuple[str, Any]] = []
+        outcomes_lock = _threading.Lock()
+
+        def _worker(src_path: Path, tag: str) -> None:
+            barrier.wait()
+            try:
+                res = research.promote_research(
+                    self.repo, topic_ref="concurrent-topic", from_paths=[src_path], on_conflict="fail",
+                )
+                with outcomes_lock:
+                    outcomes.append((tag, ("ok", res["items"][0]["status"])))
+            except research.ResearchConflictError as exc:
+                with outcomes_lock:
+                    outcomes.append((tag, ("conflict", str(exc))))
+
+        th1 = _threading.Thread(target=_worker, args=(t_a, "A"))
+        th2 = _threading.Thread(target=_worker, args=(t_b, "B"))
+        th1.start()
+        th2.start()
+        th1.join(timeout=15)
+        th2.join(timeout=15)
+        kinds = sorted(entry[1][0] for entry in outcomes)
+        self.assertEqual(kinds, ["conflict", "ok"], outcomes)
+        winner_tag = next(tag for tag, (k, _) in outcomes if k == "ok")
+        expected_bytes = b"# Thread A\n" if winner_tag == "A" else b"# Thread B\n"
+        self.assertEqual(
+            (self.repo / "docs/research/2027-01-01-concurrent-topic/race.md").read_bytes(),
+            expected_bytes,
+        )
+
+        # P0 #4: Identical retries of lowercase summary.md promotion with CRLF AND with valid
+        # frontmatter (whose topic_id/documents/updated_at get rewritten) succeed idempotently.
+        crlf_src = self.root / "crlf_case/summary.md"
+        crlf_src.parent.mkdir(parents=True, exist_ok=True)
+        crlf_src.write_bytes(b"# CRLF Summary\r\n\r\nLine 1\r\nLine 2\r\n")
+        r_crlf_1 = research.promote_research(
+            self.repo, topic_ref="crlf-retry", create_topic=True, date="2027-01-01",
+            from_paths=[crlf_src], on_conflict="fail",
+        )
+        self.assertEqual(r_crlf_1["items"][0]["status"], "created")
+        r_crlf_2 = research.promote_research(
+            self.repo, topic_ref="crlf-retry", create_topic=True, date="2027-01-01",
+            from_paths=[crlf_src], on_conflict="fail",
+        )
+        self.assertEqual(r_crlf_2["items"][0]["status"], "unchanged")
+
+        fm_src = self.root / "fm_case/summary.md"
+        fm_src.parent.mkdir(parents=True, exist_ok=True)
+        fm_src.write_bytes(
+            b"---\r\n"
+            b"topic_id: draft-old-id\r\n"
+            b"title: Frontmatter Study\r\n"
+            b"tags: [formal, audit]\r\n"
+            b"documents: []\r\n"
+            b"---\r\n"
+            b"# Frontmatter Study\r\n\r\nRetried body.\r\n"
+        )
+        extra_doc = self.write(self.root / "fm_case/01-notes.md", "# Notes\n")
+        r_fm_1 = research.promote_research(
+            self.repo, topic_ref="fm-retry", create_topic=True, date="2027-01-01",
+            from_paths=[fm_src, extra_doc], on_conflict="fail",
+        )
+        self.assertTrue(r_fm_1["ok"])
+        r_fm_2 = research.promote_research(
+            self.repo, topic_ref="fm-retry", create_topic=True, date="2027-01-01",
+            from_paths=[fm_src, extra_doc], on_conflict="fail",
+        )
+        self.assertTrue(r_fm_2["ok"])
+        self.assertTrue(all(item["status"] == "unchanged" for item in r_fm_2["items"]))
+
+        # P0 #5: Literal backslash allowlist entry 'a\b.md' must NEVER authorize 'a/b.md'
+        self.assertFalse(qa_closeout._allowed_research_path("a/b.md", ["a\\b.md"]))
+        self.assertTrue(qa_closeout._allowed_research_path("a\\b.md", ["a\\b.md"]))
+        self.assertFalse(delivery._path_in_allowed("a/b.md", ["a\\b.md"]))
+        self.assertTrue(delivery._path_in_allowed("a\\b.md", ["a\\b.md"]))
+
+        # P1 #6: Automatic --from-worktree promotion discovers committed-only research files
+        # via merge-base against target repo HEAD.
+        wt_committed = self._branch_worktree("hf-committed-only-promote")
+        self.write(wt_committed / "docs/research/2027-01-01-wtstudy/01-finding.md", "# Committed Finding\n")
+        self.write(wt_committed / "docs/research/2027-01-01-wtstudy/02-finding.md", "# Second Committed Finding\n")
+        self.git("add", "-f", "docs/research/2027-01-01-wtstudy", cwd=wt_committed)
+        self.git("commit", "-qm", "Commit research only", cwd=wt_committed)
+        res_auto_wt = research.promote_research(
+            self.repo,
+            topic_ref="from-committed-wt",
+            create_topic=True,
+            date="2027-01-01",
+            from_worktree=wt_committed,
+            dry_run=True,
+        )
+        self.assertTrue(res_auto_wt["ok"])
+        self.assertEqual(
+            sorted(item["dest"] for item in res_auto_wt["items"]),
+            [
+                "docs/research/2027-01-01-from-committed-wt/01-finding.md",
+                "docs/research/2027-01-01-from-committed-wt/02-finding.md",
+            ],
+        )
