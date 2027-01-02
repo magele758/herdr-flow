@@ -2968,6 +2968,14 @@ def _build_run_cleanup_fn(
             )
             registered = set(listed.stdout.split("\0")) if listed.returncode == 0 else set()
             removed_any = False
+
+            def _remove_git(argv: list[str]):
+                return subprocess.run(
+                    [argv[0], "-C", str(repo), *argv[1:]],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+                    timeout=60,
+                )
+
             for worktree, attempt in extra_worktrees.items():
                 if f"worktree {worktree}" in registered:
                     try:
@@ -2980,39 +2988,45 @@ def _build_run_cleanup_fn(
                         continue
                     if message:
                         research_notes.append(message)
-                    from . import prune as _prune_mod
-
                     try:
-                        with _prune_mod.guarded_worktree_remove_lock(worktree, ledger=ledger) as (
-                            allowed_rm,
-                            _block_reason,
-                        ):
-                            if not allowed_rm:
-                                msg = f"工作树 {worktree} 含已沉淀研究目标，已保留"
-                                research_notes.append(msg)
-                                preserved_worktrees.append(str(worktree))
-                                continue
-                            res = subprocess.run(
-                                ["git", "-C", str(repo), "worktree", "remove", "--force", "--", str(worktree)],
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
-                                timeout=60,
-                            )
+                        res = worktree_gc.safe_remove_worktree(
+                            repo, worktree, force=True, ledger=ledger, cleanup_empty_parent=True,
+                            timeout=60.0, run_cmd=_remove_git,
+                        )
                     except (OSError, subprocess.TimeoutExpired) as exc:
                         msg = f"工作树 {worktree} 的已沉淀研究校验失败，已保留：{exc}"
                         errors.append(msg)
                         research_notes.append(msg)
                         preserved_worktrees.append(str(worktree))
                         continue
-                    if res.returncode != 0:
-                        errors.append(f"worktree {worktree}: {(res.stderr or res.stdout).strip()}")
+                    if res.blocked and res.reason == "promoted_research_check_failed":
+                        msg = f"工作树 {worktree} 的已沉淀研究校验失败，已保留：{res.error}"
+                        errors.append(msg)
+                        research_notes.append(msg)
+                        preserved_worktrees.append(str(worktree))
+                        continue
+                    if res.blocked:
+                        msg = f"工作树 {worktree} 含已沉淀研究目标，已保留"
+                        research_notes.append(msg)
+                        preserved_worktrees.append(str(worktree))
+                        continue
+                    if not res.removed:
+                        if res.returncode == 124:
+                            msg = f"工作树 {worktree} 的已沉淀研究校验失败，已保留：{(res.stderr or res.error)}"
+                            errors.append(msg)
+                            research_notes.append(msg)
+                            preserved_worktrees.append(str(worktree))
+                            continue
+                        detail = (res.stderr or "").strip()
+                        if not detail:
+                            detail = (res.error or "").strip()
+                            for prefix in (f"{worktree}: ", f"{Path(worktree).absolute()}: "):
+                                if detail.startswith(prefix):
+                                    detail = detail[len(prefix):]
+                                    break
+                        errors.append(f"worktree {worktree}: {detail}")
                     else:
                         removed_any = True
-                        parent = worktree.parent
-                        if parent.name.startswith("hflow-"):
-                            try:
-                                parent.rmdir()
-                            except OSError:
-                                pass
             if removed_any:
                 subprocess.run(
                     ["git", "-C", str(repo), "worktree", "prune"],

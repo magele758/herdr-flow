@@ -1871,28 +1871,47 @@ def run_closeout(
             elif not _primary_worktree_safe_to_remove():
                 result.cleaned_worktrees = False
             else:
-                from . import prune as _prune_mod
+                from . import worktree_gc as _worktree_gc
 
-                try:
-                    with _prune_mod.guarded_worktree_remove_lock(work, ledger=eff_ledger) as (
-                        allowed_rm,
-                        block_reason,
-                    ):
-                        if not allowed_rm:
-                            record_research_note(
-                                f"Preserved primary worktree {work}: {block_reason}"
-                            )
-                            result.cleaned_worktrees = False
-                        else:
-                            force = ["--force"] if allowed_paths is None else []
-                            require("git", "worktree", "remove", *force, str(work))
-                            result.cleaned_worktrees = True
-                            require("git", "worktree", "prune")
-                except OSError as exc:
+                def _closeout_git(argv):
+                    return command(*argv)
+
+                res = _worktree_gc.safe_remove_worktree(
+                    repo, work,
+                    force=(allowed_paths is None),
+                    ledger=eff_ledger,
+                    prune_after=True,
+                    run_cmd=_closeout_git,
+                )
+                if res.blocked and res.reason == "promoted_research_check_failed":
                     record_research_note(
-                        f"Preserved primary worktree {work}: promoted research check failed ({exc})"
+                        f"Preserved primary worktree {work}: promoted research check failed ({res.error})"
                     )
                     result.cleaned_worktrees = False
+                elif res.blocked:
+                    record_research_note(
+                        f"Preserved primary worktree {work}: {res.reason}"
+                    )
+                    result.cleaned_worktrees = False
+                elif res.removed:
+                    result.cleaned_worktrees = True
+                    if not res.pruned:
+                        if (res.error or "").startswith("git worktree prune:"):
+                            raise RuntimeError(res.error)
+                        detail = (res.stderr or res.error or "").strip()
+                        raise RuntimeError(f"git worktree prune: {detail}")
+                else:
+                    force_args = ["--force"] if allowed_paths is None else []
+                    detail = (res.stderr or "").strip()
+                    if not detail:
+                        prefix = f"{work}: "
+                        if (res.error or "").startswith(prefix):
+                            detail = res.error[len(prefix):]
+                        else:
+                            detail = res.error
+                    raise RuntimeError(
+                        f"git worktree remove{' --force' if force_args else ''} {work}: {detail}"
+                    )
         branch = result.work_branch
         if (branch and branch != result.target_branch and branch.startswith(("hf-", "opc/"))
                 and result.status == "merged" and (work == repo or result.cleaned_worktrees)):
