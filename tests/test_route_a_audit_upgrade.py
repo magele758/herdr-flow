@@ -1225,32 +1225,43 @@ class RouteAP0RedlineCalibrationTests(unittest.TestCase):
         self.assertEqual(cap_orch.defects, [])
         self.assertAlmostEqual(cap_orch.score or 0.0, 0.80, places=4)
 
-        # Floor: never drops below 0.70 from adversarial demotion alone (0.72 - 0.06 -> 0.70).
-        floor_payload = {
-            "passed": False,
-            "decision": "fail",
-            "summary": "near threshold adversarial findings",
-            "defects": many_adv[:2],
-            "score": 0.72,
-            "model_family": "anthropic",
-        }
-        floor_qa, _, _ = _classify_audit_payload(
-            floor_payload, "claude", True, severity_gate=True,
-        )
-        self.assertTrue(floor_qa.passed)
-        self.assertEqual(floor_qa.decision, "pass")
-        self.assertEqual(floor_qa.defects, [])
-        self.assertAlmostEqual(floor_qa.score or 0.0, 0.70, places=4)
-        floor_orch = self.orch._verdict(floor_payload, self.attempt, self.verify_ok, kind="independent_audit")
-        self.assertTrue(floor_orch.passed)
-        self.assertEqual(floor_orch.decision, "pass")
-        self.assertEqual(floor_orch.defects, [])
-        self.assertAlmostEqual(floor_orch.score or 0.0, 0.70, places=4)
-
         # kind='qa' defers demotion & deduction to qa_closeout (avoids double deduction).
         qa_kind_verdict = self.orch._verdict(cap_payload, self.attempt, self.verify_ok, kind="qa")
         self.assertFalse(qa_kind_verdict.passed)
         self.assertAlmostEqual(qa_kind_verdict.score or 0.0, 0.90, places=4)
+
+    def test_adversarial_demotion_score_uses_final_decision(self) -> None:
+        real_blocker = "[P0] Breaks core contract for verdict persistence"
+        adversarial = "[P0] Fails when HFLOW_HOME is inside a Git repository"
+        other_adversarial = "[P0] Exotic filesystem xattrs cause extra metadata warning"
+        cases = (
+            ("real blocker", 0.45, "fail", [real_blocker, adversarial], "fail", 0.42),
+            ("promoted verdict", 0.86, "fail", [adversarial], "pass", 0.83),
+            # The unrounded subtraction for this input yields 0.7899999999999999.
+            ("rounded deduction", 0.82, "fail", [adversarial], "pass", 0.79),
+            ("passing floor", 0.72, "fail", [adversarial, other_adversarial], "pass", 0.70),
+            ("pass below floor", 0.65, "pass", [adversarial], "pass", 0.65),
+        )
+        for case, raw_score, raw_decision, defects, decision, score in cases:
+            payload = {
+                "passed": raw_decision == "pass",
+                "decision": raw_decision,
+                "defects": defects,
+                "score": raw_score,
+                "model_family": "anthropic",
+            }
+            qa_verdict, _, _ = _classify_audit_payload(
+                payload, "claude", True, severity_gate=True,
+            )
+            formation_verdict = self.orch._verdict(
+                payload, self.attempt, self.verify_ok, kind="independent_audit",
+            )
+            for entry_point, verdict in (("qa_closeout", qa_verdict), ("formation", formation_verdict)):
+                with self.subTest(case=case, entry_point=entry_point):
+                    self.assertEqual(verdict.decision, decision)
+                    self.assertIs(verdict.passed, decision == "pass")
+                    self.assertEqual(verdict.score, score)
+                    self.assertEqual(verdict.defects, [real_blocker] if decision == "fail" else [])
 
     def test_audit_prompt_includes_calibrated_p0_rules_adversarial_guidance_and_subscores(self) -> None:
         response = json.dumps({

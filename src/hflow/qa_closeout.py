@@ -850,9 +850,14 @@ def _classify_audit_payload(
         decision=decision,
         **verdict_fields,
     )
-    score = verdict.score
-    if demoted_count and type(score) in (int, float) and -math.inf < score < math.inf:
-        verdict.score = max(0.70, score - min(0.10, 0.03 * demoted_count))
+    raw_score = verdict.score
+    if demoted_count and type(raw_score) in (int, float) and -math.inf < raw_score < math.inf:
+        deduction = min(0.10, 0.03 * demoted_count)
+        if decision == "pass":
+            adjusted = min(raw_score, max(0.70, raw_score - deduction))
+        else:
+            adjusted = max(0.0, raw_score - deduction)
+        verdict.score = round(adjusted, 4)
     return verdict, blocking_defects, advisory_defects
 
 

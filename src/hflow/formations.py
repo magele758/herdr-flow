@@ -3887,9 +3887,15 @@ class FormationOrchestrator:
             defect_list = list(blocking)
         elif decision == "fail" and not defect_list and blocking:
             defect_list = list(blocking)
-        score = parsed.score
-        if demoted_count and type(score) in (int, float) and -math.inf < score < math.inf:
-            score = max(0.70, score - min(0.10, 0.03 * demoted_count))
+        raw_score = parsed.score
+        score = raw_score
+        if demoted_count and type(raw_score) in (int, float) and -math.inf < raw_score < math.inf:
+            deduction = min(0.10, 0.03 * demoted_count)
+            if decision == "pass":
+                adjusted = min(raw_score, max(0.70, raw_score - deduction))
+            else:
+                adjusted = max(0.0, raw_score - deduction)
+            score = round(adjusted, 4)
         # Candidate ranking and speculative early selection use the finding count.
         return replace(
             parsed,
