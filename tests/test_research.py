@@ -4792,18 +4792,27 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
     def test_vrd_dbfe_all_nine_defects(self):
         import json
         import stat
+        import threading
         import time
         from hflow import (
             contracts,
             delivery as hflow_delivery,
+            evolve_loop as hflow_evolve,
+            ledger as hflow_ledger_mod,
             memory as hflow_memory,
             prune as hflow_prune,
             worktree_gc as hflow_wt_gc,
         )
 
-        # P0 #1: (a) Setext heading followed immediately by ordered list starting at 2 with <pre>
-        # preserves handwritten prose; (b) Arabic-Indic digit (٢.) is NOT treated as an ASCII
-        # CommonMark ordered list marker (no leaked HTML state / no duplicate generated block).
+        # P0 #1 + vrd-0804 P0 #1 & #6:
+        # (a) Setext heading followed immediately by ordered list starting at 10 with 4-space <pre>
+        #     (4 spaces ONLY opens <pre> if Setext closed paragraph so `10.` opened a list!),
+        # (b) Single-line top-level HTML comment closing paragraph before `10. Item\n    <pre>`,
+        # (c) Arabic-Indic digit (`٢. <pre>` followed immediately by 2-space real sentinels) MUST NOT
+        #     open an ordered list or hide the real generated block,
+        # (d) CommonMark §4.6 Type 7 custom HTML tag (`<custom-widget>`) preserves prose,
+        # (e) Link reference definition + `===` is NOT a Setext heading so `<custom-widget>` below
+        #     cannot interrupt the `===` paragraph and real sentinels are updated in place (count == 1).
         self.write(
             self.repo / "docs/research/2027-01-06-stx/SUMMARY.md",
             "---\ntopic_id: 2027-01-06-stx\ntitle: Setext Check\ndate: 2027-01-06\nstatus: active\n---\n# S\n",
@@ -4812,7 +4821,7 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         idx_stx.write_text(
             "Heading Title\n=============\n"
             "2. Item after setext\n"
-            "   <pre>\n"
+            "    <pre>\n"
             f"   {research.INDEX_START_MARKER}\n"
             "   keep-setext-ordered-pre-prose\n"
             f"   {research.INDEX_END_MARKER}\n"
@@ -4824,11 +4833,28 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         self.assertIn("keep-setext-ordered-pre-prose", out_stx)
         self.assertIn("2027-01-06-stx", out_stx)
 
-        # Arabic-Indic digit ٢. MUST NOT open an ordered list container
+        # (b) Single-line top-level HTML comment closes paragraph before `2.` list + 4-space `<pre>`
+        idx_stx.write_text(
+            "<!-- standalone comment -->\n"
+            "2. Item after comment\n"
+            "    <pre>\n"
+            f"   {research.INDEX_START_MARKER}\n"
+            "   keep-after-single-comment-prose\n"
+            f"   {research.INDEX_END_MARKER}\n"
+            "   </pre>\n",
+            encoding="utf-8",
+        )
+        research.sync_index(self.repo)
+        out_cmt = idx_stx.read_text(encoding="utf-8")
+        self.assertIn("keep-after-single-comment-prose", out_cmt)
+        self.assertIn("2027-01-06-stx", out_cmt)
+
+        # (c) Arabic-Indic digit ٢. MUST NOT open an ordered list container (no blank line before 2-space sentinels!)
         idx_stx.write_text(
             "٢. <pre>\n"
-            "  not a CommonMark list item\n\n"
-            f"{research.INDEX_START_MARKER}\nold-row\n{research.INDEX_END_MARKER}\n",
+            f"  {research.INDEX_START_MARKER}\n"
+            "  old-row\n"
+            f"  {research.INDEX_END_MARKER}\n",
             encoding="utf-8",
         )
         research.sync_index(self.repo)
@@ -4837,6 +4863,38 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         self.assertNotIn("old-row", out_arab)
         self.assertEqual(out_arab.count(research.INDEX_START_MARKER), 1)
         self.assertEqual(out_arab.count(research.INDEX_END_MARKER), 1)
+
+        # (d) CommonMark §4.6 Type 7 custom HTML tag preserves handwritten prose inside it
+        idx_stx.write_text(
+            "# Guide\n\n<custom-widget data-x=\"1\">\n"
+            f"{research.INDEX_START_MARKER}\n"
+            "keep-type7-widget-prose\n"
+            f"{research.INDEX_END_MARKER}\n"
+            "</custom-widget>\n",
+            encoding="utf-8",
+        )
+        research.sync_index(self.repo)
+        out_t7 = idx_stx.read_text(encoding="utf-8")
+        self.assertIn("keep-type7-widget-prose", out_t7)
+        self.assertIn("2027-01-06-stx", out_t7)
+
+        # (e) Link reference definition followed by === is a paragraph (NOT Setext heading), so
+        # `<custom-widget>` on next line does not open Type 7 and real sentinels are spliced cleanly
+        idx_stx.write_text(
+            "[ref]: https://example.com\n"
+            "===\n"
+            "<custom-widget>\n"
+            f"{research.INDEX_START_MARKER}\n"
+            "old-linkref-row\n"
+            f"{research.INDEX_END_MARKER}\n",
+            encoding="utf-8",
+        )
+        research.sync_index(self.repo)
+        research.sync_index(self.repo)
+        out_lr = idx_stx.read_text(encoding="utf-8")
+        self.assertNotIn("old-linkref-row", out_lr)
+        self.assertEqual(out_lr.count(research.INDEX_START_MARKER), 1)
+        self.assertEqual(out_lr.count(research.INDEX_END_MARKER), 1)
 
         # P0 #2: Disabling auto_index_on_closeout MUST NOT bypass commit-time repository rule check
         # for an already-dirty root INDEX.md in _commit_worktree.
@@ -4885,9 +4943,15 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                 research.sync_index(self.repo)
         self.assertEqual(idx_stx.read_text(encoding="utf-8"), "# Preserve On Unsupported Exchange\n")
 
-        # P0 #4: (a) Boundary chmod 0644 -> 0600 right before _rename_swap_at is caught, restored,
-        # retried, and final INDEX.md keeps 0600; (b) Three-save concurrent race converges with
-        # Save 3 at INDEX.md and zero stranded staging files!
+        # P0 #4 + vrd-0804 P0 #2 & #3:
+        # (a) Boundary chmod 0644 -> 0600 right before _rename_swap_at is caught, restored, retried,
+        #     and final INDEX.md keeps 0600;
+        # (b) Post-exchange chmod 0644 -> 0600 AFTER swap and BEFORE final pub_st lstat marks
+        #     written_stat[4] == -1 so closeout rollback refuses to undo the chmod;
+        # (c) Sustained 260-save probe exceeding the 256-iteration loop bound STILL installs the
+        #     newest save at INDEX.md with ZERO stranded staging files;
+        # (d) Two concurrent stale hflow writers + 1 successful save serialize via _target_cas_lock
+        #     (never mistaking another tentative inode for a user save or restoring stale bytes!).
         if os.sep == "/" and (sys.platform == "darwin" or sys.platform.startswith("linux")):
             idx_stx.write_text("# Chmod Boundary Test\n", encoding="utf-8")
             os.chmod(idx_stx, 0o644)
@@ -4906,24 +4970,51 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             self.assertEqual(stat.S_IMODE(idx_stx.stat().st_mode), 0o600)
             os.chmod(idx_stx, 0o644)
 
-            # (b) Three-save probe during single conflict-checked atomic write
-            idx_stx.write_text("# Base Before 3 Saves\n", encoding="utf-8")
+            # (b) Post-exchange chmod AFTER swap and BEFORE post-pub lstat prevents rollback from undoing 0600
+            idx_stx.write_text("# Post-Swap Chmod Base\n", encoding="utf-8")
+            os.chmod(idx_stx, 0o644)
+            post_chmod_done = {"done": False}
+
+            def chmod_right_after_swap(dfd, src, dst):
+                ok_sw = real_swap(dfd, src, dst)
+                if ok_sw and dst == "INDEX.md" and not post_chmod_done["done"]:
+                    post_chmod_done["done"] = True
+                    os.chmod(idx_stx, 0o600)
+                return ok_sw
+
+            snap_post_ch: dict[str, Any] = {}
+            with patch.object(research, "_rename_swap_at", side_effect=chmod_right_after_swap):
+                research.sync_index(self.repo, snapshot_out=snap_post_ch)
+            self.assertTrue(post_chmod_done["done"])
+            self.assertEqual(stat.S_IMODE(idx_stx.stat().st_mode), 0o600)
+            self.assertEqual(snap_post_ch["written_stat"][4], -1)
+            self.assertFalse(research._rollback_index_if_unchanged(
+                self.repo, "docs/research",
+                written_stat=snap_post_ch["written_stat"], written_sha256=snap_post_ch["written_sha256"],
+                had_before=True, prior_bytes=snap_post_ch["prior_bytes"],
+                index_name=snap_post_ch["index_name"], prior_mode=snap_post_ch["prior_mode"],
+            ))
+            self.assertEqual(stat.S_IMODE(idx_stx.stat().st_mode), 0o600)
+            os.chmod(idx_stx, 0o644)
+
+            # (c) 260-save sustained race exceeding loop bound installs Save 260 with ZERO leftovers
+            idx_stx.write_text("# Base Before 260 Saves\n", encoding="utf-8")
             base_st = idx_stx.stat()
             base_stat5 = (base_st.st_dev, base_st.st_ino, base_st.st_size, base_st.st_mtime_ns, base_st.st_ctime_ns)
             base_sha = hashlib.sha256(idx_stx.read_bytes()).hexdigest()
             swap_calls = {"n": 0}
 
-            def three_save_swap(dfd, src, dst):
+            def sustained_260_saves_swap(dfd, src, dst):
                 if dst == "INDEX.md":
                     swap_calls["n"] += 1
                     n = swap_calls["n"]
-                    if n in (1, 2, 3):
+                    if n <= 260:
                         tmp_s = idx_stx.with_name(f".conc-save-{n}.md")
                         tmp_s.write_text(f"# Concurrent Save {n}\n", encoding="utf-8")
                         os.replace(tmp_s, idx_stx)
                 return real_swap(dfd, src, dst)
 
-            with patch.object(research, "_rename_swap_at", side_effect=three_save_swap):
+            with patch.object(research, "_rename_swap_at", side_effect=sustained_260_saves_swap):
                 with self.assertRaises(research.ResearchConflictError):
                     research._atomic_write_contained_with_stat(
                         self.repo, ("docs", "research", "INDEX.md"),
@@ -4932,9 +5023,60 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                         expected_prior_sha256=base_sha,
                         preserve_mode=0o644,
                     )
-            self.assertEqual(idx_stx.read_text(encoding="utf-8"), "# Concurrent Save 3\n")
+            self.assertEqual(swap_calls["n"], 257)
+            self.assertEqual(idx_stx.read_text(encoding="utf-8"), f"# Concurrent Save {swap_calls['n']}\n")
             leftovers = [p.name for p in idx_stx.parent.iterdir() if p.name.startswith(".hflow-research-")]
             self.assertEqual(leftovers, [])
+
+            # (d) Two concurrent stale writers + third successful save: _target_cas_lock serializes
+            # stale writers so the third writer's save is NEVER unlinked or replaced by stale bytes.
+            idx_stx.write_text("# Common Ancestor\n", encoding="utf-8")
+            anc_st = idx_stx.stat()
+            anc_stat5 = (anc_st.st_dev, anc_st.st_ino, anc_st.st_size, anc_st.st_mtime_ns, anc_st.st_ctime_ns)
+            anc_sha = hashlib.sha256(idx_stx.read_bytes()).hexdigest()
+            w1_entered_swap = threading.Event()
+            w2_started = threading.Event()
+            w3_saved = {"done": False}
+            results_3w: list[str] = []
+
+            def three_writer_swap_hook(dfd, src, dst):
+                if dst == "INDEX.md" and not w3_saved["done"]:
+                    w3_saved["done"] = True
+                    # Writer 3 saves successfully right before Writer 1's swap!
+                    tmp_w3 = idx_stx.with_name(".writer3-save.md")
+                    tmp_w3.write_text("# Writer 3 Winning Save\n", encoding="utf-8")
+                    os.replace(tmp_w3, idx_stx)
+                    w1_entered_swap.set()
+                    w2_started.wait(timeout=2.0)
+                return real_swap(dfd, src, dst)
+
+            def run_stale_writer(tag: str) -> None:
+                try:
+                    research._atomic_write_contained_with_stat(
+                        self.repo, ("docs", "research", "INDEX.md"),
+                        f"# Stale {tag}\n".encode("utf-8"),
+                        expected_prior_stat=anc_stat5,
+                        expected_prior_sha256=anc_sha,
+                        preserve_mode=0o644,
+                    )
+                    results_3w.append(f"{tag}:ok")
+                except research.ResearchConflictError:
+                    results_3w.append(f"{tag}:conflict")
+
+            with patch.object(research, "_rename_swap_at", side_effect=three_writer_swap_hook):
+                t1 = threading.Thread(target=run_stale_writer, args=("W1",))
+                t1.start()
+                self.assertTrue(w1_entered_swap.wait(timeout=5.0))
+                t2 = threading.Thread(target=run_stale_writer, args=("W2",))
+                t2.start()
+                time.sleep(0.05)
+                w2_started.set()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+            self.assertCountEqual(results_3w, ["W1:conflict", "W2:conflict"])
+            self.assertEqual(idx_stx.read_text(encoding="utf-8"), "# Writer 3 Winning Save\n")
+            leftovers_3w = [p.name for p in idx_stx.parent.iterdir() if p.name.startswith(".hflow-research-")]
+            self.assertEqual(leftovers_3w, [])
 
         # P0 #5: Host CLI home guard rejects explicit override at filesystem root (HOME=/, CODEX_HOME=/)
         with self.assertRaisesRegex(research.ResearchPathError, "host coding-CLI home"):
@@ -4943,69 +5085,131 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                 env={"HOME": "/", "CODEX_HOME": "/"},
             )
 
-        # P0 #6: Managed worktree prune protects a clean managed checkout containing an ignored
-        # promoted destination outside docs/research even under an APFS uppercase case alias.
+        # P0 #6 + vrd-0804 P0 #6: Ledger-backed run_prune AND apply_run_git_gc apply-time
+        # revalidation protect a clean merged checkout containing an ignored promotion outside
+        # docs/research even under an APFS uppercase case alias.
         wt_case = self._branch_worktree("hf-case-ignored-promo")
         self.write(wt_case / ".gitignore", "ignored-out/\n")
         self.git("add", ".gitignore", cwd=wt_case)
         self.git("commit", "-qm", "Add gitignore", cwd=wt_case)
-        # Merge into main so the worktree has ZERO unique commits and is completely clean to git!
         self.git("merge", "--ff-only", "hf-case-ignored-promo", cwd=self.repo)
         ign_file = wt_case / "ignored-out" / "report.md"
         ign_file.parent.mkdir(parents=True, exist_ok=True)
         ign_bytes = b"# Ignored Promoted Report Outside Research Dir\n"
         ign_file.write_bytes(ign_bytes)
-        if sys.platform == "darwin":
-            upper_wt_alias = str(wt_case.parent / wt_case.name.upper() / "IGNORED-OUT" / "report.md")
-        else:
-            upper_wt_alias = str(ign_file)
-        self.assertTrue(hflow_wt_gc._overlaps(wt_case, Path(upper_wt_alias)))
-        gc_plans = hflow_wt_gc.plan_run_git_gc(
-            self.repo, [], target_branch="main", base_sha=self.base, discard_unmerged=False,
-            extra_worktrees=[(str(wt_case), "hf-case-ignored-promo")],
-            active_paths={upper_wt_alias},
+        upper_wt_repo = str(wt_case.parent / wt_case.name.upper()) if sys.platform == "darwin" else str(wt_case)
+        upper_rel = "IGNORED-OUT/report.md" if sys.platform == "darwin" else "ignored-out/report.md"
+
+        # (a) Full ledger-backed run_prune(apply=True) with include_tmp=True MUST keep the checkout
+        wt_home = self.root / "wt-case-prune-home"
+        wt_ledger = Ledger(db_path=wt_home / "ledger.db", runs_root=wt_home / "runs")
+        wt_run = "run-wt-case-done"
+        wt_ledger.create_run(self.spec, run_id=wt_run, base_sha=self.base)
+        wt_ledger.register_attempt(
+            wt_run, "task-wt", "att-wt", runner="codex", role="worker",
+            work_dir=str(wt_case), branch="hf-case-ignored-promo", status="completed",
         )
-        self.assertEqual(len(gc_plans), 1)
-        self.assertEqual(gc_plans[0].action, "keep")
-        self.assertEqual(gc_plans[0].reason, "active_path")
-        gc_rep = hflow_wt_gc.apply_run_git_gc(gc_plans)
-        self.assertEqual(gc_rep.removed_worktrees, [])
+        wt_ledger.update_run_status(
+            wt_run, "completed",
+            summary={"work_dir": str(wt_case), "work_branch": "hf-case-ignored-promo"},
+        )
+        wt_ledger.append_event(
+            wt_run, "research.promoted", "coordinator",
+            payload={
+                "repo_root": upper_wt_repo,
+                "promoted_files": [upper_rel],
+                "sha256s": [hashlib.sha256(ign_bytes).hexdigest()],
+            },
+        )
+        wt_pol = hflow_prune.PrunePolicy(
+            max_age_days=0.0, max_total_mb=0.0, tmp_max_age_hours=0.0,
+            tmp_dirs=[self.root], runs_dir=wt_home / "runs",
+            include_media=False, include_tmp=True, include_scratch=False,
+            include_rule_evidence=False, include_terminals=False,
+            include_finished_terminals=False, include_evolve=False,
+        )
+        wt_rep = hflow_prune.run_prune(wt_pol, ledger=wt_ledger, apply=True)
+        self.assertTrue(wt_rep.ok, wt_rep.errors)
+        self.assertTrue(wt_case.is_dir())
         self.assertTrue(ign_file.is_file())
 
-        # P0 #7: Default run_prune(apply=True) protects a ledger-protected promoted report inside
-        # an expired retro_bundle (both planning AND _apply_run_items!).
+        # (b) Apply-time revalidation on a remove plan blocks git worktree remove when _active_paths
+        # carries the APFS case alias of the promoted file inside the worktree!
+        remove_plans = hflow_wt_gc.plan_run_git_gc(
+            self.repo, [], target_branch="main", base_sha=self.base, discard_unmerged=False,
+            extra_worktrees=[(str(wt_case), "hf-case-ignored-promo")],
+        )
+        self.assertEqual(len(remove_plans), 1)
+        self.assertEqual(remove_plans[0].action, "remove")
+        remove_plans[0]._active_paths = (str(Path(upper_wt_repo) / upper_rel),)
+        reval_rep = hflow_wt_gc.apply_run_git_gc(remove_plans)
+        self.assertEqual(reval_rep.removed_worktrees, [])
+        self.assertTrue(any("active_path" in e for e in reval_rep.errors), reval_rep.errors)
+        self.assertTrue(ign_file.is_file())
+
+        # P0 #7 + vrd-0804 P0 #4 & #6:
+        # (a) Real retros/<valid-bundle-name> with retro_keep_last=0 is protected in both run_prune
+        #     AND direct _apply_run_items (asserting the exact research-protection error, not a path error!);
+        # (b) Pruning an expired evolve backup MUST NOT rewrite a protected promoted evolve/queue.json!
         rb_home = self.repo / ".hflow-retro-prot"
         rb_ledger = Ledger(db_path=rb_home / "ledger.db", runs_root=rb_home / "runs")
         rb_run = "run-rb-promo"
         rb_ledger.create_run(self.spec, run_id=rb_run, base_sha=self.base)
         rb_ledger.update_run_status(rb_run, "completed")
-        retro_bundle_dir = rb_home / "retro" / "retro-20270101-120000"
+        retro_bundle_dir = rb_home / "retros" / "retro-20270101-120000-deadbeef"
         retro_bundle_dir.mkdir(parents=True, exist_ok=True)
         rb_report = retro_bundle_dir / "report.md"
-        rb_bytes = b"# Promoted Report Inside Retro Bundle\n"
+        rb_bytes = b"# Promoted Report Inside Real Retro Bundle\n"
         rb_report.write_bytes(rb_bytes)
         old_rb_ts = time.time() - 90 * 86400
         os.utime(rb_report, (old_rb_ts, old_rb_ts))
         os.utime(retro_bundle_dir, (old_rb_ts, old_rb_ts))
+        # Expired evolve backup + promoted evolve/queue.json with custom user field!
+        ev_dir = hflow_evolve.evolve_dir(rb_home)
+        ev_backup_dir = ev_dir / hflow_evolve.EVOLVE_BACKUPS_DIRNAME / "op-expired-backup"
+        ev_backup_dir.mkdir(parents=True, exist_ok=True)
+        ev_bak_file = ev_backup_dir / "old.txt"
+        ev_bak_file.write_text("old backup\n", encoding="utf-8")
+        os.utime(ev_bak_file, (old_rb_ts, old_rb_ts))
+        os.utime(ev_backup_dir, (old_rb_ts, old_rb_ts))
+        ev_queue_path = ev_dir / hflow_evolve.EVOLVE_QUEUE_FILENAME
+        user_queue_bytes = json.dumps({
+            "schema_version": 1,
+            "custom_research_field": "must-survive-backup-prune",
+            "proposals": [],
+            "applied_ops": [{"op_id": "op-expired-backup", "status": "applied", "backup_pruned": False}],
+        }, indent=2).encode("utf-8") + b"\n"
+        ev_queue_path.write_bytes(user_queue_bytes)
         rb_ledger.append_event(
             rb_run, "research.promoted", "coordinator",
             payload={
                 "repo_root": str(self.repo),
-                "promoted_files": [rb_report.relative_to(self.repo).as_posix()],
-                "sha256s": [hashlib.sha256(rb_bytes).hexdigest()],
+                "promoted_files": [
+                    rb_report.relative_to(self.repo).as_posix(),
+                    ev_queue_path.relative_to(self.repo).as_posix(),
+                ],
+                "sha256s": [
+                    hashlib.sha256(rb_bytes).hexdigest(),
+                    hashlib.sha256(user_queue_bytes).hexdigest(),
+                ],
             },
         )
         rb_pol = hflow_prune.PrunePolicy(
-            max_age_days=0.0, max_total_mb=0.0, retro_max_age_days=0.0, retro_max_total_mb=0.0,
+            max_age_days=0.0, max_total_mb=0.0,
+            retro_max_age_days=0.0, retro_max_total_mb=0.0, retro_keep_last=0,
+            evolve_queue_keep_last=0, evolve_queue_max_age_days=0.0,
             runs_dir=rb_home / "runs", include_media=False, include_tmp=False,
             include_scratch=False, include_rule_evidence=False, include_terminals=False,
             include_finished_terminals=False, include_evolve=True,
         )
         rb_rep = hflow_prune.run_prune(rb_pol, ledger=rb_ledger, apply=True)
         self.assertTrue(rb_rep.ok, rb_rep.errors)
-        self.assertEqual(rb_rep.deleted_count, 0)
+        # Expired backup IS pruned, while protected retro_bundle AND promoted evolve/queue.json survive intact!
+        self.assertFalse(ev_backup_dir.exists())
         self.assertTrue(rb_report.is_file())
-        # Direct _apply_run_items also refuses deleting a retro_bundle overlapping a protected destination
+        self.assertEqual(ev_queue_path.read_bytes(), user_queue_bytes)
+
+        # Direct _apply_run_items rejects the valid retro bundle specifically due to promoted research protection!
         rb_prot_paths, rb_prot_inodes = hflow_prune._collect_protected_research_destinations(rb_ledger, {})
         forged_rb = hflow_prune.PruneItem(
             kind="retro_bundle", path=str(retro_bundle_dir), size_bytes=len(rb_bytes),
@@ -5016,11 +5220,18 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             protected_dest_paths=rb_prot_paths, protected_dest_inodes=rb_prot_inodes,
         )
         self.assertEqual(rb_del, 0)
-        self.assertTrue(rb_errs)
+        self.assertTrue(
+            any("containing promoted research destination" in e for e in rb_errs),
+            rb_errs,
+        )
         self.assertTrue(rb_report.is_file())
 
-        # P0 #8: Promotion exceeding the 12 KiB event budget (even as singleton without source_uris)
-        # fails closed BEFORE creating topic files or modifying INDEX.md!
+        # P0 #8 + vrd-0804 P0 #5 & #6:
+        # (a) Singleton > 12 KiB budget fails closed BEFORE creating topic or touching INDEX.md;
+        # (b) Ledger shrink_event_payload truncation preflight (when ledger cap < 12 KiB) ALSO fails
+        #     closed BEFORE creating topic or touching INDEX.md;
+        # (c) Filesystem without atomic exchange (_rename_swap_at -> False) fails closed BEFORE
+        #     writing or overwriting any topic files when existing INDEX.md would be refreshed.
         ov_home = self.root / "oversize-event-home"
         ov_ledger = Ledger(db_path=ov_home / "ledger.db", runs_root=ov_home / "runs")
         ov_mem = hflow_memory.SharedMemory(ov_ledger)
@@ -5042,4 +5253,24 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                     from_run=ov_run, ledger=ov_ledger, home=ov_home,
                 )
         self.assertFalse((self.repo / "docs/research/2027-01-06-must-not-write-ov").exists())
+        self.assertEqual(idx_stx.read_bytes(), idx_before_ov)
+
+        # (b) Ledger shrink_event_payload truncation preflight catches truncation BEFORE any writes!
+        with patch.object(hflow_ledger_mod, "MAX_EVENT_PAYLOAD_BYTES", 128):
+            with self.assertRaisesRegex(research.ResearchError, "would be truncated"):
+                research.promote_research(
+                    self.repo, topic_ref="must-not-write-trunc", create_topic=True, date="2027-01-06",
+                    from_run=ov_run, ledger=ov_ledger, home=ov_home,
+                )
+        self.assertFalse((self.repo / "docs/research/2027-01-06-must-not-write-trunc").exists())
+        self.assertEqual(idx_stx.read_bytes(), idx_before_ov)
+
+        # (c) Unsupported atomic exchange fails closed BEFORE writing/overwriting topic files!
+        with patch.object(research, "_rename_swap_at", return_value=False):
+            with self.assertRaisesRegex(research.ResearchPathError, "Atomic exchange unavailable"):
+                research.promote_research(
+                    self.repo, topic_ref="must-not-write-noswap", create_topic=True, date="2027-01-06",
+                    from_run=ov_run, ledger=ov_ledger, home=ov_home,
+                )
+        self.assertFalse((self.repo / "docs/research/2027-01-06-must-not-write-noswap").exists())
         self.assertEqual(idx_stx.read_bytes(), idx_before_ov)

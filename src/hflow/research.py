@@ -686,7 +686,12 @@ def read_regular_contained(
 
 
 _REPO_LOCKS_GUARD = threading.Lock()
-_REPO_LOCKS: dict[tuple[int, int] | str, threading.Lock] = {}
+_REPO_LOCKS: dict[tuple[int, int] | str, threading.RLock] = {}
+_REPO_LOCK_DEPTH = threading.local()
+
+_CAS_LOCKS_GUARD = threading.Lock()
+_CAS_LOCKS: dict[tuple[int, int, str], threading.Lock] = {}
+_CAS_ACTIVE = threading.local()
 
 
 def _is_valid_git_dir(path: Path) -> bool:
@@ -834,11 +839,16 @@ def _research_repo_lock(
     with _REPO_LOCKS_GUARD:
         tlock = _REPO_LOCKS.get(key)
         if tlock is None:
-            tlock = threading.Lock()
+            tlock = threading.RLock()
             _REPO_LOCKS[key] = tlock
+    held_map = getattr(_REPO_LOCK_DEPTH, "held", None)
+    if held_map is None:
+        held_map = {}
+        _REPO_LOCK_DEPTH.held = held_map
     with tlock:
+        depth = held_map.get(key, 0)
         lock_fd: int | None = None
-        if acquire_file_lock and fcntl is not None:
+        if depth == 0 and acquire_file_lock and fcntl is not None:
             try:
                 lock_path = _resolve_repo_lock_path(resolved_root, eff_home)
                 lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -850,9 +860,15 @@ def _research_repo_lock(
                     except OSError:
                         pass
                 raise ResearchError(f"Unable to acquire research promotion lock: {exc}") from exc
+        held_map[key] = depth + 1
         try:
             yield
         finally:
+            remaining = held_map.get(key, 1) - 1
+            if remaining <= 0:
+                held_map.pop(key, None)
+            else:
+                held_map[key] = remaining
             if lock_fd is not None:
                 try:
                     fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -862,6 +878,100 @@ def _research_repo_lock(
                     os.close(lock_fd)
                 except OSError:
                     pass
+
+
+@contextmanager
+def _target_cas_lock(dir_fd: int, leaf_name: str, root_resolved: Path) -> Iterator[None]:
+    """Strictly serialize conflict-checked swaps/rollbacks on the same ``(dir_fd, leaf)`` across threads & processes.
+
+    Always acquires the repo lock before the per-target CAS lock (strict lock hierarchy matching
+    ``promote_research``) to prevent AB-BA deadlocks, prevents two tentative hflow writers from
+    interleaving compensating swaps, and rejects same-thread reentrant nested writes on the same
+    target with ``ResearchConflictError``.
+    """
+    try:
+        dst = os.fstat(dir_fd)
+        cas_key = (dst.st_dev, dst.st_ino, leaf_name.casefold())
+    except OSError:
+        cas_key = (0, 0, f"{root_resolved}/{leaf_name}".casefold())
+    active_set = getattr(_CAS_ACTIVE, "keys", None)
+    if active_set is None:
+        active_set = set()
+        _CAS_ACTIVE.keys = active_set
+    if cas_key in active_set:
+        raise ResearchConflictError(f"Concurrent nested update on research target: {leaf_name}")
+    # Acquire outer repo lock FIRST (same hierarchy as promote_research -> sync_index -> _target_cas_lock).
+    repo_lock_cm = None
+    if fcntl is not None:
+        try:
+            cm = _research_repo_lock(root_resolved, acquire_file_lock=True)
+            cm.__enter__()
+            repo_lock_cm = cm
+        except ResearchError:
+            repo_lock_cm = None
+    try:
+        with _CAS_LOCKS_GUARD:
+            lock = _CAS_LOCKS.get(cas_key)
+            if lock is None:
+                lock = threading.Lock()
+                _CAS_LOCKS[cas_key] = lock
+        lock.acquire()
+        active_set.add(cas_key)
+        try:
+            yield
+        finally:
+            active_set.discard(cas_key)
+            lock.release()
+    finally:
+        if repo_lock_cm is not None:
+            try:
+                repo_lock_cm.__exit__(None, None, None)
+            except Exception:
+                pass
+
+
+def _probe_atomic_exchange_supported(root_resolved: Path, parent_parts: tuple[str, ...]) -> bool:
+    """Verify the target filesystem supports kernel-atomic swap before mutating research files."""
+    try:
+        dir_fd = _open_dir_chain_nofollow(root_resolved, parent_parts)
+    except (FileNotFoundError, ResearchPathError, OSError):
+        return False
+    probe_a: str | None = None
+    probe_b: str | None = None
+    open_mode = 0o000 if os.sep == "/" else 0o600
+    try:
+        for _ in range(16):
+            ca = f".hflow-swap-probe-a-{os.getpid()}-{uuid.uuid4().hex[:10]}"
+            try:
+                fda = os.open(ca, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, open_mode, dir_fd=dir_fd)
+                os.close(fda)
+                probe_a = ca
+                break
+            except FileExistsError:
+                continue
+        for _ in range(16):
+            cb = f".hflow-swap-probe-b-{os.getpid()}-{uuid.uuid4().hex[:10]}"
+            try:
+                fdb = os.open(cb, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, open_mode, dir_fd=dir_fd)
+                os.close(fdb)
+                probe_b = cb
+                break
+            except FileExistsError:
+                continue
+        if probe_a is None or probe_b is None:
+            return False
+        try:
+            return bool(_rename_swap_at(dir_fd, probe_a, probe_b))
+        except OSError:
+            return False
+    finally:
+        for p_name in (probe_a, probe_b):
+            if p_name is not None:
+                try:
+                    os.unlink(p_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+        os.close(dir_fd)
 
 
 def _rename_exclusive_at(dir_fd: int, src_name: str, dst_name: str) -> bool:
@@ -1061,7 +1171,7 @@ def _restore_displaced_after_swap(
     expected_mode = staged_mode
     putting_snap = _snapshot_parked_entry(dir_fd, displaced_name)
 
-    for _ in range(64):
+    for _ in range(256):
         # Fast check: if leaf_name was already overwritten by a newer concurrent save before we
         # swap, leaf_name already holds the newer save and displaced_name holds an older save.
         try:
@@ -1120,6 +1230,34 @@ def _restore_displaced_after_swap(
             return
         expected_quad, expected_sha, expected_mode = putting_snap
         putting_snap = _snapshot_parked_entry(dir_fd, displaced_name)
+
+    # Loop bound reached under sustained external contention: never strand the newest save under
+    # a hidden staging name. Install displaced_name if leaf_name still holds our older expected_quad,
+    # otherwise unlink displaced_name because an even newer external save already owns leaf_name.
+    try:
+        final_st = os.lstat(leaf_name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        try:
+            moved = _rename_exclusive_at(dir_fd, displaced_name, leaf_name)
+            if not moved:
+                os.link(displaced_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                os.unlink(displaced_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        return
+    except OSError:
+        return
+    final_quad = (final_st.st_dev, final_st.st_ino, final_st.st_size, final_st.st_mtime_ns)
+    if final_quad == expected_quad:
+        try:
+            os.replace(displaced_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except OSError:
+            pass
+    else:
+        try:
+            os.unlink(displaced_name, dir_fd=dir_fd)
+        except OSError:
+            pass
 
 
 def _atomic_write_contained_with_stat(
@@ -1213,31 +1351,21 @@ def _atomic_write_contained_with_stat(
                 os.fsync(tmp_fd)
                 fst = os.fstat(tmp_fd)
                 pre_pub_quad = (fst.st_dev, fst.st_ino, fst.st_size, fst.st_mtime_ns)
+                pre_pub_mode = stat.S_IMODE(fst.st_mode)
             finally:
                 os.close(tmp_fd)
                 tmp_fd = None
 
-            _assert_leaf_safe()
-            if exclusive:
-                # Prefer single-syscall atomic exclusive rename (renameatx_np RENAME_EXCL /
-                # renameat2 RENAME_NOREPLACE) so no second hardlink or post-publish unlink exists.
-                # Fall back to kernel os.link only when the OS/FS lacks exclusive rename, never
-                # unlinking the destination leaf by name on failure.
-                try:
-                    renamed_excl = _rename_exclusive_at(dir_fd, tmp_name, leaf)
-                except FileExistsError as exc:
-                    raise ResearchConflictError(
-                        f"Destination file was created concurrently: {'/'.join(parts)}"
-                    ) from exc
-                except OSError as exc:
-                    raise ResearchPathError(
-                        f"Cannot atomically create exclusive target {'/'.join(parts)}: {exc}"
-                    ) from exc
-                if renamed_excl:
-                    tmp_name = None
-                else:
+            def _publish_and_record() -> None:
+                nonlocal tmp_name, written_stat
+                _assert_leaf_safe()
+                if exclusive:
+                    # Prefer single-syscall atomic exclusive rename (renameatx_np RENAME_EXCL /
+                    # renameat2 RENAME_NOREPLACE) so no second hardlink or post-publish unlink exists.
+                    # Fall back to kernel os.link only when the OS/FS lacks exclusive rename, never
+                    # unlinking the destination leaf by name on failure.
                     try:
-                        os.link(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                        renamed_excl = _rename_exclusive_at(dir_fd, tmp_name, leaf)
                     except FileExistsError as exc:
                         raise ResearchConflictError(
                             f"Destination file was created concurrently: {'/'.join(parts)}"
@@ -1246,96 +1374,119 @@ def _atomic_write_contained_with_stat(
                         raise ResearchPathError(
                             f"Cannot atomically create exclusive target {'/'.join(parts)}: {exc}"
                         ) from exc
-                    # Never unlink `leaf` by name once published (racy against concurrent replace).
-                    # Remove staging name BEFORE reading final post-publication ctime; if removal
-                    # fails, raise ResearchStagingCleanupError so callers fail closed without
-                    # swallowing the error or committing an unvetted file.
-                    try:
-                        os.unlink(tmp_name, dir_fd=dir_fd)
-                        tmp_name = None
-                    except FileNotFoundError:
-                        tmp_name = None
-                    except OSError as exc:
-                        raise ResearchStagingCleanupError(
-                            f"Unable to remove temporary staging hardlink for {'/'.join(parts)}: {exc}"
-                        ) from exc
-            else:
-                if expected_prior_stat is not None:
-                    try:
-                        cur_st = os.lstat(leaf, dir_fd=dir_fd)
-                    except FileNotFoundError as exc:
-                        raise ResearchConflictError(
-                            f"Destination file changed concurrently before replace: {'/'.join(parts)}"
-                        ) from exc
-                    except OSError as exc:
-                        raise ResearchPathError(f"Cannot stat target {'/'.join(parts)}: {exc}") from exc
-                    if (
-                        cur_st.st_dev,
-                        cur_st.st_ino,
-                        cur_st.st_size,
-                        cur_st.st_mtime_ns,
-                        cur_st.st_ctime_ns,
-                    ) != expected_prior_stat:
-                        raise ResearchConflictError(
-                            f"Destination file changed concurrently before replace: {'/'.join(parts)}"
-                        )
-                    # Atomically swap staging file with target so the displaced inode is preserved
-                    # in private tmp_name and verified against expected quad + SHA-256 before unlink.
-                    try:
-                        swapped = _rename_swap_at(dir_fd, tmp_name, leaf)
-                    except FileNotFoundError as exc:
-                        raise ResearchConflictError(
-                            f"Destination file changed concurrently before replace: {'/'.join(parts)}"
-                        ) from exc
-                    except OSError as exc:
-                        raise ResearchPathError(
-                            f"Cannot atomically swap target {'/'.join(parts)}: {exc}"
-                        ) from exc
-                    if swapped:
-                        if not _verify_fd_matches_quad_and_sha(
-                            dir_fd,
-                            tmp_name,
-                            expected_prior_stat[:4],
-                            expected_prior_sha256 or "",
-                            expected_mode=effective_mode,
-                        ):
-                            displaced_name = tmp_name
-                            tmp_name = None
-                            _restore_displaced_after_swap(
-                                dir_fd,
-                                displaced_name,
-                                leaf,
-                                staged_quad=pre_pub_quad,
-                                staged_sha256=payload_sha256,
-                                staged_mode=effective_mode,
-                            )
-                            raise ResearchConflictError(
-                                f"Destination file changed concurrently during atomic swap: {'/'.join(parts)}"
-                            )
-                        try:
-                            os.unlink(tmp_name, dir_fd=dir_fd)
-                        except OSError:
-                            pass
+                    if renamed_excl:
                         tmp_name = None
                     else:
-                        # Fail closed when kernel atomic exchange is unavailable rather than
-                        # falling back to racy lstat + os.replace that can lose concurrent saves.
-                        raise ResearchPathError(
-                            f"Atomic exchange unavailable for conflict-checked update of {'/'.join(parts)}"
-                        )
+                        try:
+                            os.link(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                        except FileExistsError as exc:
+                            raise ResearchConflictError(
+                                f"Destination file was created concurrently: {'/'.join(parts)}"
+                            ) from exc
+                        except OSError as exc:
+                            raise ResearchPathError(
+                                f"Cannot atomically create exclusive target {'/'.join(parts)}: {exc}"
+                            ) from exc
+                        # Never unlink `leaf` by name once published (racy against concurrent replace).
+                        # Remove staging name BEFORE reading final post-publication ctime; if removal
+                        # fails, raise ResearchStagingCleanupError so callers fail closed without
+                        # swallowing the error or committing an unvetted file.
+                        try:
+                            os.unlink(tmp_name, dir_fd=dir_fd)
+                            tmp_name = None
+                        except FileNotFoundError:
+                            tmp_name = None
+                        except OSError as exc:
+                            raise ResearchStagingCleanupError(
+                                f"Unable to remove temporary staging hardlink for {'/'.join(parts)}: {exc}"
+                            ) from exc
                 else:
-                    os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                    tmp_name = None
+                    if expected_prior_stat is not None:
+                        try:
+                            cur_st = os.lstat(leaf, dir_fd=dir_fd)
+                        except FileNotFoundError as exc:
+                            raise ResearchConflictError(
+                                f"Destination file changed concurrently before replace: {'/'.join(parts)}"
+                            ) from exc
+                        except OSError as exc:
+                            raise ResearchPathError(f"Cannot stat target {'/'.join(parts)}: {exc}") from exc
+                        if (
+                            cur_st.st_dev,
+                            cur_st.st_ino,
+                            cur_st.st_size,
+                            cur_st.st_mtime_ns,
+                            cur_st.st_ctime_ns,
+                        ) != expected_prior_stat:
+                            raise ResearchConflictError(
+                                f"Destination file changed concurrently before replace: {'/'.join(parts)}"
+                            )
+                        # Atomically swap staging file with target so the displaced inode is preserved
+                        # in private tmp_name and verified against expected quad + mode + SHA-256 before unlink.
+                        try:
+                            swapped = _rename_swap_at(dir_fd, tmp_name, leaf)
+                        except FileNotFoundError as exc:
+                            raise ResearchConflictError(
+                                f"Destination file changed concurrently before replace: {'/'.join(parts)}"
+                            ) from exc
+                        except OSError as exc:
+                            raise ResearchPathError(
+                                f"Cannot atomically swap target {'/'.join(parts)}: {exc}"
+                            ) from exc
+                        if swapped:
+                            if not _verify_fd_matches_quad_and_sha(
+                                dir_fd,
+                                tmp_name,
+                                expected_prior_stat[:4],
+                                expected_prior_sha256 or "",
+                                expected_mode=effective_mode,
+                            ):
+                                displaced_name = tmp_name
+                                tmp_name = None
+                                _restore_displaced_after_swap(
+                                    dir_fd,
+                                    displaced_name,
+                                    leaf,
+                                    staged_quad=pre_pub_quad,
+                                    staged_sha256=payload_sha256,
+                                    staged_mode=effective_mode,
+                                )
+                                raise ResearchConflictError(
+                                    f"Destination file changed concurrently during atomic swap: {'/'.join(parts)}"
+                                )
+                            try:
+                                os.unlink(tmp_name, dir_fd=dir_fd)
+                            except OSError:
+                                pass
+                            tmp_name = None
+                        else:
+                            # Fail closed when kernel atomic exchange is unavailable rather than
+                            # falling back to racy lstat + os.replace that can lose concurrent saves.
+                            raise ResearchPathError(
+                                f"Atomic exchange unavailable for conflict-checked update of {'/'.join(parts)}"
+                            )
+                    else:
+                        os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                        tmp_name = None
 
-            # Record post-publication ctime only if the published entry still matches our staging inode.
-            try:
-                pub_st = os.lstat(leaf, dir_fd=dir_fd)
-                if (pub_st.st_dev, pub_st.st_ino, pub_st.st_size, pub_st.st_mtime_ns) == pre_pub_quad:
-                    written_stat = (*pre_pub_quad, pub_st.st_ctime_ns)
-                else:
+                # Record post-publication ctime ONLY if the published entry still matches both our
+                # pre-publication quad AND exact permission bits (prevents accepting a post-exchange chmod).
+                try:
+                    pub_st = os.lstat(leaf, dir_fd=dir_fd)
+                    if (
+                        (pub_st.st_dev, pub_st.st_ino, pub_st.st_size, pub_st.st_mtime_ns) == pre_pub_quad
+                        and stat.S_IMODE(pub_st.st_mode) == pre_pub_mode
+                    ):
+                        written_stat = (*pre_pub_quad, pub_st.st_ctime_ns)
+                    else:
+                        written_stat = (*pre_pub_quad, -1)
+                except OSError:
                     written_stat = (*pre_pub_quad, -1)
-            except OSError:
-                written_stat = (*pre_pub_quad, -1)
+
+            if expected_prior_stat is not None:
+                with _target_cas_lock(dir_fd, leaf, root_resolved):
+                    _publish_and_record()
+            else:
+                _publish_and_record()
         finally:
             if tmp_fd is not None:
                 os.close(tmp_fd)
@@ -1627,175 +1778,178 @@ def _rollback_index_if_unchanged(
     except (FileNotFoundError, ResearchPathError, OSError):
         return False
     try:
-        try:
-            cur_fd = os.open(leaf_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-        except OSError:
-            return False
-        try:
-            def _stat_key(st: os.stat_result) -> tuple[int, ...]:
-                if len(written_stat) == 5:
-                    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-                return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-
-            def _matches_written() -> bool:
-                cur_st = os.fstat(cur_fd)
-                if not stat.S_ISREG(cur_st.st_mode):
-                    return False
-                if _stat_key(cur_st) != written_stat:
-                    return False
-                start_ctime = cur_st.st_ctime_ns
-                now_st = os.lstat(leaf_name, dir_fd=dir_fd)
-                if _stat_key(now_st) != written_stat or now_st.st_ctime_ns != start_ctime:
-                    return False
-                os.lseek(cur_fd, 0, os.SEEK_SET)
-                digest = hashlib.sha256()
-                while True:
-                    chunk = os.read(cur_fd, 65536)
-                    if not chunk:
-                        break
-                    digest.update(chunk)
-                if digest.hexdigest() != written_sha256:
-                    return False
-                after_fd_st = os.fstat(cur_fd)
-                if _stat_key(after_fd_st) != written_stat or after_fd_st.st_ctime_ns != start_ctime:
-                    return False
-                after_name_st = os.lstat(leaf_name, dir_fd=dir_fd)
-                return _stat_key(after_name_st) == written_stat and after_name_st.st_ctime_ns == start_ctime
-
-            if not _matches_written():
+        with _target_cas_lock(dir_fd, leaf_name, root_resolved):
+            try:
+                cur_fd = os.open(leaf_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+            except OSError:
                 return False
-            expected_written_mode = stat.S_IMODE(os.fstat(cur_fd).st_mode)
+            try:
+                def _stat_key(st: os.stat_result) -> tuple[int, ...]:
+                    if len(written_stat) == 5:
+                        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
-            if had_before and prior_bytes is not None:
-                restore_mode = stat.S_IMODE(prior_mode) if prior_mode is not None else expected_written_mode
-                rb_open_mode = 0o000 if os.sep == "/" else 0o600
-                prior_sha256 = hashlib.sha256(prior_bytes).hexdigest()
-                tmp_name: str | None = None
-                tmp_fd: int | None = None
-                rb_quad: tuple[int, int, int, int] = (0, 0, 0, 0)
-                try:
-                    for _ in range(16):
-                        cand = f".hflow-rollback-{os.getpid()}-{uuid.uuid4().hex[:12]}"
-                        try:
-                            tmp_fd = os.open(
-                                cand, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, rb_open_mode, dir_fd=dir_fd,
-                            )
-                            tmp_name = cand
-                            break
-                        except FileExistsError:
-                            continue
-                    if tmp_fd is None or tmp_name is None:
+                def _matches_written() -> bool:
+                    cur_st = os.fstat(cur_fd)
+                    if not stat.S_ISREG(cur_st.st_mode):
                         return False
+                    if _stat_key(cur_st) != written_stat:
+                        return False
+                    start_ctime = cur_st.st_ctime_ns
+                    now_st = os.lstat(leaf_name, dir_fd=dir_fd)
+                    if _stat_key(now_st) != written_stat or now_st.st_ctime_ns != start_ctime:
+                        return False
+                    os.lseek(cur_fd, 0, os.SEEK_SET)
+                    digest = hashlib.sha256()
+                    while True:
+                        chunk = os.read(cur_fd, 65536)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                    if digest.hexdigest() != written_sha256:
+                        return False
+                    after_fd_st = os.fstat(cur_fd)
+                    if _stat_key(after_fd_st) != written_stat or after_fd_st.st_ctime_ns != start_ctime:
+                        return False
+                    after_name_st = os.lstat(leaf_name, dir_fd=dir_fd)
+                    return _stat_key(after_name_st) == written_stat and after_name_st.st_ctime_ns == start_ctime
+
+                if not _matches_written():
+                    return False
+                expected_written_mode = stat.S_IMODE(os.fstat(cur_fd).st_mode)
+
+                if had_before and prior_bytes is not None:
+                    restore_mode = stat.S_IMODE(prior_mode) if prior_mode is not None else expected_written_mode
+                    rb_open_mode = 0o000 if os.sep == "/" else 0o600
+                    prior_sha256 = hashlib.sha256(prior_bytes).hexdigest()
+                    tmp_name: str | None = None
+                    tmp_fd: int | None = None
+                    rb_quad: tuple[int, int, int, int] = (0, 0, 0, 0)
                     try:
-                        view = memoryview(prior_bytes)
-                        written = 0
-                        while written < len(view):
-                            written += os.write(tmp_fd, view[written:])
-                        os.fchmod(tmp_fd, restore_mode)
-                        os.fsync(tmp_fd)
-                        rb_st = os.fstat(tmp_fd)
-                        rb_quad = (rb_st.st_dev, rb_st.st_ino, rb_st.st_size, rb_st.st_mtime_ns)
+                        for _ in range(16):
+                            cand = f".hflow-rollback-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+                            try:
+                                tmp_fd = os.open(
+                                    cand, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, rb_open_mode, dir_fd=dir_fd,
+                                )
+                                tmp_name = cand
+                                break
+                            except FileExistsError:
+                                continue
+                        if tmp_fd is None or tmp_name is None:
+                            return False
+                        try:
+                            view = memoryview(prior_bytes)
+                            written = 0
+                            while written < len(view):
+                                written += os.write(tmp_fd, view[written:])
+                            os.fchmod(tmp_fd, restore_mode)
+                            os.fsync(tmp_fd)
+                            rb_st = os.fstat(tmp_fd)
+                            rb_quad = (rb_st.st_dev, rb_st.st_ino, rb_st.st_size, rb_st.st_mtime_ns)
+                        finally:
+                            os.close(tmp_fd)
+                            tmp_fd = None
+                        # Fast pre-check before kernel swap.
+                        if not _matches_written():
+                            return False
+                        # Atomically swap staged rollback with live leaf so any intervening save is
+                        # parked safely in tmp_name instead of destroyed, verified by quad + mode + SHA-256,
+                        # and restored atomically if it changed right up to the swap boundary.
+                        try:
+                            swapped = _rename_swap_at(dir_fd, tmp_name, leaf_name)
+                        except FileNotFoundError:
+                            return False
+                        if not swapped:
+                            return False
+                        if _verify_fd_matches_quad_and_sha(
+                            dir_fd,
+                            tmp_name,
+                            written_stat[:4],
+                            written_sha256,
+                            expected_mode=expected_written_mode,
+                        ):
+                            try:
+                                os.unlink(tmp_name, dir_fd=dir_fd)
+                            except OSError:
+                                pass
+                            tmp_name = None
+                            return True
+                        displaced_name = tmp_name
+                        tmp_name = None
+                        _restore_displaced_after_swap(
+                            dir_fd,
+                            displaced_name,
+                            leaf_name,
+                            staged_quad=rb_quad,
+                            staged_sha256=prior_sha256,
+                            staged_mode=restore_mode,
+                        )
+                        return False
                     finally:
-                        os.close(tmp_fd)
-                        tmp_fd = None
-                    # Fast pre-check before kernel swap.
+                        if tmp_fd is not None:
+                            os.close(tmp_fd)
+                        if tmp_name is not None:
+                            try:
+                                os.unlink(tmp_name, dir_fd=dir_fd)
+                            except OSError:
+                                pass
+                else:
                     if not _matches_written():
                         return False
-                    # Atomically swap staged rollback with live leaf so any intervening save is
-                    # parked safely in tmp_name instead of destroyed, verified by quad + SHA-256,
-                    # and restored atomically if it changed right up to the swap boundary.
-                    try:
-                        swapped = _rename_swap_at(dir_fd, tmp_name, leaf_name)
-                    except FileNotFoundError:
-                        return False
-                    if not swapped:
+                    # Atomically move leaf_name to a private trash name BEFORE unlinking so any
+                    # intervening save is verified by quad + mode + SHA-256 and restored via exclusive
+                    # rename instead of being deleted.
+                    trash_name: str | None = None
+                    for _ in range(16):
+                        cand_trash = f".hflow-rollback-trash-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+                        try:
+                            moved_excl = _rename_exclusive_at(dir_fd, leaf_name, cand_trash)
+                        except FileExistsError:
+                            continue
+                        except FileNotFoundError:
+                            return False
+                        if moved_excl:
+                            trash_name = cand_trash
+                            break
+                        try:
+                            os.lstat(cand_trash, dir_fd=dir_fd)
+                            continue
+                        except FileNotFoundError:
+                            pass
+                        os.rename(leaf_name, cand_trash, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                        trash_name = cand_trash
+                        break
+                    if trash_name is None:
                         return False
                     if _verify_fd_matches_quad_and_sha(
                         dir_fd,
-                        tmp_name,
+                        trash_name,
                         written_stat[:4],
                         written_sha256,
                         expected_mode=expected_written_mode,
                     ):
                         try:
-                            os.unlink(tmp_name, dir_fd=dir_fd)
+                            os.unlink(trash_name, dir_fd=dir_fd)
                         except OSError:
                             pass
-                        tmp_name = None
                         return True
-                    displaced_name = tmp_name
-                    tmp_name = None
-                    _restore_displaced_after_swap(
-                        dir_fd,
-                        displaced_name,
-                        leaf_name,
-                        staged_quad=rb_quad,
-                        staged_sha256=prior_sha256,
-                        staged_mode=restore_mode,
-                    )
-                    return False
-                finally:
-                    if tmp_fd is not None:
-                        os.close(tmp_fd)
-                    if tmp_name is not None:
-                        try:
-                            os.unlink(tmp_name, dir_fd=dir_fd)
-                        except OSError:
-                            pass
-            else:
-                if not _matches_written():
-                    return False
-                # Atomically move leaf_name to a private trash name BEFORE unlinking so any
-                # intervening save is verified by quad + SHA-256 and restored via exclusive rename
-                # instead of being deleted.
-                trash_name: str | None = None
-                for _ in range(16):
-                    cand_trash = f".hflow-rollback-trash-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+                    # Intervening save was moved to trash_name: restore it atomically without clobbering
+                    # any newer concurrent creation at leaf_name.
                     try:
-                        moved_excl = _rename_exclusive_at(dir_fd, leaf_name, cand_trash)
-                    except FileExistsError:
-                        continue
-                    except FileNotFoundError:
-                        return False
-                    if moved_excl:
-                        trash_name = cand_trash
-                        break
-                    try:
-                        os.lstat(cand_trash, dir_fd=dir_fd)
-                        continue
-                    except FileNotFoundError:
+                        restored = _rename_exclusive_at(dir_fd, trash_name, leaf_name)
+                        if not restored:
+                            os.link(trash_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                            os.unlink(trash_name, dir_fd=dir_fd)
+                    except (FileExistsError, OSError):
                         pass
-                    os.rename(leaf_name, cand_trash, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                    trash_name = cand_trash
-                    break
-                if trash_name is None:
                     return False
-                if _verify_fd_matches_quad_and_sha(
-                    dir_fd,
-                    trash_name,
-                    written_stat[:4],
-                    written_sha256,
-                    expected_mode=expected_written_mode,
-                ):
-                    try:
-                        os.unlink(trash_name, dir_fd=dir_fd)
-                    except OSError:
-                        pass
-                    return True
-                # Intervening save was moved to trash_name: restore it atomically without clobbering
-                # any newer concurrent creation at leaf_name.
-                try:
-                    restored = _rename_exclusive_at(dir_fd, trash_name, leaf_name)
-                    if not restored:
-                        os.link(trash_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                        os.unlink(trash_name, dir_fd=dir_fd)
-                except (FileExistsError, OSError):
-                    pass
+            except OSError:
                 return False
-        except OSError:
-            return False
-        finally:
-            os.close(cur_fd)
+            finally:
+                os.close(cur_fd)
+    except ResearchConflictError:
+        return False
     finally:
         os.close(dir_fd)
 
@@ -2955,6 +3109,188 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
         r"|track|ul)(?:[ \t>]|/>|$)",
         re.IGNORECASE,
     )
+    # CommonMark 0.31.2 §4.6 Rule 7: complete open or closing HTML tag on a line by itself
+    # (cannot interrupt a paragraph; terminated by blank line or enclosing container exit).
+    _html_type7_open_re = re.compile(
+        r"^(?: {0,3}<[A-Za-z][A-Za-z0-9-]*"
+        r"(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*"
+        r"(?:[ \t]*=[ \t]*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*"
+        r"[ \t]*/?>[ \t]*|"
+        r" {0,3}</[A-Za-z][A-Za-z0-9-]*[ \t]*>[ \t]*)$"
+    )
+
+    def _strip_leading_link_ref_defs(text: str) -> str:
+        """Strip complete CommonMark 0.31.2 §4.7 link reference definitions from the start of ``text``."""
+        pos = 0
+        n = len(text)
+        while pos < n:
+            start = pos
+            spaces = 0
+            while pos < n and text[pos] == " " and spaces < 3:
+                pos += 1
+                spaces += 1
+            if pos >= n or text[pos] != "[":
+                return text[start:]
+            pos += 1
+            label_start = pos
+            label_has_nonws = False
+            label_ok = False
+            while pos < n and (pos - label_start) <= 999:
+                ch = text[pos]
+                if ch == "\\":
+                    if pos + 1 >= n:
+                        break
+                    if not text[pos + 1].isspace():
+                        label_has_nonws = True
+                    pos += 2
+                    continue
+                if ch == "[":
+                    break
+                if ch == "]":
+                    label_ok = label_has_nonws
+                    pos += 1
+                    break
+                if not ch.isspace():
+                    label_has_nonws = True
+                pos += 1
+            if not label_ok or pos >= n or text[pos] != ":":
+                return text[start:]
+            pos += 1
+
+            # Optional spaces/tabs + at most one line ending + spaces/tabs before destination.
+            while pos < n and text[pos] in " \t":
+                pos += 1
+            if pos < n and text[pos] in "\r\n":
+                if text[pos] == "\r" and pos + 1 < n and text[pos + 1] == "\n":
+                    pos += 2
+                else:
+                    pos += 1
+                while pos < n and text[pos] in " \t":
+                    pos += 1
+            if pos >= n:
+                return text[start:]
+
+            # Link destination: <...> or balanced-paren non-whitespace token.
+            if text[pos] == "<":
+                pos += 1
+                dest_ok = False
+                while pos < n:
+                    ch = text[pos]
+                    if ch == "\\":
+                        if pos + 1 >= n or text[pos + 1] in "\r\n":
+                            break
+                        pos += 2
+                        continue
+                    if ch in "<\r\n":
+                        break
+                    if ch == ">":
+                        pos += 1
+                        dest_ok = True
+                        break
+                    pos += 1
+                if not dest_ok:
+                    return text[start:]
+            else:
+                dest_start = pos
+                paren_depth = 0
+                while pos < n:
+                    ch = text[pos]
+                    if ch == "\\":
+                        if pos + 1 >= n or text[pos + 1] in "\r\n":
+                            break
+                        pos += 2
+                        continue
+                    if ord(ch) <= 0x20 or ord(ch) == 0x7F:
+                        break
+                    if ch == "(":
+                        paren_depth += 1
+                        if paren_depth > 32:
+                            break
+                    elif ch == ")":
+                        if paren_depth == 0:
+                            break
+                        paren_depth -= 1
+                    pos += 1
+                if pos == dest_start or paren_depth != 0:
+                    return text[start:]
+
+            after_dest = pos
+            # Check if destination ends its line (only optional spaces/tabs before EOL/EOF).
+            scan = after_dest
+            while scan < n and text[scan] in " \t":
+                scan += 1
+            if scan >= n:
+                dest_eol_ok = True
+                after_dest_line = scan
+            elif text[scan] in "\r\n":
+                dest_eol_ok = True
+                after_dest_line = scan + (2 if text[scan] == "\r" and scan + 1 < n and text[scan + 1] == "\n" else 1)
+            else:
+                dest_eol_ok = False
+                after_dest_line = scan
+
+            # Try optional link title preceded by whitespace (including at most one line ending).
+            title_matched = False
+            after_title_line = after_dest_line
+            tpos = after_dest
+            saw_ws = False
+            while tpos < n and text[tpos] in " \t":
+                tpos += 1
+                saw_ws = True
+            if tpos < n and text[tpos] in "\r\n":
+                saw_ws = True
+                tpos += 2 if (text[tpos] == "\r" and tpos + 1 < n and text[tpos + 1] == "\n") else 1
+                while tpos < n and text[tpos] in " \t":
+                    tpos += 1
+            if saw_ws and tpos < n and text[tpos] in "\"'(":
+                opener = text[tpos]
+                closer = ")" if opener == "(" else opener
+                tpos += 1
+                closed = False
+                while tpos < n:
+                    ch = text[tpos]
+                    if ch == "\\":
+                        if tpos + 1 >= n:
+                            break
+                        tpos += 2
+                        continue
+                    if opener == "(" and ch == "(":
+                        break
+                    if ch == closer:
+                        tpos += 1
+                        closed = True
+                        break
+                    if ch in "\r\n":
+                        # Disallow blank lines inside a title.
+                        nl = 2 if (ch == "\r" and tpos + 1 < n and text[tpos + 1] == "\n") else 1
+                        nxt = tpos + nl
+                        while nxt < n and text[nxt] in " \t":
+                            nxt += 1
+                        if nxt < n and text[nxt] in "\r\n":
+                            break
+                        tpos += nl
+                        continue
+                    tpos += 1
+                if closed:
+                    while tpos < n and text[tpos] in " \t":
+                        tpos += 1
+                    if tpos >= n:
+                        title_matched = True
+                        after_title_line = tpos
+                    elif text[tpos] in "\r\n":
+                        title_matched = True
+                        after_title_line = tpos + (
+                            2 if text[tpos] == "\r" and tpos + 1 < n and text[tpos + 1] == "\n" else 1
+                        )
+
+            if title_matched:
+                pos = after_title_line
+                continue
+            if dest_eol_ok:
+                pos = after_dest_line
+                continue
+            return text[start:]
+        return ""
 
     def _strip_cols(text: str, base_col: int, target_cols: int) -> tuple[bool, str, int]:
         """Consume exactly ``target_cols`` leading whitespace columns (expanding tabs to 4-col stops)."""
@@ -3032,7 +3368,17 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
     containers: list[tuple[str, int]] = []  # ("bq", 0) or ("list", req_indent_cols)
     active_block: tuple[str, Any, int] | None = None
     in_indented_code_depth: int | None = None
-    in_container_para = False
+    container_para_lines: list[str] = []
+
+    def _has_active_paragraph() -> bool:
+        if containers:
+            if not container_para_lines:
+                return False
+            return bool(_strip_leading_link_ref_defs("".join(container_para_lines)).strip())
+        if not paragraph_lines:
+            return False
+        raw_para = "".join(raw for _, raw, _ in paragraph_lines)
+        return bool(_strip_leading_link_ref_defs(raw_para).strip())
 
     for raw_line in (m.group(0) for m in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", existing) if m.group(0)):
         line = raw_line.rstrip("\r\n")
@@ -3096,10 +3442,7 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
         # Step 4: Drop containers that ended on this line.
         if matched_depth < len(containers):
             if rest_stripped or has_closed_bq:
-                if not containers[:matched_depth]:
-                    in_container_para = False
-                elif len(containers) != matched_depth:
-                    in_container_para = False
+                container_para_lines.clear()
                 if paragraph_lines:
                     _flush_paragraph()
                 containers = containers[:matched_depth]
@@ -3114,27 +3457,27 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
         # Step 6: Blank lines flush paragraphs and end container paragraphs.
         if not rest_stripped:
             _flush_paragraph()
-            in_container_para = False
+            container_para_lines.clear()
             offset += len(raw_line)
             continue
 
-        # Step 6b: CommonMark §4.3 Setext heading underline closes an active paragraph immediately.
-        in_para_before_open = bool(paragraph_lines) if not containers else in_container_para
-        if in_para_before_open and _setext_underline_re.match(rest):
+        # Step 6b: CommonMark §4.3 Setext heading underline closes an active paragraph immediately
+        # (ONLY when real paragraph text remains after stripping §4.7 link reference definitions).
+        if _has_active_paragraph() and _setext_underline_re.match(rest):
             _flush_paragraph()
-            in_container_para = False
+            container_para_lines.clear()
             offset += len(raw_line)
             continue
 
         # Step 7: Open any new nested containers (blockquotes / list items) on this line.
         opened_container = False
         while True:
-            in_para_now = bool(paragraph_lines) if not containers else in_container_para
+            in_para_now = _has_active_paragraph()
             ok_bq, next_rest, next_col = _match_bq(rest, cur_col)
             if ok_bq:
                 if not opened_container:
                     _flush_paragraph()
-                    in_container_para = False
+                    container_para_lines.clear()
                     opened_container = True
                 containers.append(("bq", 0))
                 rest, cur_col = next_rest, next_col
@@ -3145,7 +3488,7 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
             if ok_li:
                 if not opened_container:
                     _flush_paragraph()
-                    in_container_para = False
+                    container_para_lines.clear()
                     opened_container = True
                 containers.append(("list", req_ind))
                 rest, cur_col = next_rest, next_col
@@ -3159,9 +3502,11 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
             offset += len(raw_line)
             continue
 
-        in_para_now = bool(paragraph_lines) if not containers else in_container_para
+        in_para_now = _has_active_paragraph()
         # Step 8: Indented code block (cannot interrupt a paragraph).
         if not in_para_now and _is_indented_code_line(rest):
+            _flush_paragraph()
+            container_para_lines.clear()
             in_indented_code_depth = len(containers)
             offset += len(raw_line)
             continue
@@ -3173,16 +3518,16 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
             after_fence = rest[open_match.end() :]
             if marker[0] != "`" or "`" not in after_fence:
                 _flush_paragraph()
-                in_container_para = False
+                container_para_lines.clear()
                 active_block = ("fence", (marker[0], len(marker)), len(containers))
                 offset += len(raw_line)
                 continue
 
-        # Step 10: CommonMark 0.31.2 §4.6 Raw HTML Blocks (Types 1–6).
+        # Step 10: CommonMark 0.31.2 §4.6 Raw HTML Blocks (Types 1–7).
         # Type 1: <pre>, <script>, <style>, <textarea>
         if _html_type1_open_re.match(rest):
             _flush_paragraph()
-            in_container_para = False
+            container_para_lines.clear()
             if not _html_type1_end_re.search(rest):
                 active_block = ("html", _html_type1_end_re, len(containers))
             offset += len(raw_line)
@@ -3192,7 +3537,7 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
             if containers:
                 # Inside a list item or blockquote: never a valid top-level generated sentinel.
                 _flush_paragraph()
-                in_container_para = False
+                container_para_lines.clear()
                 if not _html_type2_end_re.search(rest):
                     active_block = ("html", _html_type2_end_re, len(containers))
                 offset += len(raw_line)
@@ -3212,7 +3557,7 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
         # Type 3: <? ... ?>
         if re.match(r"^ {0,3}<\?", rest):
             _flush_paragraph()
-            in_container_para = False
+            container_para_lines.clear()
             if not _html_type3_end_re.search(rest):
                 active_block = ("html", _html_type3_end_re, len(containers))
             offset += len(raw_line)
@@ -3220,7 +3565,7 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
         # Type 5: <![CDATA[ ... ]]>
         if re.match(r"^ {0,3}<!\[CDATA\[", rest):
             _flush_paragraph()
-            in_container_para = False
+            container_para_lines.clear()
             if not _html_type5_end_re.search(rest):
                 active_block = ("html", _html_type5_end_re, len(containers))
             offset += len(raw_line)
@@ -3228,7 +3573,7 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
         # Type 4: <![A-Za-z] ... > (CommonMark 0.31.2 allows any ASCII letter, including <!doctype)
         if re.match(r"^ {0,3}<![A-Za-z]", rest):
             _flush_paragraph()
-            in_container_para = False
+            container_para_lines.clear()
             if not _html_type4_end_re.search(rest):
                 active_block = ("html", _html_type4_end_re, len(containers))
             offset += len(raw_line)
@@ -3236,7 +3581,14 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
         # Type 6: standard block HTML tags (terminated by blank line or container exit)
         if _html_type6_open_re.match(rest):
             _flush_paragraph()
-            in_container_para = False
+            container_para_lines.clear()
+            active_block = ("html_blank", None, len(containers))
+            offset += len(raw_line)
+            continue
+        # Type 7: complete custom open/closing HTML tag on its own line (cannot interrupt a paragraph)
+        if not in_para_now and _html_type7_open_re.match(rest):
+            _flush_paragraph()
+            container_para_lines.clear()
             active_block = ("html_blank", None, len(containers))
             offset += len(raw_line)
             continue
@@ -3244,7 +3596,7 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
         # Step 11: ATX heading or thematic break leaf blocks.
         if re.match(r"^ {0,3}#{1,6}(?:[ \t]|$)", rest) or _thematic_break_re.match(rest):
             _flush_paragraph()
-            in_container_para = False
+            container_para_lines.clear()
             if not containers:
                 paragraph_lines.append((offset, raw_line, line))
                 _flush_paragraph()
@@ -3252,7 +3604,7 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
             continue
 
         if containers:
-            in_container_para = True
+            container_para_lines.append(rest + "\n")
         else:
             paragraph_lines.append((offset, raw_line, line))
         offset += len(raw_line)
@@ -3740,6 +4092,12 @@ def init_topic(
             "index_updated": True,
             "warnings": warnings,
         }
+
+    if existing_index_raw is not None:
+        if not _probe_atomic_exchange_supported(resolution.workspace_root, research_parts):
+            raise ResearchPathError(
+                f"Atomic exchange unavailable for conflict-checked update of {resolution.relative_dir}/{preflight_index_leaf}"
+            )
 
     mkdir_contained_nofollow(resolution.workspace_root, topic_parts)
     atomic_write_contained(resolution.workspace_root, (*topic_parts, SUMMARY_FILENAME), summary_content)
@@ -5322,7 +5680,15 @@ def _execute_promote_phases_2_and_3(
             "warnings": warnings,
         }
 
-    # Phase 3: Commit writes atomically (skip superseded items so only surviving payloads are written)
+    # Phase 3: Commit writes atomically (skip superseded items so only surviving payloads are written).
+    # Preflight filesystem atomic-exchange support BEFORE mutating any topic files if an existing
+    # INDEX.md will be updated, so promote cannot leave partial/untracked files on unsupported FS.
+    if existing_index_raw is not None:
+        if not _probe_atomic_exchange_supported(resolution.workspace_root, research_parts):
+            raise ResearchPathError(
+                f"Atomic exchange unavailable for conflict-checked update of {resolution.relative_dir}/{preflight_index_leaf}"
+            )
+
     mkdir_contained_nofollow(resolution.workspace_root, topic_parts)
     if topic_created and run_id_clean:
         _emit_research_event(
@@ -5364,15 +5730,9 @@ def _execute_promote_phases_2_and_3(
             exclusive=summary_exclusive,
         )
 
-    index_res = sync_index(
-        resolution.workspace_root,
-        dry_run=False,
-        cli_research_dir=resolution.relative_dir,
-        spec_policy=spec_policy,
-        home=eff_home,
-        env=environ,
-    )
-
+    # Record research.promoted events IMMEDIATELY after topic files are published (and BEFORE
+    # sync_index) so any subsequent index-sync conflict/error can never leave written files
+    # without ledger prune-protection records.
     event_ids: list[str] = []
     if run_id_clean:
         for payload_obj in promotion_payloads:
@@ -5386,6 +5746,15 @@ def _execute_promote_phases_2_and_3(
             )
             if eid:
                 event_ids.append(eid)
+
+    index_res = sync_index(
+        resolution.workspace_root,
+        dry_run=False,
+        cli_research_dir=resolution.relative_dir,
+        spec_policy=spec_policy,
+        home=eff_home,
+        env=environ,
+    )
 
     return {
         "ok": True,

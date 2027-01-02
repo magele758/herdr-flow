@@ -3615,10 +3615,17 @@ def _apply_run_items(
                 if backup:
                     from . import evolve_loop
 
-                    try:
-                        evolve_loop.mark_backup_pruned(home, path.name)
-                    except Exception as exc:
-                        errors.append(f"backup history update failed: {path}: {exc}")
+                    queue_path = evolve_loop.evolve_dir(home) / evolve_loop.EVOLVE_QUEUE_FILENAME
+                    if not (
+                        not (policy is not None and policy.include_research_artifacts)
+                        and _overlaps_protected_research(
+                            queue_path, protected_dest_paths, protected_dest_inodes,
+                        )
+                    ):
+                        try:
+                            evolve_loop.mark_backup_pruned(home, path.name)
+                        except Exception as exc:
+                            errors.append(f"backup history update failed: {path}: {exc}")
             elif item.kind == "evolve_queue":
                 home = path.parent.parent
                 if home not in evolve_homes:
