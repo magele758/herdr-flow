@@ -5023,8 +5023,8 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                         expected_prior_sha256=base_sha,
                         preserve_mode=0o644,
                     )
-            self.assertEqual(swap_calls["n"], 257)
-            self.assertEqual(idx_stx.read_text(encoding="utf-8"), f"# Concurrent Save {swap_calls['n']}\n")
+            self.assertEqual(swap_calls["n"], 261)
+            self.assertEqual(idx_stx.read_text(encoding="utf-8"), "# Concurrent Save 260\n")
             leftovers = [p.name for p in idx_stx.parent.iterdir() if p.name.startswith(".hflow-research-")]
             self.assertEqual(leftovers, [])
 
@@ -5274,3 +5274,394 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                 )
         self.assertFalse((self.repo / "docs/research/2027-01-06-must-not-write-noswap").exists())
         self.assertEqual(idx_stx.read_bytes(), idx_before_ov)
+
+    def test_vrd_ed87_all_six_defects(self):
+        import threading
+        import time
+        from hflow import memory as hflow_memory, prune as hflow_prune, worktree_gc as hflow_wt_gc
+
+        self.write(
+            self.repo / "docs/research/2027-01-07-ed87/SUMMARY.md",
+            "---\ntopic_id: 2027-01-07-ed87\ntitle: ED87 Topic\ndate: 2027-01-07\nstatus: active\n---\n# ED87\n",
+        )
+        idx = self.repo / "docs/research/INDEX.md"
+
+        # P0 #1: (a) NBSP (U+00A0) inside an unquoted Type 7 custom-tag attribute value preserves prose;
+        # (b) backslash + space in an invalid bare link destination is NOT stripped as a link ref def,
+        # so === closes the paragraph as a Setext heading and <custom-widget> opens Type 7!
+        idx.write_text(
+            "# Guide\n\n<custom-widget data-x=a\u00a0b>\n"
+            f"{research.INDEX_START_MARKER}\n"
+            "keep-nbsp-type7-prose\n"
+            f"{research.INDEX_END_MARKER}\n"
+            "</custom-widget>\n",
+            encoding="utf-8",
+        )
+        research.sync_index(self.repo)
+        out_nbsp = idx.read_text(encoding="utf-8")
+        self.assertIn("keep-nbsp-type7-prose", out_nbsp)
+        self.assertIn("2027-01-07-ed87", out_nbsp)
+
+        idx.write_text(
+            "[ref]: foo\\ bar\n"
+            "===\n"
+            "<custom-widget>\n"
+            f"{research.INDEX_START_MARKER}\n"
+            "keep-bs-space-setext-type7-prose\n"
+            f"{research.INDEX_END_MARKER}\n"
+            "</custom-widget>\n",
+            encoding="utf-8",
+        )
+        research.sync_index(self.repo)
+        out_bs = idx.read_text(encoding="utf-8")
+        self.assertIn("keep-bs-space-setext-type7-prose", out_bs)
+        self.assertIn("2027-01-07-ed87", out_bs)
+
+        # P0 #2: (a) 260 consecutive concurrent saves converge via atomic swap (never os.replace!)
+        # leaving Save 260 at INDEX.md with zero stranded staging files; (b) missing-file restore
+        # branch when another writer creates INDEX.md before exclusive rename leaves the new save
+        # intact AND unlinks the superseded staging file (zero leftovers!).
+        if os.sep == "/" and (sys.platform == "darwin" or sys.platform.startswith("linux")):
+            idx.write_text("# Base Before 260 Saves\n", encoding="utf-8")
+            base_st = idx.stat()
+            base_stat5 = (base_st.st_dev, base_st.st_ino, base_st.st_size, base_st.st_mtime_ns, base_st.st_ctime_ns)
+            base_sha = hashlib.sha256(idx.read_bytes()).hexdigest()
+            real_swap = research._rename_swap_at
+            swap_n = {"n": 0}
+
+            def race_260_saves(dfd, src, dst):
+                if dst == "INDEX.md":
+                    swap_n["n"] += 1
+                    n = swap_n["n"]
+                    if n <= 260:
+                        tmp_s = idx.with_name(f".race-save-{n}.md")
+                        tmp_s.write_text(f"# Save {n}\n", encoding="utf-8")
+                        os.replace(tmp_s, idx)
+                return real_swap(dfd, src, dst)
+
+            # Clean replay: assert Save 260 lands at INDEX.md (no loop cap, zero os.replace!) and zero leftovers
+            real_os_replace = os.replace
+            os_replace_on_staging = {"called": False}
+
+            def spy_replace(src, dst, *args, **kwargs):
+                if str(src).startswith(".hflow-research-") and dst == "INDEX.md":
+                    os_replace_on_staging["called"] = True
+                return real_os_replace(src, dst, *args, **kwargs)
+
+            with (
+                patch.object(research, "_rename_swap_at", side_effect=race_260_saves),
+                patch.object(os, "replace", side_effect=spy_replace),
+            ):
+                with self.assertRaises(research.ResearchConflictError):
+                    research._atomic_write_contained_with_stat(
+                        self.repo, ("docs", "research", "INDEX.md"),
+                        b"# Staged\n",
+                        expected_prior_stat=base_stat5,
+                        expected_prior_sha256=base_sha,
+                        preserve_mode=0o644,
+                    )
+            self.assertFalse(os_replace_on_staging["called"])
+            self.assertEqual(swap_n["n"], 261)
+            self.assertEqual(idx.read_text(encoding="utf-8"), "# Save 260\n")
+            self.assertEqual([p.name for p in idx.parent.iterdir() if p.name.startswith(".hflow-research-")], [])
+
+            # (b) Missing-file branch during restore where another writer creates INDEX.md before exclusive rename
+            idx.write_text("# Base Before Missing Branch\n", encoding="utf-8")
+            m_st = idx.stat()
+            m_stat5 = (m_st.st_dev, m_st.st_ino, m_st.st_size, m_st.st_mtime_ns, m_st.st_ctime_ns)
+            m_sha = hashlib.sha256(idx.read_bytes()).hexdigest()
+            real_excl = research._rename_exclusive_at
+            m_step = {"swaps": 0}
+
+            def swap_then_unlink_leaf(dfd, src, dst):
+                if dst == "INDEX.md":
+                    m_step["swaps"] += 1
+                    if m_step["swaps"] == 1:
+                        tmp_1 = idx.with_name(".save-before-swap1.md")
+                        tmp_1.write_text("# Save 1 Before Swap1\n", encoding="utf-8")
+                        real_os_replace(tmp_1, idx)
+                        ok = real_swap(dfd, src, dst)
+                        # Unlink INDEX.md right after swap1 so restore hits FileNotFoundError!
+                        os.unlink(idx)
+                        return ok
+                return real_swap(dfd, src, dst)
+
+            def create_before_excl_restore(dfd, src, dst):
+                if dst == "INDEX.md" and src.startswith(".hflow-research-"):
+                    # Another writer creates a brand-new INDEX.md right before exclusive rename!
+                    idx.write_text("# Brand New Concurrent Creation\n", encoding="utf-8")
+                return real_excl(dfd, src, dst)
+
+            with (
+                patch.object(research, "_rename_swap_at", side_effect=swap_then_unlink_leaf),
+                patch.object(research, "_rename_exclusive_at", side_effect=create_before_excl_restore),
+            ):
+                with self.assertRaises(research.ResearchConflictError):
+                    research._atomic_write_contained_with_stat(
+                        self.repo, ("docs", "research", "INDEX.md"),
+                        b"# Staged Missing\n",
+                        expected_prior_stat=m_stat5,
+                        expected_prior_sha256=m_sha,
+                        preserve_mode=0o644,
+                    )
+            self.assertEqual(idx.read_text(encoding="utf-8"), "# Brand New Concurrent Creation\n")
+            self.assertEqual([p.name for p in idx.parent.iterdir() if p.name.startswith(".hflow-research-")], [])
+
+            # P0 #3: (a) Fail closed when cross-process repo file lock raises ResearchError (never
+            # fall back to a process-local-only lock!); (b) genuine serialization test proving W2
+            # blocks while W1 is paused mid-recovery with W1_staged at INDEX.md.
+            idx.write_text("# Lock Fail Closed\n", encoding="utf-8")
+            snap_lfc: dict[str, Any] = {}
+            research.sync_index(self.repo, snapshot_out=snap_lfc)
+            synced_bytes = idx.read_bytes()
+            with patch.object(research, "_resolve_repo_lock_path", side_effect=research.ResearchError("flock denied")):
+                # Force an actual update so sync_index enters _atomic_write_contained_with_stat
+                idx.write_text("# Dirty Under Denied Lock\n", encoding="utf-8")
+                with self.assertRaisesRegex(research.ResearchError, "flock denied"):
+                    research.sync_index(self.repo)
+                self.assertEqual(idx.read_text(encoding="utf-8"), "# Dirty Under Denied Lock\n")
+                # Rollback also fails closed (returns False, leaves file intact) when flock raises ResearchError
+                idx.write_bytes(synced_bytes)
+                self.assertFalse(research._rollback_index_if_unchanged(
+                    self.repo, "docs/research",
+                    written_stat=snap_lfc["written_stat"], written_sha256=snap_lfc["written_sha256"],
+                    had_before=True, prior_bytes=snap_lfc["prior_bytes"],
+                ))
+
+            # Genuine serialization proof: pause W1 mid-recovery (after Swap 1 placed W1_staged at INDEX.md!)
+            idx.write_text("# Shared Ancestor\n", encoding="utf-8")
+            sa_st = idx.stat()
+            sa_stat5 = (sa_st.st_dev, sa_st.st_ino, sa_st.st_size, sa_st.st_mtime_ns, sa_st.st_ctime_ns)
+            sa_sha = hashlib.sha256(idx.read_bytes()).hexdigest()
+            w1_mid_recovery = threading.Event()
+            allow_w1_finish = threading.Event()
+            w2_finished = threading.Event()
+            w_outcomes: list[str] = []
+            w1_swap1 = {"done": False}
+
+            def pause_w1_after_swap1(dfd, src, dst):
+                if dst == "INDEX.md" and not w1_swap1["done"]:
+                    w1_swap1["done"] = True
+                    # External Writer 3 saves right before W1's Swap 1
+                    tmp_w3 = idx.with_name(".w3-save.md")
+                    tmp_w3.write_text("# External Writer 3 Save\n", encoding="utf-8")
+                    real_os_replace(tmp_w3, idx)
+                    ok = real_swap(dfd, src, dst)
+                    # Now INDEX.md temporarily holds W1's tentative inode while W3's save is in src!
+                    w1_mid_recovery.set()
+                    allow_w1_finish.wait(timeout=5.0)
+                    return ok
+                return real_swap(dfd, src, dst)
+
+            def run_w1():
+                try:
+                    research._atomic_write_contained_with_stat(
+                        self.repo, ("docs", "research", "INDEX.md"),
+                        b"# W1 Tentative\n",
+                        expected_prior_stat=sa_stat5,
+                        expected_prior_sha256=sa_sha,
+                        preserve_mode=0o644,
+                    )
+                    w_outcomes.append("W1:ok")
+                except research.ResearchConflictError:
+                    w_outcomes.append("W1:conflict")
+
+            def run_w2():
+                try:
+                    research._atomic_write_contained_with_stat(
+                        self.repo, ("docs", "research", "INDEX.md"),
+                        b"# W2 Tentative\n",
+                        expected_prior_stat=sa_stat5,
+                        expected_prior_sha256=sa_sha,
+                        preserve_mode=0o644,
+                    )
+                    w_outcomes.append("W2:ok")
+                except research.ResearchConflictError:
+                    w_outcomes.append("W2:conflict")
+                finally:
+                    w2_finished.set()
+
+            with patch.object(research, "_rename_swap_at", side_effect=pause_w1_after_swap1):
+                t1 = threading.Thread(target=run_w1)
+                t1.start()
+                self.assertTrue(w1_mid_recovery.wait(timeout=5.0))
+                t2 = threading.Thread(target=run_w2)
+                t2.start()
+                # W2 MUST remain blocked on _target_cas_lock while W1 is mid-recovery!
+                self.assertFalse(w2_finished.wait(timeout=0.15))
+                allow_w1_finish.set()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+            self.assertCountEqual(w_outcomes, ["W1:conflict", "W2:conflict"])
+            self.assertEqual(idx.read_text(encoding="utf-8"), "# External Writer 3 Save\n")
+            self.assertEqual([p.name for p in idx.parent.iterdir() if p.name.startswith(".hflow-research-")], [])
+
+        # P0 #4: Promotion recorded AFTER plan_run_git_gc (and BEFORE apply_run_git_gc) for an
+        # ignored file under a custom directory inside a clean merged worktree MUST block
+        # git worktree remove via live ledger reload inside prune._apply_git_gc!
+        wt_late = self._branch_worktree("hf-late-promo-wt")
+        self.write(wt_late / ".gitignore", "custom-out/\n")
+        self.git("add", ".gitignore", cwd=wt_late)
+        self.git("commit", "-qm", "Add custom-out gitignore", cwd=wt_late)
+        self.git("merge", "--ff-only", "hf-late-promo-wt", cwd=self.repo)
+        late_file = wt_late / "custom-out" / "findings.md"
+        late_file.parent.mkdir(parents=True, exist_ok=True)
+        late_bytes = b"# Late Promoted Findings Outside Research Root\n"
+        late_file.write_bytes(late_bytes)
+
+        late_home = self.root / "late-promo-home"
+        late_ledger = Ledger(db_path=late_home / "ledger.db", runs_root=late_home / "runs")
+        late_run = "run-late-wt"
+        late_ledger.create_run(self.spec, run_id=late_run, base_sha=self.base)
+        late_ledger.register_attempt(
+            late_run, "task-late", "att-late", runner="codex", role="worker",
+            work_dir=str(wt_late), branch="hf-late-promo-wt", status="completed",
+        )
+        late_ledger.update_run_status(
+            late_run, "completed",
+            summary={"work_dir": str(wt_late), "work_branch": "hf-late-promo-wt"},
+        )
+        late_pol = hflow_prune.PrunePolicy(
+            max_age_days=0.0, max_total_mb=0.0, tmp_max_age_hours=0.0,
+            tmp_dirs=[self.root], runs_dir=late_home / "runs",
+            include_media=False, include_tmp=True, include_scratch=False,
+            include_rule_evidence=False, include_terminals=False,
+            include_finished_terminals=False, include_evolve=False,
+        )
+        real_apply_gc = hflow_wt_gc.apply_run_git_gc
+        injected_late = {"done": False}
+
+        def record_promo_after_plan_before_apply(plans, **kwargs):
+            if plans and not injected_late["done"]:
+                injected_late["done"] = True
+                # Promotion hits SQLite AFTER plan_run_git_gc already planned action='remove'!
+                late_ledger.append_event(
+                    late_run, "research.promoted", "coordinator",
+                    payload={
+                        "repo_root": str(wt_late),
+                        "promoted_files": ["custom-out/findings.md"],
+                        "sha256s": [hashlib.sha256(late_bytes).hexdigest()],
+                    },
+                )
+            return real_apply_gc(plans, **kwargs)
+
+        # Pass ledger=None so run_prune opens a real _LedgerView from disk (proving reload_from_disk!)
+        with patch.object(hflow_wt_gc, "apply_run_git_gc", side_effect=record_promo_after_plan_before_apply):
+            late_rep = hflow_prune.run_prune(late_pol, ledger=None, apply=True)
+        self.assertTrue(injected_late["done"])
+        self.assertTrue(wt_late.is_dir())
+        self.assertTrue(late_file.is_file())
+        self.assertEqual(late_file.read_bytes(), late_bytes)
+        self.assertTrue(any("active_path" in e for e in late_rep.errors), late_rep.errors)
+
+        # P0 #5: Valid POSIX workspace whose basename ends in a space ('hflow-trailspace ') keeps
+        # its exact path (never .strip()ped) in prune protection so tmp cleanup cannot delete it!
+        if os.sep == "/":
+            ts_scan_root = self.root / "trailspace-tmp"
+            ts_ws = ts_scan_root / "hflow-trailspace "
+            ts_doc = ts_ws / "docs" / "research" / "2027-01-07-ts" / "note.md"
+            ts_doc.parent.mkdir(parents=True, exist_ok=True)
+            ts_bytes = b"# Workspace With Trailing Space\n"
+            ts_doc.write_bytes(ts_bytes)
+            old_ts_sp = time.time() - 72 * 3600
+            os.utime(ts_doc, (old_ts_sp, old_ts_sp))
+            os.utime(ts_ws, (old_ts_sp, old_ts_sp))
+
+            ts_home = self.root / "ts-prune-home"
+            ts_ledger = Ledger(db_path=ts_home / "ledger.db", runs_root=ts_home / "runs")
+            ts_run = "run-ts-space"
+            ts_ledger.create_run(self.spec, run_id=ts_run, base_sha=self.base)
+            ts_ledger.update_run_status(ts_run, "completed")
+            ts_ledger.append_event(
+                ts_run, "research.promoted", "coordinator",
+                payload={
+                    "repo_root": str(ts_ws),
+                    "promoted_files": ["docs/research/2027-01-07-ts/note.md"],
+                    "sha256s": [hashlib.sha256(ts_bytes).hexdigest()],
+                },
+            )
+            ts_prot_paths, ts_prot_inodes = hflow_prune._collect_protected_research_destinations(ts_ledger, {})
+            self.assertTrue(ts_prot_paths)
+            self.assertTrue(ts_prot_inodes)
+            ts_pol = hflow_prune.PrunePolicy(
+                max_age_days=0.0, max_total_mb=0.0, tmp_max_age_hours=0.0,
+                tmp_dirs=[ts_scan_root], runs_dir=ts_home / "runs",
+                include_media=False, include_tmp=True, include_scratch=False,
+                include_rule_evidence=False, include_terminals=False,
+                include_finished_terminals=False, include_evolve=False,
+            )
+            ts_rep = hflow_prune.run_prune(ts_pol, ledger=ts_ledger, apply=True)
+            self.assertTrue(ts_rep.ok, ts_rep.errors)
+            self.assertTrue(ts_ws.is_dir())
+            self.assertTrue(ts_doc.is_file())
+            self.assertEqual(ts_doc.read_bytes(), ts_bytes)
+
+        # P1 #6: (a) On unsupported atomic exchange, init_topic(reuse=True) and idempotent promote
+        # SUCCEED when INDEX.md is already current; (b) init_topic creating a new topic and promote
+        # overwriting an existing file when INDEX.md WOULD change fail closed BEFORE writing;
+        # (c) When sync_index fails after topic files are written, research.promoted is ALREADY in SQLite!
+        research.sync_index(self.repo)
+        # (a1) Idempotent init_topic --reuse succeeds on unsupported FS when INDEX.md is already current
+        with patch.object(research, "_rename_swap_at", return_value=False):
+            reuse_ok = research.init_topic(
+                self.repo, slug="ed87", date="2027-01-07", title="ED87 Topic", reuse=True,
+            )
+            self.assertTrue(reuse_ok["ok"])
+            # (b1) init_topic creating a brand-new topic fails closed BEFORE creating directory
+            with self.assertRaisesRegex(research.ResearchPathError, "Atomic exchange unavailable"):
+                research.init_topic(self.repo, slug="ed87-new-noswap", date="2027-01-07")
+            self.assertFalse((self.repo / "docs/research/2027-01-07-ed87-new-noswap").exists())
+
+        # (a2) Idempotent promote succeeds on unsupported FS when INDEX.md is already current
+        idem_src = self.write(self.root / "idem-note.md", "# Idempotent Note\n")
+        research.promote_research(
+            self.repo, topic_ref="2027-01-07-ed87", from_paths=[idem_src], target_name="idem-note.md",
+        )
+        with patch.object(research, "_rename_swap_at", return_value=False):
+            idem_res = research.promote_research(
+                self.repo, topic_ref="2027-01-07-ed87", from_paths=[idem_src], target_name="idem-note.md",
+            )
+            self.assertTrue(idem_res["ok"])
+
+        # (b2) Existing-topic overwrite when INDEX.md WILL change (new run_id!) fails closed BEFORE overwrite
+        ev_home = self.root / "ed87-ev-home"
+        ev_ledger = Ledger(db_path=ev_home / "ledger.db", runs_root=ev_home / "runs")
+        ev_mem = hflow_memory.SharedMemory(ev_ledger)
+        ev_run = "run-ed87-ow"
+        ev_ledger.create_run(self.spec, run_id=ev_run, base_sha=self.base)
+        ev_ledger.update_run_status(ev_run, "completed")
+        ow_src = ev_ledger.run_dir(ev_run) / "idem-note.md"
+        ow_src.parent.mkdir(parents=True, exist_ok=True)
+        ow_src.write_text("# Overwritten Payload\n", encoding="utf-8")
+        ev_mem.publish_artifact(
+            ev_run, "task-ow", "att-ow", base_sha=self.base, subject_sha=self.base,
+            files=[("report", ow_src)],
+        )
+        with patch.object(research, "_rename_swap_at", return_value=False):
+            with self.assertRaisesRegex(research.ResearchPathError, "Atomic exchange unavailable"):
+                research.promote_research(
+                    self.repo, topic_ref="2027-01-07-ed87", from_run=ev_run,
+                    on_conflict="overwrite", ledger=ev_ledger, home=ev_home,
+                )
+        self.assertEqual(
+            (self.repo / "docs/research/2027-01-07-ed87/idem-note.md").read_text(encoding="utf-8"),
+            "# Idempotent Note\n",
+        )
+
+        # (c) When sync_index raises after topic files are written, research.promoted is ALREADY recorded!
+        with patch.object(research, "sync_index", side_effect=research.ResearchConflictError("simulated sync conflict")):
+            with self.assertRaises(research.ResearchConflictError):
+                research.promote_research(
+                    self.repo, topic_ref="2027-01-07-ed87", from_run=ev_run,
+                    on_conflict="overwrite", ledger=ev_ledger, home=ev_home,
+                )
+        self.assertEqual(
+            (self.repo / "docs/research/2027-01-07-ed87/idem-note.md").read_text(encoding="utf-8"),
+            "# Overwritten Payload\n",
+        )
+        recorded_after_sync_fail = ev_ledger.list_events(ev_run, event_types=["research.promoted"], limit=-1)
+        self.assertEqual(len(recorded_after_sync_fail), 1)
+        self.assertIn(
+            "docs/research/2027-01-07-ed87/idem-note.md",
+            recorded_after_sync_fail[0].payload.get("promoted_files", []),
+        )

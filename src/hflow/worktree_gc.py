@@ -6,7 +6,7 @@ Pure Python 3.10+ stdlib only.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -555,6 +555,7 @@ def apply_run_git_gc(
     plans: list[WorktreeGcPlan],
     *,
     prune_registrations: bool = True,
+    extra_active_paths_fn: Callable[[], Sequence[str] | None] | None = None,
 ) -> WorktreeGcReport:
     """Execute planned worktree removals, safe branch deletions, and stale registration prune."""
     report = WorktreeGcReport(dry_run=False, plans=list(plans))
@@ -565,19 +566,32 @@ def apply_run_git_gc(
             report.kept_paths.append(plan.worktree_path)
             continue
         try:
-            _apply_git_plan(plan, report)
+            _apply_git_plan(plan, report, extra_active_paths_fn=extra_active_paths_fn)
         except (OSError, ValueError) as exc:
             report.errors.append(str(exc))
     report.ok = not report.errors
     return report
 
 
-def _apply_git_plan(plan: WorktreeGcPlan, report: WorktreeGcReport) -> None:
+def _apply_git_plan(
+    plan: WorktreeGcPlan,
+    report: WorktreeGcReport,
+    *,
+    extra_active_paths_fn: Callable[[], Sequence[str] | None] | None = None,
+) -> None:
     repo, path = Path(plan.repo_path), Path(plan.worktree_path)
     target, base = plan._git_refs
+    live_extra: tuple[str, ...] = ()
+    if callable(extra_active_paths_fn):
+        fetched = extra_active_paths_fn()
+        if fetched is None:
+            report.kept_paths.append(str(path))
+            raise OSError(f"{path}: unable to reload live protected paths before worktree removal")
+        live_extra = tuple(str(p) for p in fetched if str(p).strip())
     recheck_active = tuple(dict.fromkeys((
         *(p.worktree_path for p in report.plans if p.reason == "active_path"),
         *plan._active_paths,
+        *live_extra,
     )))
     current, = plan_run_git_gc(
         repo, [], target_branch=target, base_sha=base, discard_unmerged=plan.discard_unmerged,

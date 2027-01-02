@@ -206,10 +206,12 @@ def _parse_promotion_payload(
         return []
     if len({f.replace("\\", "/").strip("/").casefold() for f in files}) != len(files):
         return []
-    repo_root = str(payload.get("repo_root") or fallback_repo or "").strip()
-    if not repo_root:
+    raw_repo = payload.get("repo_root")
+    if not isinstance(raw_repo, str) or not raw_repo.strip():
+        raw_repo = fallback_repo if isinstance(fallback_repo, str) else ""
+    if not raw_repo.strip():
         return []
-    return [(repo_root, f.replace("\\", "/").strip("/"), sha) for f, sha in zip(files, values)]
+    return [(raw_repo, f.replace("\\", "/").strip("/"), sha) for f, sha in zip(files, values)]
 
 
 def _promotion_digests(payload: Any) -> list[str]:
@@ -229,9 +231,9 @@ def _matches_promoted_destination(
     When ``source_dev_ino`` is supplied, requires the surviving destination to be a distinct inode
     from the source artifact so pruning can never unlink the only surviving copy.
     """
-    raw_repo = str(repo_root or "").strip()
+    raw_repo = str(repo_root or "")
     norm_dest = str(dest_rel or "").replace("\\", "/").strip("/")
-    if not raw_repo or not norm_dest:
+    if not raw_repo.strip() or not norm_dest:
         return False
     parts = [p for p in norm_dest.split("/") if p]
     if not parts or any(p in (".", "..") or "\x00" in p for p in parts):
@@ -3419,16 +3421,16 @@ def _collect_protected_research_destinations(
     for targets_map in extra_targets_by_run.values():
         for dests in targets_map.values():
             for raw_repo, raw_dest in dests:
-                pair = (str(raw_repo or "").strip(), str(raw_dest or "").replace("\\", "/").strip("/"))
-                if pair[0] and pair[1]:
+                pair = (str(raw_repo or ""), str(raw_dest or "").replace("\\", "/").strip("/"))
+                if pair[0].strip() and pair[1]:
                     raw_pairs.add(pair)
 
     if isinstance(opened, _LedgerView):
         for targets_map in opened._promoted_targets.values():
             for dests in targets_map.values():
                 for raw_repo, raw_dest in dests:
-                    pair = (str(raw_repo or "").strip(), str(raw_dest or "").replace("\\", "/").strip("/"))
-                    if pair[0] and pair[1]:
+                    pair = (str(raw_repo or ""), str(raw_dest or "").replace("\\", "/").strip("/"))
+                    if pair[0].strip() and pair[1]:
                         raw_pairs.add(pair)
     elif opened is not None:
         all_run_ids: list[str] = list(extra_targets_by_run.keys())
@@ -3448,8 +3450,8 @@ def _collect_protected_research_destinations(
                 rid = str(row.get("run_id") or "").strip()
                 if not rid:
                     continue
-                repo_p = str(row.get("repo_path") or "").strip()
-                if repo_p:
+                repo_p = str(row.get("repo_path") or "")
+                if repo_p.strip():
                     run_repo_by_id[rid] = repo_p
                 if rid not in seen_rids:
                     seen_rids.add(rid)
@@ -3457,11 +3459,11 @@ def _collect_protected_research_destinations(
         if hasattr(opened, "list_events"):
             for rid in all_run_ids:
                 fallback_repo = run_repo_by_id.get(rid, "")
-                if not fallback_repo and hasattr(opened, "get_run"):
+                if not fallback_repo.strip() and hasattr(opened, "get_run"):
                     try:
                         rec = opened.get_run(rid)
                         if isinstance(rec, dict):
-                            fallback_repo = str(rec.get("repo_path") or "").strip()
+                            fallback_repo = str(rec.get("repo_path") or "")
                     except Exception:
                         fallback_repo = ""
                 try:
@@ -3477,8 +3479,8 @@ def _collect_protected_research_destinations(
                     for raw_repo, raw_dest, _sha in _parse_promotion_payload(
                         getattr(event, "payload", None), fallback_repo=fallback_repo,
                     ):
-                        pair = (str(raw_repo or "").strip(), str(raw_dest or "").replace("\\", "/").strip("/"))
-                        if pair[0] and pair[1]:
+                        pair = (str(raw_repo or ""), str(raw_dest or "").replace("\\", "/").strip("/"))
+                        if pair[0].strip() and pair[1]:
                             raw_pairs.add(pair)
 
     try:
@@ -3986,8 +3988,8 @@ def _gc_path(value: str) -> str:
     ledger stored ``/var``. Resolving a non-symlink path lets ``plan_run_git_gc``
     match that registration. A symlink leaf stays unresolved so it remains unsafe.
     """
-    text = str(value or "").strip()
-    if not text:
+    text = str(value or "")
+    if not text.strip():
         return ""
     path = Path(text).expanduser()
     if path.is_symlink():
@@ -4030,9 +4032,9 @@ def _repo_git_snapshot(repo_path: str) -> tuple[set[str], set[str]] | None:
     main_roots = {repo_path, _gc_path(repo_path)}
     for line in (wt_res.stdout or "").splitlines():
         if line.startswith("worktree "):
-            raw = line[len("worktree "):].strip()
-            norm = _gc_path(raw) if raw else ""
-            if raw and raw not in main_roots and norm not in main_roots:
+            raw = line[len("worktree "):]
+            norm = _gc_path(raw) if raw.strip() else ""
+            if raw.strip() and raw not in main_roots and norm not in main_roots:
                 registered.add(raw)
                 registered.add(norm)
         elif line.startswith("branch refs/heads/"):
@@ -4233,8 +4235,8 @@ def _plan_inactive_git_gc(
         run_id = str(run.get("run_id") or "").strip()
         if not run_id or run_id in active_ids:
             continue
-        repo = str(run.get("repo_path") or "").strip()
-        if not repo:
+        repo = str(run.get("repo_path") or "")
+        if not repo.strip():
             continue
         gc_repo = _gc_path(repo)
         if gc_repo not in repo_snapshots:
@@ -4347,13 +4349,36 @@ def _plan_inactive_git_gc(
     return items, plans, repos
 
 
-def _apply_git_gc(plans: list[Any], repos: list[str], errors: list[str]) -> int:
-    """Remove planned worktrees, delete merged branches, and prune stale registrations."""
+def _apply_git_gc(
+    plans: list[Any],
+    repos: list[str],
+    errors: list[str],
+    *,
+    opened: Any = None,
+    include_research_artifacts: bool = False,
+) -> int:
+    """Remove planned worktrees, delete merged branches, and prune stale registrations.
+
+    Re-reads live promoted research destinations from the ledger immediately before each worktree
+    removal so a promotion recorded after planning can never be deleted.
+    """
     from . import worktree_gc
 
     removed: set[str] = set()
     if plans:
-        report = worktree_gc.apply_run_git_gc(plans)
+        extra_active_fn = None
+        if not include_research_artifacts and opened is not None:
+            def _live_protected_research_paths() -> tuple[str, ...] | None:
+                if isinstance(opened, _LedgerView):
+                    reload_errs, blocked = opened.reload_from_disk()
+                    errors.extend(reload_errs)
+                    if blocked:
+                        return None
+                live_paths, _live_inodes = _collect_protected_research_destinations(opened, {})
+                return tuple(str(p) for p in live_paths)
+
+            extra_active_fn = _live_protected_research_paths
+        report = worktree_gc.apply_run_git_gc(plans, extra_active_paths_fn=extra_active_fn)
         errors.extend(str(item) for item in report.errors)
         removed.update(str(path) for path in report.removed_worktrees)
         removed.update(str(path) for path in report.pruned_registrations)
@@ -4758,7 +4783,13 @@ def _collect(
             plan for plan in git_plans
             if not (getattr(plan, "run_id", "") and getattr(plan, "run_id", "") in failed_terminal_runs)
         ]
-        deleted += _apply_git_gc(safe_git_plans, git_repos, errors)
+        deleted += _apply_git_gc(
+            safe_git_plans,
+            git_repos,
+            errors,
+            opened=opened,
+            include_research_artifacts=bool(policy.include_research_artifacts),
+        )
         finished_items = [item for item in items if item.kind == "finished_terminal"]
         if finished_items:
             remover = rm_terminal_fn or _default_rm_terminal

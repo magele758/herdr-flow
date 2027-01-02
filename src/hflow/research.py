@@ -809,9 +809,14 @@ def _resolve_repo_lock_path(workspace_root: Path, eff_home: Path | None) -> Path
         tag = f"{st.st_dev}-{st.st_ino}"
     except OSError as exc:
         raise ResearchError(f"Unable to stat workspace root {resolved}: {exc}") from exc
-    base_dir = (Path(eff_home).expanduser().resolve() / "locks") if eff_home is not None else (
-        Path.home() / ".herdr" / "hflow" / "locks"
-    )
+    if eff_home is not None:
+        base_dir = Path(eff_home).expanduser().resolve() / "locks"
+    else:
+        raw_env_home = str(os.environ.get(ENV_HFLOW_HOME) or "").strip()
+        if raw_env_home:
+            base_dir = Path(raw_env_home).expanduser().resolve() / "locks"
+        else:
+            base_dir = Path.home() / ".herdr" / "hflow" / "locks"
     base_dir.mkdir(parents=True, exist_ok=True)
     return base_dir / f"research-{tag}.lock"
 
@@ -881,13 +886,19 @@ def _research_repo_lock(
 
 
 @contextmanager
-def _target_cas_lock(dir_fd: int, leaf_name: str, root_resolved: Path) -> Iterator[None]:
+def _target_cas_lock(
+    dir_fd: int,
+    leaf_name: str,
+    root_resolved: Path,
+    *,
+    eff_home: Path | None = None,
+) -> Iterator[None]:
     """Strictly serialize conflict-checked swaps/rollbacks on the same ``(dir_fd, leaf)`` across threads & processes.
 
-    Always acquires the repo lock before the per-target CAS lock (strict lock hierarchy matching
-    ``promote_research``) to prevent AB-BA deadlocks, prevents two tentative hflow writers from
-    interleaving compensating swaps, and rejects same-thread reentrant nested writes on the same
-    target with ``ResearchConflictError``.
+    Always acquires the cross-process repo flock BEFORE the per-target CAS lock (strict lock
+    hierarchy matching ``promote_research``) and FAILS CLOSED (raises ``ResearchError``) if the
+    cross-process file lock cannot be acquired, preventing uncoordinated multi-process writes.
+    Also rejects same-thread reentrant nested writes on the same target with ``ResearchConflictError``.
     """
     try:
         dst = os.fstat(dir_fd)
@@ -900,15 +911,13 @@ def _target_cas_lock(dir_fd: int, leaf_name: str, root_resolved: Path) -> Iterat
         _CAS_ACTIVE.keys = active_set
     if cas_key in active_set:
         raise ResearchConflictError(f"Concurrent nested update on research target: {leaf_name}")
-    # Acquire outer repo lock FIRST (same hierarchy as promote_research -> sync_index -> _target_cas_lock).
+    # Acquire outer cross-process repo lock FIRST (fail closed on ResearchError — never silently
+    # downgrade to a process-local-only lock!).
     repo_lock_cm = None
     if fcntl is not None:
-        try:
-            cm = _research_repo_lock(root_resolved, acquire_file_lock=True)
-            cm.__enter__()
-            repo_lock_cm = cm
-        except ResearchError:
-            repo_lock_cm = None
+        cm = _research_repo_lock(root_resolved, eff_home=eff_home, acquire_file_lock=True)
+        cm.__enter__()
+        repo_lock_cm = cm
     try:
         with _CAS_LOCKS_GUARD:
             lock = _CAS_LOCKS.get(cas_key)
@@ -924,10 +933,7 @@ def _target_cas_lock(dir_fd: int, leaf_name: str, root_resolved: Path) -> Iterat
             lock.release()
     finally:
         if repo_lock_cm is not None:
-            try:
-                repo_lock_cm.__exit__(None, None, None)
-            except Exception:
-                pass
+            repo_lock_cm.__exit__(None, None, None)
 
 
 def _probe_atomic_exchange_supported(root_resolved: Path, parent_parts: tuple[str, ...]) -> bool:
@@ -1163,27 +1169,38 @@ def _restore_displaced_after_swap(
 ) -> None:
     """Linearizably restore the newest concurrent save to ``leaf_name`` after an unexpected swap.
 
-    Loops compensating swaps so even N consecutive concurrent saves converge with the newest save
-    installed at ``leaf_name`` and only superseded/staged files unlinked.
+    Uses ONLY kernel-atomic exchange/exclusive-rename (never destructive ``os.replace``) so any
+    finite burst of concurrent external saves converges with the newest save installed at
+    ``leaf_name`` and zero stranded staging files.
     """
     expected_quad = staged_quad
     expected_sha = staged_sha256
     expected_mode = staged_mode
     putting_snap = _snapshot_parked_entry(dir_fd, displaced_name)
 
-    for _ in range(256):
+    def _restore_onto_missing() -> None:
+        try:
+            moved = _rename_exclusive_at(dir_fd, displaced_name, leaf_name)
+            if not moved:
+                os.link(displaced_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                os.unlink(displaced_name, dir_fd=dir_fd)
+        except FileExistsError:
+            # A strictly newer external writer created leaf_name after it vanished; clean up
+            # the superseded older save in displaced_name instead of stranding a staging file.
+            try:
+                os.unlink(displaced_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        except OSError:
+            pass
+
+    while True:
         # Fast check: if leaf_name was already overwritten by a newer concurrent save before we
         # swap, leaf_name already holds the newer save and displaced_name holds an older save.
         try:
             live_st = os.lstat(leaf_name, dir_fd=dir_fd)
         except FileNotFoundError:
-            try:
-                moved = _rename_exclusive_at(dir_fd, displaced_name, leaf_name)
-                if not moved:
-                    os.link(displaced_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                    os.unlink(displaced_name, dir_fd=dir_fd)
-            except OSError:
-                pass
+            _restore_onto_missing()
             return
         except OSError:
             return
@@ -1198,13 +1215,7 @@ def _restore_displaced_after_swap(
         try:
             swapped_back = _rename_swap_at(dir_fd, displaced_name, leaf_name)
         except FileNotFoundError:
-            try:
-                moved = _rename_exclusive_at(dir_fd, displaced_name, leaf_name)
-                if not moved:
-                    os.link(displaced_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                    os.unlink(displaced_name, dir_fd=dir_fd)
-            except OSError:
-                pass
+            _restore_onto_missing()
             return
         except OSError:
             return
@@ -1231,34 +1242,6 @@ def _restore_displaced_after_swap(
         expected_quad, expected_sha, expected_mode = putting_snap
         putting_snap = _snapshot_parked_entry(dir_fd, displaced_name)
 
-    # Loop bound reached under sustained external contention: never strand the newest save under
-    # a hidden staging name. Install displaced_name if leaf_name still holds our older expected_quad,
-    # otherwise unlink displaced_name because an even newer external save already owns leaf_name.
-    try:
-        final_st = os.lstat(leaf_name, dir_fd=dir_fd)
-    except FileNotFoundError:
-        try:
-            moved = _rename_exclusive_at(dir_fd, displaced_name, leaf_name)
-            if not moved:
-                os.link(displaced_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                os.unlink(displaced_name, dir_fd=dir_fd)
-        except OSError:
-            pass
-        return
-    except OSError:
-        return
-    final_quad = (final_st.st_dev, final_st.st_ino, final_st.st_size, final_st.st_mtime_ns)
-    if final_quad == expected_quad:
-        try:
-            os.replace(displaced_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        except OSError:
-            pass
-    else:
-        try:
-            os.unlink(displaced_name, dir_fd=dir_fd)
-        except OSError:
-            pass
-
 
 def _atomic_write_contained_with_stat(
     root: Path | str,
@@ -1269,6 +1252,7 @@ def _atomic_write_contained_with_stat(
     expected_prior_stat: tuple[int, int, int, int, int] | None = None,
     expected_prior_sha256: str | None = None,
     preserve_mode: int | None = None,
+    lock_home: Path | None = None,
 ) -> tuple[Path, tuple[int, int, int, int, int], str]:
     """Atomically write ``data`` and return ``(target, (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns), sha256)``.
 
@@ -1483,7 +1467,7 @@ def _atomic_write_contained_with_stat(
                     written_stat = (*pre_pub_quad, -1)
 
             if expected_prior_stat is not None:
-                with _target_cas_lock(dir_fd, leaf, root_resolved):
+                with _target_cas_lock(dir_fd, leaf, root_resolved, eff_home=lock_home):
                     _publish_and_record()
             else:
                 _publish_and_record()
@@ -1755,6 +1739,7 @@ def _rollback_index_if_unchanged(
     prior_bytes: bytes | None,
     index_name: str = INDEX_FILENAME,
     prior_mode: int | None = None,
+    lock_home: Path | None = None,
 ) -> bool:
     """Roll back a generated ``INDEX.md`` via ``O_NOFOLLOW`` ``dir_fd`` only if unchanged since write.
 
@@ -1778,7 +1763,7 @@ def _rollback_index_if_unchanged(
     except (FileNotFoundError, ResearchPathError, OSError):
         return False
     try:
-        with _target_cas_lock(dir_fd, leaf_name, root_resolved):
+        with _target_cas_lock(dir_fd, leaf_name, root_resolved, eff_home=lock_home):
             try:
                 cur_fd = os.open(leaf_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
             except OSError:
@@ -1935,20 +1920,25 @@ def _rollback_index_if_unchanged(
                             pass
                         return True
                     # Intervening save was moved to trash_name: restore it atomically without clobbering
-                    # any newer concurrent creation at leaf_name.
+                    # any newer concurrent creation at leaf_name (unlink superseded trash_name on EEXIST).
                     try:
                         restored = _rename_exclusive_at(dir_fd, trash_name, leaf_name)
                         if not restored:
                             os.link(trash_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                             os.unlink(trash_name, dir_fd=dir_fd)
-                    except (FileExistsError, OSError):
+                    except FileExistsError:
+                        try:
+                            os.unlink(trash_name, dir_fd=dir_fd)
+                        except OSError:
+                            pass
+                    except OSError:
                         pass
                     return False
             except OSError:
                 return False
             finally:
                 os.close(cur_fd)
-    except ResearchConflictError:
+    except (ResearchConflictError, ResearchError):
         return False
     finally:
         os.close(dir_fd)
@@ -3111,13 +3101,17 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
     )
     # CommonMark 0.31.2 §4.6 Rule 7: complete open or closing HTML tag on a line by itself
     # (cannot interrupt a paragraph; terminated by blank line or enclosing container exit).
+    # Per CommonMark §6.6, unquoted attribute values forbid only ASCII spaces/tabs/newlines and
+    # quotes/=/</>/`, so Unicode characters like NBSP (U+00A0) are valid inside unquoted values.
     _html_type7_open_re = re.compile(
         r"^(?: {0,3}<[A-Za-z][A-Za-z0-9-]*"
         r"(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*"
-        r"(?:[ \t]*=[ \t]*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*"
+        r"(?:[ \t]*=[ \t]*(?:[^ \t\r\n\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)*"
         r"[ \t]*/?>[ \t]*|"
         r" {0,3}</[A-Za-z][A-Za-z0-9-]*[ \t]*>[ \t]*)$"
     )
+    # CommonMark 0.31.2 §2.4: backslash escapes apply ONLY to ASCII punctuation characters.
+    _cm_ascii_punct = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 
     def _strip_leading_link_ref_defs(text: str) -> str:
         """Strip complete CommonMark 0.31.2 §4.7 link reference definitions from the start of ``text``."""
@@ -3137,11 +3131,8 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
             label_ok = False
             while pos < n and (pos - label_start) <= 999:
                 ch = text[pos]
-                if ch == "\\":
-                    if pos + 1 >= n:
-                        break
-                    if not text[pos + 1].isspace():
-                        label_has_nonws = True
+                if ch == "\\" and pos + 1 < n and text[pos + 1] in _cm_ascii_punct:
+                    label_has_nonws = True
                     pos += 2
                     continue
                 if ch == "[":
@@ -3176,9 +3167,7 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
                 dest_ok = False
                 while pos < n:
                     ch = text[pos]
-                    if ch == "\\":
-                        if pos + 1 >= n or text[pos + 1] in "\r\n":
-                            break
+                    if ch == "\\" and pos + 1 < n and text[pos + 1] in _cm_ascii_punct:
                         pos += 2
                         continue
                     if ch in "<\r\n":
@@ -3195,9 +3184,7 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
                 paren_depth = 0
                 while pos < n:
                     ch = text[pos]
-                    if ch == "\\":
-                        if pos + 1 >= n or text[pos + 1] in "\r\n":
-                            break
+                    if ch == "\\" and pos + 1 < n and text[pos + 1] in _cm_ascii_punct:
                         pos += 2
                         continue
                     if ord(ch) <= 0x20 or ord(ch) == 0x7F:
@@ -3249,9 +3236,7 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
                 closed = False
                 while tpos < n:
                     ch = text[tpos]
-                    if ch == "\\":
-                        if tpos + 1 >= n:
-                            break
+                    if ch == "\\" and tpos + 1 < n and text[tpos + 1] in _cm_ascii_punct:
                         tpos += 2
                         continue
                     if opener == "(" and ch == "(":
@@ -3881,6 +3866,7 @@ def sync_index(
                 expected_prior_stat=prior_stat if had_before else None,
                 expected_prior_sha256=hashlib.sha256(prior_bytes).hexdigest() if (had_before and prior_bytes is not None) else None,
                 preserve_mode=prior_mode if had_before else None,
+                lock_home=_effective_home(home, os.environ if env is None else env),
             )
         except ResearchConflictError:
             if attempt_no >= 2:
@@ -4094,10 +4080,34 @@ def init_topic(
         }
 
     if existing_index_raw is not None:
-        if not _probe_atomic_exchange_supported(resolution.workspace_root, research_parts):
-            raise ResearchPathError(
-                f"Atomic exchange unavailable for conflict-checked update of {resolution.relative_dir}/{preflight_index_leaf}"
-            )
+        cur_topics, _ = _scan_topics(resolution)
+        prospective_init_topic = TopicRecord(
+            topic_id=topic_id,
+            slug=norm_slug,
+            date=date_str,
+            title=topic_title,
+            status=norm_status,
+            summary=eff_summary,
+            tags=merged_tags,
+            run_ids=merged_runs,
+            base_sha=base_sha,
+            formation=eff_formation,
+            documents=planned_doc_rels,
+            updated_at=_scalar_str(meta.get("updated_at")),
+            relative_path=f"{resolution.relative_dir}/{topic_id}",
+            has_summary=True,
+            has_frontmatter=True,
+        )
+        prosp_topics = [t for t in cur_topics if t.topic_id != topic_id]
+        prosp_topics.append(prospective_init_topic)
+        prosp_topics.sort(key=lambda t: t.topic_id)
+        prosp_topics.sort(key=lambda t: t.date, reverse=True)
+        prosp_rendered = _splice_index_document(existing_index_raw, _render_index_block(prosp_topics), [])
+        if existing_index_raw != prosp_rendered:
+            if not _probe_atomic_exchange_supported(resolution.workspace_root, research_parts):
+                raise ResearchPathError(
+                    f"Atomic exchange unavailable for conflict-checked update of {resolution.relative_dir}/{preflight_index_leaf}"
+                )
 
     mkdir_contained_nofollow(resolution.workspace_root, topic_parts)
     atomic_write_contained(resolution.workspace_root, (*topic_parts, SUMMARY_FILENAME), summary_content)
@@ -5681,13 +5691,15 @@ def _execute_promote_phases_2_and_3(
         }
 
     # Phase 3: Commit writes atomically (skip superseded items so only surviving payloads are written).
-    # Preflight filesystem atomic-exchange support BEFORE mutating any topic files if an existing
-    # INDEX.md will be updated, so promote cannot leave partial/untracked files on unsupported FS.
+    # Preflight filesystem atomic-exchange support BEFORE mutating any topic files ONLY when an
+    # existing INDEX.md will actually be rewritten (idempotent no-op promotions do not rewrite it).
     if existing_index_raw is not None:
-        if not _probe_atomic_exchange_supported(resolution.workspace_root, research_parts):
-            raise ResearchPathError(
-                f"Atomic exchange unavailable for conflict-checked update of {resolution.relative_dir}/{preflight_index_leaf}"
-            )
+        prospective_index_rendered = _splice_index_document(existing_index_raw, prospective_index_block, [])
+        if existing_index_raw != prospective_index_rendered:
+            if not _probe_atomic_exchange_supported(resolution.workspace_root, research_parts):
+                raise ResearchPathError(
+                    f"Atomic exchange unavailable for conflict-checked update of {resolution.relative_dir}/{preflight_index_leaf}"
+                )
 
     mkdir_contained_nofollow(resolution.workspace_root, topic_parts)
     if topic_created and run_id_clean:
