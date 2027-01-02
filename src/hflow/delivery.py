@@ -3740,10 +3740,11 @@ class DeliveryEngine:
                     "base_sha": str((self.ledger.get_run(result.run_id) or {}).get("base_sha") or "")
                     if (self.ledger is not None and result.run_id) else "",
                     "rule_stages": stages_to_eval,
+                    "allow_bracket_globs": True,
                 }
                 accepted_params = inspect.signature(qa_closeout.run_closeout).parameters
                 if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in accepted_params.values()):
-                    for opt_key in ("ledger", "base_sha", "research_note", "rule_stages"):
+                    for opt_key in ("ledger", "base_sha", "research_note", "rule_stages", "allow_bracket_globs"):
                         if opt_key not in accepted_params:
                             closeout_kwargs.pop(opt_key, None)
                 c_res = qa_closeout.run_closeout(merge_spec, **closeout_kwargs)
@@ -3791,10 +3792,11 @@ class DeliveryEngine:
                     "base_sha": str((self.ledger.get_run(result.run_id) or {}).get("base_sha") or "")
                     if (self.ledger is not None and result.run_id) else "",
                     "rule_stages": stages_to_eval,
+                    "allow_bracket_globs": True,
                 }
                 accepted_params = inspect.signature(qa_closeout.run_closeout).parameters
                 if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in accepted_params.values()):
-                    for opt_key in ("ledger", "base_sha", "research_note", "rule_stages"):
+                    for opt_key in ("ledger", "base_sha", "research_note", "rule_stages", "allow_bracket_globs"):
                         if opt_key not in accepted_params:
                             closeout_kwargs.pop(opt_key, None)
                 c_res = qa_closeout.run_closeout(merge_spec, **closeout_kwargs)

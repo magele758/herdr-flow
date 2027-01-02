@@ -4428,6 +4428,7 @@ def _init_topic_locked(
                     f"Atomic exchange unavailable for conflict-checked update of {resolution.relative_dir}/{preflight_index_leaf}"
                 )
 
+    created_topic_ino: tuple[int, int] | None = None
     if not reuse:
         # Atomically claim the brand-new topic directory at the VFS level (and publish SUMMARY.md
         # exclusively) so concurrent non-reuse init calls can never overwrite each other's content.
@@ -4440,10 +4441,14 @@ def _init_topic_locked(
                 raise ResearchConflictError(
                     f"Research topic already exists: {resolution.relative_dir}/{topic_id} (pass --reuse to update)"
                 ) from exc
+            st_topic = os.lstat(topic_id, dir_fd=rroot_fd)
+            created_topic_ino = (st_topic.st_dev, st_topic.st_ino)
         finally:
             os.close(rroot_fd)
     else:
         mkdir_contained_nofollow(resolution.workspace_root, topic_parts)
+    written_rel_files: list[tuple[str, ...]] = []
+    attempted_rel_dirs: set[tuple[str, ...]] = set()
     try:
         atomic_write_contained(
             resolution.workspace_root,
@@ -4451,26 +4456,78 @@ def _init_topic_locked(
             summary_content,
             exclusive=(not reuse),
         )
+        written_rel_files.append((SUMMARY_FILENAME,))
         for doc_parts in effective_validated_docs:
             full_doc_parts = (*topic_parts, *doc_parts)
             try:
                 fd, _ = open_regular_contained_nofollow(resolution.workspace_root, full_doc_parts)
                 os.close(fd)
             except FileNotFoundError:
+                for depth in range(1, len(doc_parts)):
+                    attempted_rel_dirs.add(doc_parts[:depth])
                 stem_title = Path(doc_parts[-1]).stem.replace("-", " ").replace("_", " ").title()
                 try:
                     atomic_write_contained(
                         resolution.workspace_root, full_doc_parts, f"# {stem_title}\n", exclusive=True,
                     )
+                    written_rel_files.append(doc_parts)
                 except ResearchConflictError:
                     if not reuse:
                         raise
     except BaseException:
-        if not reuse:
+        if not reuse and created_topic_ino is not None:
+            # Surgically roll back ONLY the files created by this call inside the exact topic
+            # directory inode we created, then rmdir empty subdirs/topic dir (never rmtree).
+            dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
             try:
-                created_topic = resolution.workspace_root.joinpath(*topic_parts)
-                if created_topic.is_dir() and not created_topic.is_symlink():
-                    shutil.rmtree(created_topic, ignore_errors=True)
+                rb_root_fd = _open_dir_chain_nofollow(resolution.workspace_root, research_parts)
+                try:
+                    topic_fd = os.open(topic_id, dir_flags, dir_fd=rb_root_fd)
+                    try:
+                        cur_st = os.fstat(topic_fd)
+                        if (cur_st.st_dev, cur_st.st_ino) == created_topic_ino:
+                            for rel_parts in reversed(written_rel_files):
+                                p_fd = topic_fd
+                                opened_chain: list[int] = []
+                                try:
+                                    for seg in rel_parts[:-1]:
+                                        nxt = os.open(seg, dir_flags, dir_fd=p_fd)
+                                        opened_chain.append(nxt)
+                                        p_fd = nxt
+                                    os.unlink(rel_parts[-1], dir_fd=p_fd)
+                                except OSError:
+                                    pass
+                                finally:
+                                    for fd_i in reversed(opened_chain):
+                                        os.close(fd_i)
+                            sub_dirs: set[tuple[str, ...]] = set(attempted_rel_dirs)
+                            for rel_parts in written_rel_files:
+                                for depth in range(1, len(rel_parts)):
+                                    sub_dirs.add(rel_parts[:depth])
+                            for sub in sorted(sub_dirs, key=len, reverse=True):
+                                p_fd = topic_fd
+                                opened_chain = []
+                                try:
+                                    for seg in sub[:-1]:
+                                        nxt = os.open(seg, dir_flags, dir_fd=p_fd)
+                                        opened_chain.append(nxt)
+                                        p_fd = nxt
+                                    os.rmdir(sub[-1], dir_fd=p_fd)
+                                except OSError:
+                                    pass
+                                finally:
+                                    for fd_i in reversed(opened_chain):
+                                        os.close(fd_i)
+                    finally:
+                        os.close(topic_fd)
+                    try:
+                        cur_lstat = os.lstat(topic_id, dir_fd=rb_root_fd)
+                        if (cur_lstat.st_dev, cur_lstat.st_ino) == created_topic_ino:
+                            os.rmdir(topic_id, dir_fd=rb_root_fd)
+                    except OSError:
+                        pass
+                finally:
+                    os.close(rb_root_fd)
             except OSError:
                 pass
         raise

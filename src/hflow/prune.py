@@ -208,16 +208,23 @@ def _parse_promotion_payload_strict(
     files = payload.get("promoted_files")
     if not isinstance(files, list) or len(files) != len(values):
         return [], False
-    if not all(isinstance(f, str) and f.strip() for f in files):
-        return [], False
-    if len({f.replace("\\", "/").strip("/").casefold() for f in files}) != len(files):
+    norm_files: list[str] = []
+    for f in files:
+        if not isinstance(f, str) or not f.strip():
+            return [], False
+        rel = f.replace("\\", "/").strip("/")
+        parts = [p for p in rel.split("/") if p]
+        if not parts or any(p in (".", "..") or "\x00" in p for p in parts):
+            return [], False
+        norm_files.append("/".join(parts))
+    if len({nf.casefold() for nf in norm_files}) != len(norm_files):
         return [], False
     raw_repo = payload.get("repo_root")
     if not isinstance(raw_repo, str) or not raw_repo.strip():
         raw_repo = fallback_repo if isinstance(fallback_repo, str) else ""
     if not raw_repo.strip():
         return [], False
-    return [(raw_repo, f.replace("\\", "/").strip("/"), sha) for f, sha in zip(files, values)], True
+    return [(raw_repo, nf, sha) for nf, sha in zip(norm_files, values)], True
 
 
 def _decode_promotion_event_row(
@@ -241,7 +248,7 @@ def _decode_promotion_event_row(
     if event.get("type") != "research.promoted":
         return [], False
     env_run_id = event.get("run_id")
-    if not isinstance(env_run_id, str) or (row_run_id and env_run_id != row_run_id):
+    if not isinstance(env_run_id, str) or env_run_id != row_run_id:
         return [], False
     return _parse_promotion_payload_strict(event.get("payload"), fallback_repo=fallback_repo)
 

@@ -8082,3 +8082,161 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         self.assertIn("SUMMARY.md/*", zh_readme)
         self.assertIn("live-coordinator abort", en_readme)
         self.assertIn("活跃协调器中止清理", zh_readme)
+
+    def test_vrd_c5a9_four_targeted_fixes(self):
+        import contextlib
+        import hashlib
+        import sqlite3
+        import threading
+        from hflow import delivery as hflow_delivery, executor as hflow_exec
+        from hflow import ledger as hflow_ledger, memory as hflow_memory
+        from hflow import prune as hflow_prune, qa_closeout as hflow_qa
+        from hflow.contracts import CloseoutPolicy, ExecutionSpec
+
+        # 1) P0 #2: delivery bracket-only globs ('pkg/feature-[ab].py') succeed through
+        # run_closeout(allow_bracket_globs=True) (used by local_merge & push_branch) while
+        # rejecting out-of-scope 'pkg/feature-c.py' and keeping standalone qa_closeout literal!
+        wt_lm = self._branch_worktree("hf-bracket-local-merge")
+        self.write(wt_lm / "pkg/feature-a.py", "def a(): return 1\n")
+        lm_spec = ExecutionSpec(
+            "task-lm", self.spec.project, str(self.repo), "Bracket glob closeout", "Test",
+            paths=["pkg/feature-[ab].py"],
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=False),
+            target_branch="main",
+        )
+        lm_res = run_closeout(
+            lm_spec, repo_path=str(self.repo), work_dir=str(wt_lm),
+            work_branch="hf-bracket-local-merge", target_branch="main",
+            apply=True, allowed_paths=lm_spec.paths, allow_bracket_globs=True,
+        )
+        self.assertTrue(lm_res.ok, lm_res.summary)
+        self.assertTrue((self.repo / "pkg/feature-a.py").is_file())
+        self.assertFalse(
+            hflow_qa._allowed_research_path("pkg/feature-c.py", ["pkg/feature-[ab].py"], allow_bracket_globs=True)
+        )
+        self.assertFalse(
+            hflow_qa._allowed_research_path("web/i.tsx", ["web/[id].tsx"], allow_bracket_globs=False)
+        )
+        # Delivery local_merge and push_branch explicitly pass allow_bracket_globs=True
+        deliv_src = (Path(__file__).resolve().parent.parent / "src/hflow/delivery.py").read_text(encoding="utf-8")
+        self.assertGreaterEqual(deliv_src.count('"allow_bracket_globs": True'), 2)
+
+        # 2) P0 #3: Strict promotion validation rejects slash-only, traversal, NUL destinations,
+        # and empty SQLite row run_id with non-empty envelope run_id across live & snapshot readers!
+        bad_dest_cases = [
+            ("slash_only", "run-badp", json.dumps({"run_id": "run-badp", "type": "research.promoted", "payload": {"repo_root": str(self.repo), "promoted_files": ["///"], "sha256s": ["0" * 64]}})),
+            ("dotdot", "run-badp", json.dumps({"run_id": "run-badp", "type": "research.promoted", "payload": {"repo_root": str(self.repo), "promoted_files": ["../escape.md"], "sha256s": ["0" * 64]}})),
+            ("dot_seg", "run-badp", json.dumps({"run_id": "run-badp", "type": "research.promoted", "payload": {"repo_root": str(self.repo), "promoted_files": ["a/./b.md"], "sha256s": ["0" * 64]}})),
+            ("nul_byte", "run-badp", json.dumps({"run_id": "run-badp", "type": "research.promoted", "payload": {"repo_root": str(self.repo), "promoted_files": ["a\x00b.md"], "sha256s": ["0" * 64]}})),
+            ("empty_row_run_id", "", json.dumps({"run_id": "run-other", "type": "research.promoted", "payload": {"repo_root": str(self.repo), "promoted_files": ["docs/a.md"], "sha256s": ["0" * 64]}})),
+        ]
+        for label, row_rid, bad_env in bad_dest_cases:
+            bhome = self.root / f"strict-dest-{label}"
+            bledger = Ledger(db_path=bhome / "ledger.db", runs_root=bhome / "runs")
+            bledger.create_run(self.spec, run_id="run-badp", base_sha=self.base)
+            with contextlib.closing(sqlite3.connect(str(bhome / "ledger.db"))) as con:
+                con.execute("PRAGMA foreign_keys = OFF")
+                con.execute(
+                    "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (row_rid, 77, f"evt-badp-{label}", "research.promoted", "", "", "", bad_env),
+                )
+                con.commit()
+            with self.assertRaisesRegex(OSError, "corrupt research.promoted", msg=f"live {label}"):
+                hflow_prune._collect_protected_research_destinations(bledger, {}, raise_on_error=True)
+            ro_v, ro_e, ro_blk = hflow_prune._read_only_ledger(bhome / "ledger.db")
+            self.assertFalse(ro_blk, ro_e)
+            self.assertGreaterEqual(getattr(ro_v, "_corrupt_promotions", 0), 1, f"ro {label}")
+            with self.assertRaisesRegex(OSError, "corrupt research.promoted", msg=f"ro {label}"):
+                hflow_prune._collect_protected_research_destinations(ro_v, {}, raise_on_error=True)
+
+        # 3) P0 #4: While _remove_worktree waits for LOCK_EX, path stays tracked in _worktrees
+        # so concurrent _cleanup_temp_dirs() cannot delete its parent temp directory!
+        temp_parent = self.root / "hflow-concurrent-parent"
+        temp_parent.mkdir()
+        wt_conc = temp_parent / "wt-conc"
+        self.git("worktree", "add", "-b", "hf-conc-lock", str(wt_conc), "HEAD")
+        conc_home = self.root / "conc-lock-home"
+        conc_ledger = Ledger(db_path=conc_home / "ledger.db", runs_root=conc_home / "runs")
+        conc_run = "run-conc-lock"
+        conc_ledger.create_run(self.spec, run_id=conc_run, base_sha=self.base)
+        conc_dest = wt_conc / "custom-conc" / "keep.md"
+        conc_dest.parent.mkdir(parents=True, exist_ok=True)
+        conc_bytes = b"# Keep Under Concurrent Cleanup\n"
+        conc_dest.write_bytes(conc_bytes)
+        conc_ledger.append_event(
+            conc_run, "research.promoted", "coordinator",
+            payload={
+                "repo_root": str(wt_conc),
+                "promoted_files": ["custom-conc/keep.md"],
+                "sha256s": [hashlib.sha256(conc_bytes).hexdigest()],
+            },
+        )
+        conc_spec = ExecutionSpec(
+            "task-conc", self.spec.project, str(self.repo), "Concurrent lock test", "Test",
+            run_id=conc_run, target_branch="main",
+        )
+        conc_exec = hflow_exec.HerdrFleetWorkerExecutor(
+            conc_spec, ledger=conc_ledger, memory=hflow_memory.SharedMemory(conc_ledger),
+        )
+        conc_exec._worktrees[str(wt_conc)] = str(self.repo)
+        conc_exec.temp_dirs.append(temp_parent)
+
+        entered_lock = threading.Event()
+        release_lock = threading.Event()
+        real_guard_cm = hflow_prune.guarded_worktree_remove_lock
+
+        @contextlib.contextmanager
+        def delayed_guard(*args, **kwargs):
+            entered_lock.set()
+            release_lock.wait(timeout=10.0)
+            with real_guard_cm(*args, **kwargs) as res:
+                yield res
+
+        rem_exc: list[BaseException] = []
+
+        def run_remove():
+            try:
+                conc_exec._remove_worktree(str(wt_conc), str(self.repo))
+            except BaseException as exc:
+                rem_exc.append(exc)
+
+        with patch.object(hflow_prune, "guarded_worktree_remove_lock", side_effect=delayed_guard):
+            t_rem = threading.Thread(target=run_remove)
+            t_rem.start()
+            self.assertTrue(entered_lock.wait(timeout=5.0))
+            # While _remove_worktree is blocked waiting for LOCK_EX, _cleanup_temp_dirs MUST skip temp_parent!
+            self.assertEqual(conc_exec._cleanup_temp_dirs(), [])
+            self.assertTrue(temp_parent.is_dir())
+            self.assertTrue(conc_dest.is_file())
+            release_lock.set()
+            t_rem.join(timeout=10.0)
+        self.assertEqual(len(rem_exc), 1)
+        self.assertIsInstance(rem_exc[0], hflow_exec._PromotedWorktreeProtectedError)
+        self.assertIn(str(wt_conc), conc_exec._worktrees)
+        self.assertTrue(conc_dest.is_file())
+
+        # 4) P0 #5: init_topic(reuse=False) surgical rollback removes ONLY files written by init
+        # and leaves concurrent user files untouched via non-recursive os.rmdir!
+        real_aw = research.atomic_write_contained
+        rb_calls = {"n": 0}
+        concurrent_user_file = self.repo / "docs/research/2027-01-15-surgical-rb/user-concurrent.md"
+
+        def inject_user_file_then_fail(ws, parts, content, **kwargs):
+            rb_calls["n"] += 1
+            if rb_calls["n"] == 3:
+                concurrent_user_file.write_text("# Concurrent User Data\n", encoding="utf-8")
+                raise OSError("simulated stub failure with concurrent user file")
+            return real_aw(ws, parts, content, **kwargs)
+
+        with patch.object(research, "atomic_write_contained", side_effect=inject_user_file_then_fail):
+            with self.assertRaisesRegex(OSError, "simulated stub failure"):
+                research.init_topic(
+                    self.repo, slug="surgical-rb", date="2027-01-15",
+                    docs=["sub/first.md", "sub/second.md"], dry_run=False,
+                )
+        topic_rb = self.repo / "docs/research/2027-01-15-surgical-rb"
+        self.assertTrue(topic_rb.is_dir())
+        self.assertFalse((topic_rb / "SUMMARY.md").exists())
+        self.assertFalse((topic_rb / "sub/first.md").exists())
+        self.assertFalse((topic_rb / "sub").exists())
+        self.assertEqual(concurrent_user_file.read_text(encoding="utf-8"), "# Concurrent User Data\n")

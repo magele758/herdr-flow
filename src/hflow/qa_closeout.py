@@ -1364,7 +1364,14 @@ def _closeout_digest_material(spec: ExecutionSpec) -> str:
     return f"{command}\0{ui_target}"
 
 
-def _allowed_research_path(rel_path: str, allowed_paths: list[str]) -> bool:
+def _allowed_research_path(
+    rel_path: str,
+    allowed_paths: list[str],
+    *,
+    allow_bracket_globs: bool = False,
+    work_dir: Path | str | None = None,
+    known_paths: set[str] | frozenset[str] | None = None,
+) -> bool:
     """Match a changed Git path against write scope without translating literal backslashes or literal brackets."""
     if not allowed_paths:
         return False
@@ -1387,8 +1394,22 @@ def _allowed_research_path(rel_path: str, allowed_paths: list[str]) -> bool:
             or ".." in Path(pat).parts
         ):
             return False
-        if "\\" not in pat and any(ch in pat for ch in "*?"):
-            glob_patterns.append(pat)
+        if "\\" not in pat:
+            if any(ch in pat for ch in "*?"):
+                glob_patterns.append(pat)
+            elif allow_bracket_globs and "[" in pat:
+                stripped = pat.rstrip("/")
+                is_literal = bool(
+                    known_paths and (pat in known_paths or stripped in known_paths)
+                )
+                if not is_literal and work_dir is not None and stripped:
+                    try:
+                        os.lstat(Path(work_dir) / stripped)
+                        is_literal = True
+                    except OSError:
+                        pass
+                if not is_literal:
+                    glob_patterns.append(pat)
         literal_patterns.append(pat)
     from . import memory
     if glob_patterns:
@@ -1579,6 +1600,7 @@ def run_closeout(
     research_note: Callable[[str], None] | None = None,
     ledger: Any = None, base_sha: str = "",
     rule_stages: Sequence[str] | None = None,
+    allow_bracket_globs: bool = False,
 ) -> CloseoutResult:
     """Plan or apply closeout, optionally restricting changes to declared paths."""
     emitter = emitter if emitter is not None else EventEmitter()
@@ -1830,13 +1852,23 @@ def run_closeout(
                 if not declared or path.is_absolute() or ".." in path.parts:
                     raise RuntimeError(f"Invalid allowed path {declared!r}")
                 normalized_allowed.append(path.as_posix())
+            dirty_known = frozenset(dirty.keys())
             outside = [
                 path for path in dirty
                 if not (
-                    _allowed_research_path(path, normalized_allowed)
+                    _allowed_research_path(
+                        path,
+                        normalized_allowed,
+                        allow_bracket_globs=allow_bracket_globs,
+                        work_dir=work,
+                        known_paths=dirty_known,
+                    )
                     or _allowed_research_path(
                         _normalize_research_alias_path(work, research_dir, path),
                         normalized_allowed,
+                        allow_bracket_globs=allow_bracket_globs,
+                        work_dir=work,
+                        known_paths=dirty_known,
                     )
                 )
             ]
@@ -1882,7 +1914,13 @@ def run_closeout(
             written_meta: dict[str, Any] = {}
             generated = _sync_research_index(
                 work, spec, research_dir, dirty, base=diff_base,
-                in_scope=lambda p: normalized_allowed is None or _allowed_research_path(p, normalized_allowed),
+                in_scope=lambda p: normalized_allowed is None or _allowed_research_path(
+                    p,
+                    normalized_allowed,
+                    allow_bracket_globs=allow_bracket_globs,
+                    work_dir=work,
+                    known_paths=frozenset(dirty.keys()),
+                ),
                 git=lambda *args: command(*args, cwd=work), note=record_research_note,
                 run_id=announcement_run_id, ledger=eff_ledger,
                 emit_event=False,

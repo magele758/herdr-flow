@@ -3151,26 +3151,20 @@ class HerdrFleetWorkerExecutor:
         with self._lock:
             if path not in self._worktrees:
                 return
-            saved_repo = self._worktrees.pop(path)
-            saved_meta = self._worktree_meta.pop(path, None)
-        try:
-            with _prune_mod.guarded_worktree_remove_lock(path, ledger=self.ledger) as (
-                allowed_rm,
-                block_reason,
-            ):
-                if not allowed_rm:
-                    raise _PromotedWorktreeProtectedError(
-                        f"Preserved worktree {path}: {block_reason}"
-                    )
-                registered = _git_output(repo, "worktree", "list", "--porcelain", "-z").split("\0")
-                if f"worktree {path}" in registered:
-                    _git_output(repo, "worktree", "remove", "--force", "--", path)
-        except BaseException:
+        with _prune_mod.guarded_worktree_remove_lock(path, ledger=self.ledger) as (
+            allowed_rm,
+            block_reason,
+        ):
+            if not allowed_rm:
+                raise _PromotedWorktreeProtectedError(
+                    f"Preserved worktree {path}: {block_reason}"
+                )
+            registered = _git_output(repo, "worktree", "list", "--porcelain", "-z").split("\0")
+            if f"worktree {path}" in registered:
+                _git_output(repo, "worktree", "remove", "--force", "--", path)
             with self._lock:
-                self._worktrees.setdefault(path, saved_repo)
-                if saved_meta is not None:
-                    self._worktree_meta.setdefault(path, saved_meta)
-            raise
+                self._worktrees.pop(path, None)
+                self._worktree_meta.pop(path, None)
 
     def _is_unmodified_worktree(self, path: str, base_sha: str) -> bool:
         if not base_sha or not Path(path).is_dir():
