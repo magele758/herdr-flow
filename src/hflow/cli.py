@@ -8,6 +8,7 @@ import inspect
 import json
 import math
 import os
+from collections.abc import Mapping
 from dataclasses import fields, replace
 from pathlib import Path
 import re
@@ -147,6 +148,16 @@ def _run_options(parser: argparse.ArgumentParser, mode: str | None) -> None:
         "git-hub-host", "runner", "from-next", "subtasks-file", "target-sha", "mainline-verdict",
     ):
         parser.add_argument(f"--{option}")
+    parser.add_argument(
+        "--incremental-from",
+        metavar="SHA",
+        help="增量复审基线提交 SHA（仅聚焦 <sha>..HEAD 增量 diff）",
+    )
+    parser.add_argument(
+        "--prior-verdict",
+        metavar="ID",
+        help="上轮判决 Verdict ID 或 JSON 路径（自动加载 prior_defects 并切入增量复审）",
+    )
     parser.add_argument("--research-dir", help="本次 run 的仓库相对研究目录")
     parser.add_argument("--complexity", choices=("simple", "medium", "complex"))
     parser.add_argument("--risk-tier", choices=RISK_TIERS)
@@ -1759,6 +1770,8 @@ def _run_spec(args: argparse.Namespace) -> ExecutionSpec:
         "riskTier": args.risk_tier, "verifyCommand": args.verify, "fromNext": args.from_next,
         "isolation": args.isolation, "paths": _csv(args.paths) if args.paths else None,
         "criteria": args.criteria, "targetSha": args.target_sha, "mainlineVerdictRef": args.mainline_verdict,
+        "incrementalFrom": getattr(args, "incremental_from", None),
+        "priorVerdictRef": getattr(args, "prior_verdict", None),
         "postFormations": args.post_mode, "maxRelays": args.max_relays, "maxPairCycles": args.max_pair_cycles,
     }.items():
         if value is not None:
@@ -1877,11 +1890,93 @@ def _overlay_delivery(policy: DeliveryPolicy, **updates: Any) -> DeliveryPolicy:
     return DeliveryPolicy.from_dict(data)
 
 
+def _format_needs_human_triage(triage: Mapping[str, Any]) -> str:
+    if not isinstance(triage, Mapping) or not triage or triage.get("required") is False:
+        return ""
+    lines = ["=== NEEDS HUMAN TRIAGE (early stop) ==="]
+    reason = str(triage.get("reason") or "").strip()
+    if reason:
+        lines.append(f"Reason: {reason}")
+    round_idx = triage.get("round")
+    if round_idx is not None:
+        lines.append(f"Round: {round_idx}")
+    streak = triage.get("consecutive_non_converging")
+    if streak is not None:
+        lines.append(f"Consecutive non-converging: {streak}")
+    subject_sha = str(triage.get("subject_sha") or "").strip()
+    if subject_sha:
+        lines.append(f"Subject SHA: {subject_sha}")
+    prior_verdict_id = str(triage.get("prior_verdict_id") or "").strip()
+    if prior_verdict_id:
+        lines.append(f"Prior verdict: {prior_verdict_id}")
+    incremental_from = str(triage.get("incremental_from") or "").strip()
+    if incremental_from:
+        lines.append(f"Incremental from: {incremental_from}")
+    score = triage.get("score")
+    prior_score = triage.get("prior_score")
+    if prior_score is not None and score is not None:
+        lines.append(f"Score: {prior_score} -> {score}")
+    elif score is not None:
+        lines.append(f"Score: {score}")
+    elif prior_score is not None:
+        lines.append(f"Prior score: {prior_score}")
+    for heading, key in (
+        ("Blocking defects:", "blocking_defects"),
+        ("Advisory defects:", "advisory_defects"),
+        ("Suggested actions:", "suggested_actions"),
+    ):
+        raw_items = triage.get(key)
+        if isinstance(raw_items, (list, tuple)):
+            items = [str(item).strip() for item in raw_items if item is not None and str(item).strip()]
+            if items:
+                lines.append(heading)
+                lines.extend(f"  - {item}" for item in items)
+    return "\n".join(lines)
+
+
+def _format_run_notices(summary: Mapping[str, Any]) -> str:
+    if not isinstance(summary, Mapping):
+        return ""
+    sections: list[str] = []
+    qa = summary.get("qa")
+    qa_map = qa if isinstance(qa, Mapping) else {}
+    last_verdict = qa_map.get("last_verdict")
+    last_verdict_map = last_verdict if isinstance(last_verdict, Mapping) else {}
+    audit = summary.get("audit")
+    audit_map = audit if isinstance(audit, Mapping) else {}
+
+    for candidate in (
+        summary.get("needs_human_triage"),
+        qa_map.get("needs_human_triage"),
+        last_verdict_map.get("needs_human_triage"),
+        audit_map.get("needs_human_triage"),
+    ):
+        if isinstance(candidate, Mapping) and candidate:
+            rendered = _format_needs_human_triage(candidate)
+            if rendered:
+                sections.append(rendered)
+                break
+
+    seen_warnings: set[str] = set()
+    for raw_warning in (
+        summary.get("diff_warning"),
+        audit_map.get("diff_warning"),
+        last_verdict_map.get("diff_warning"),
+    ):
+        if isinstance(raw_warning, str):
+            warning = raw_warning.strip()
+            if warning and warning not in seen_warnings:
+                seen_warnings.add(warning)
+                sections.append(f"Notice: {warning}")
+
+    return "\n\n".join(sections)
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     spec = _run_spec(args)
     emitter = EventEmitter(json_mode=args.json_events)
     if spec.dry_run:
-        ledger = Ledger() if (spec.from_next or spec.mainline_verdict_ref) and default_ledger_path().is_file() else None
+        ledger = Ledger() if (spec.from_next or spec.mainline_verdict_ref or spec.prior_verdict_ref) and default_ledger_path().is_file() else None
         summary = FormationOrchestrator(spec, None, emitter=emitter, ledger=ledger).plan_preview()
         if args.json_events:
             emitter.emit("formation_resolved", task_id=spec.task_id, **summary)
@@ -1929,6 +2024,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     elif not args.json_events:
         # v2 run emitted a JSON summary by default.
         _output(args, summary)
+        if not args.json:
+            notices = _format_run_notices(summary)
+            if notices:
+                print(notices, file=sys.stderr)
     return EXIT_OK if summary.get("ok") else EXIT_FAILED
 
 
