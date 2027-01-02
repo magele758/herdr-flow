@@ -8,14 +8,16 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import errno
+import inspect
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -31,6 +33,21 @@ except ImportError:  # Non-POSIX platforms fall back to PID records.
 MANAGED_BRANCH_PREFIXES: tuple[str, ...] = ("hf-", "opc/")
 DEFAULT_LIVENESS_GRACE_SECS: float = 900.0
 WATCHDOG_INTERNAL_FLAG: str = "__hflow_watchdog"
+
+
+@dataclass
+class WorktreeRemoveResult:
+    removed: bool
+    blocked: bool = False
+    reason: str = ""
+    error: str = ""
+    stderr: str = ""
+    returncode: int | None = None
+    pruned: bool = False
+    already_absent: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass
@@ -274,7 +291,7 @@ class _Registration:
     prunable: bool
 
 
-def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _git(repo: Path, *args: str, timeout: float | None = 30.0) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_NAMESPACE", "GIT_PREFIX"):
         env.pop(name, None)
@@ -282,10 +299,470 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
             ["git", "-C", str(repo), *args], capture_output=True, text=True,
-            errors="surrogateescape", stdin=subprocess.DEVNULL, timeout=30, env=env,
+            errors="surrogateescape", stdin=subprocess.DEVNULL, timeout=timeout, env=env,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return subprocess.CompletedProcess(args, 1, "", str(exc))
+
+
+_DEFAULT_GIT = _git
+
+
+def _call_git(repo: Path, *args: str, timeout: float | None = 60.0) -> subprocess.CompletedProcess[str]:
+    if _git is _DEFAULT_GIT:
+        return _DEFAULT_GIT(repo, *args, timeout=timeout)
+    target = getattr(_git, "side_effect", None)
+    if not callable(target):
+        wraps = getattr(_git, "_mock_wraps", None)
+        target = wraps if callable(wraps) else None
+    check_fn = target if target is not None else _git
+    try:
+        sig = inspect.signature(check_fn)
+        accepts_timeout = (
+            "timeout" in sig.parameters
+            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        )
+    except (TypeError, ValueError):
+        accepts_timeout = False
+    if accepts_timeout and timeout is not None:
+        return _git(repo, *args, timeout=timeout)
+    return _git(repo, *args)
+
+
+def _coerce_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="surrogateescape")
+    if isinstance(value, str):
+        return value
+    return str(value)
+
+
+def _normalize_cmd_result(raw: Any) -> tuple[int, str, str]:
+    if raw is None:
+        return 0, "", ""
+    if isinstance(raw, str):
+        return 0, raw, ""
+    if isinstance(raw, bytes):
+        return 0, raw.decode("utf-8", errors="surrogateescape"), ""
+    if hasattr(raw, "returncode"):
+        rc_val = getattr(raw, "returncode", None)
+        if isinstance(rc_val, int) and not isinstance(rc_val, bool):
+            rc = rc_val
+        elif rc_val is None:
+            rc = 0
+        else:
+            try:
+                rc = int(rc_val)
+            except (TypeError, ValueError):
+                rc = 1
+        return rc, _coerce_text(getattr(raw, "stdout", "")), _coerce_text(getattr(raw, "stderr", ""))
+    return 0, str(raw), ""
+
+
+def _exec_git_cmd(
+    repo_path: Path,
+    git_args: list[str],
+    *,
+    run_cmd: Callable[[list[str]], Any] | None,
+    timeout: float | None,
+) -> tuple[int, str, str]:
+    if run_cmd is not None:
+        argv = ["git", *git_args]
+        try:
+            raw = run_cmd(argv)
+        except subprocess.CalledProcessError as exc:
+            return (
+                int(exc.returncode) if exc.returncode else 1,
+                _coerce_text(exc.stdout),
+                _coerce_text(exc.stderr) or str(exc),
+            )
+        except subprocess.TimeoutExpired as exc:
+            return (
+                124,
+                _coerce_text(exc.stdout),
+                _coerce_text(exc.stderr) or str(exc),
+            )
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            return 1, "", str(exc)
+        return _normalize_cmd_result(raw)
+    try:
+        res = _call_git(repo_path, *git_args, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        return (
+            124,
+            _coerce_text(exc.stdout),
+            _coerce_text(exc.stderr) or str(exc),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, "", str(exc)
+    return _normalize_cmd_result(res)
+
+
+def _is_repo_or_ancestor(repo_abs: Path, target_abs: Path) -> bool:
+    """Return True if ``target_abs`` (following symlinks) equals or contains ``repo_abs``."""
+    try:
+        repo_res = repo_abs.resolve(strict=False)
+        target_res = target_abs.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return False
+    if repo_res.is_relative_to(target_res):
+        return True
+    if sys.platform in ("darwin", "win32"):
+        r_parts = tuple(part.casefold() for part in repo_res.parts)
+        t_parts = tuple(part.casefold() for part in target_res.parts)
+        if t_parts and len(t_parts) <= len(r_parts) and r_parts[:len(t_parts)] == t_parts:
+            return True
+    try:
+        tst = os.lstat(target_res)
+        if not stat.S_ISLNK(tst.st_mode) and (tst.st_dev, tst.st_ino) in _ancestor_inodes(repo_res):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _parse_porcelain_worktree_paths(stdout: str) -> list[str]:
+    tokens = stdout.split("\0") if "\0" in stdout else stdout.splitlines()
+    return [token[len("worktree "):] for token in tokens if token.startswith("worktree ")]
+
+
+def _matches_worktree_entry(reg_str: str, wt_abs: Path, wt_resolved: Path | None) -> bool:
+    if reg_str == str(wt_abs):
+        return True
+    reg_path = Path(reg_str)
+    if reg_path == wt_abs:
+        return True
+    if wt_resolved is not None and not reg_path.is_symlink():
+        try:
+            reg_res = reg_path.expanduser().resolve(strict=False)
+        except (OSError, RuntimeError):
+            return False
+        if reg_res == wt_resolved:
+            return True
+        if sys.platform in ("darwin", "win32"):
+            if tuple(p.casefold() for p in reg_res.parts) == tuple(p.casefold() for p in wt_resolved.parts):
+                return True
+    return False
+
+
+def _is_worktree_registered(stdout: str, wt_abs: Path) -> tuple[bool, bool]:
+    """Return ``(is_registered, is_main_worktree)`` from ``git worktree list --porcelain -z``."""
+    entries = _parse_porcelain_worktree_paths(stdout)
+    if not entries:
+        return False, False
+    wt_resolved: Path | None = None
+    if not wt_abs.is_symlink():
+        try:
+            wt_resolved = wt_abs.expanduser().resolve(strict=False)
+        except (OSError, RuntimeError):
+            wt_resolved = None
+    main_abs = Path(entries[0]).expanduser().absolute()
+    first_is_main = len(entries) >= 2
+    if not first_is_main:
+        try:
+            first_is_main = (not main_abs.is_symlink()) and (main_abs / ".git").is_dir()
+        except OSError:
+            first_is_main = False
+    if first_is_main and _is_repo_or_ancestor(main_abs, wt_abs):
+        return True, True
+    start_idx = 1 if first_is_main else 0
+    for reg_str in entries[start_idx:]:
+        if _matches_worktree_entry(reg_str, wt_abs, wt_resolved):
+            return True, False
+    return False, False
+
+
+def _check_extra_active_paths(
+    repo_abs: Path,
+    wt_abs: Path,
+    extra_paths: Sequence[str] | None,
+) -> WorktreeRemoveResult | None:
+    if extra_paths is None:
+        return WorktreeRemoveResult(
+            removed=False,
+            blocked=True,
+            reason="unable_to_reload_protected_paths",
+            error=f"{wt_abs}: unable to reload live protected paths before worktree removal",
+        )
+    if extra_paths:
+        resolved_list: list[Path] = []
+        for raw_p in extra_paths:
+            if not str(raw_p):
+                continue
+            try:
+                resolved_list.append(_tree_path(repo_abs, str(raw_p)).resolve())
+            except (OSError, RuntimeError) as exc:
+                return WorktreeRemoveResult(
+                    removed=False,
+                    blocked=True,
+                    reason="unable_to_reload_protected_paths",
+                    error=f"{wt_abs}: unable to reload live protected paths before worktree removal ({exc})",
+                )
+        if any(_overlaps(wt_abs, protected) for protected in resolved_list):
+            return WorktreeRemoveResult(
+                removed=False,
+                blocked=True,
+                reason="active_path",
+                error=f"{wt_abs}: worktree gained protected path before removal (active_path)",
+            )
+    return None
+
+
+def _can_rmtree_worktree(wt_abs: Path) -> bool:
+    if wt_abs.is_symlink() or not wt_abs.is_dir():
+        return False
+    # Never rmtree a main git checkout (linked worktrees have a .git file, not a .git dir).
+    git_entry = wt_abs / ".git"
+    try:
+        if not git_entry.is_symlink() and git_entry.is_dir():
+            return False
+    except OSError:
+        return False
+    return True
+
+
+def safe_remove_worktree(
+    repo: Path | str,
+    worktree: Path | str,
+    *,
+    force: bool = True,
+    ledger: Any = None,
+    db_paths: Sequence[Path] | None = None,
+    skip_promoted_guard: bool = False,
+    remove_guard: Callable[[Path], Any] | None = None,
+    extra_active_paths_fn: Callable[[], Sequence[str] | None] | None = None,
+    check_registered: bool = False,
+    prune_after: bool = False,
+    cleanup_empty_parent: bool = False,
+    rmtree_fallback: bool = False,
+    delete_branch: str = "",
+    run_cmd: Callable[[list[str]], Any] | None = None,
+    timeout: float | None = 60.0,
+) -> WorktreeRemoveResult:
+    """Unified fail-closed worktree removal primitive holding promoted-research or custom lock.
+
+    When ``remove_guard`` is supplied, enters ``remove_guard(wt_path)`` and validates the
+    yielded protected paths inside the lock before executing ``git worktree remove``.
+    Otherwise, unless ``skip_promoted_guard=True``, acquires
+    ``prune.guarded_worktree_remove_lock(wt_path, ledger=ledger, db_paths=db_paths)``
+    and fails closed on overlap or ``OSError``.
+    """
+    repo_path = Path(repo).expanduser()
+    repo_abs = repo_path.absolute()
+    wt_exp = Path(worktree).expanduser()
+    wt_abs = wt_exp if wt_exp.is_absolute() else repo_abs / wt_exp
+    if _is_repo_or_ancestor(repo_abs, wt_abs):
+        return WorktreeRemoveResult(
+            removed=False,
+            blocked=True,
+            reason="main_worktree",
+            error=f"{wt_abs}: refusing to remove repository root or ancestor",
+        )
+
+    use_custom_guard = callable(remove_guard)
+    use_promoted_guard = (not skip_promoted_guard) and (not use_custom_guard)
+    try:
+        if use_custom_guard:
+            guard_cm = remove_guard(wt_abs)
+        elif use_promoted_guard:
+            from . import prune as _prune_mod
+
+            guard_cm = _prune_mod.guarded_worktree_remove_lock(
+                wt_abs, ledger=ledger, db_paths=db_paths,
+            )
+        else:
+            guard_cm = nullcontext(None)
+        guarded_val = guard_cm.__enter__()
+    except OSError as exc:
+        return WorktreeRemoveResult(
+            removed=False,
+            blocked=True,
+            reason="promoted_research_check_failed",
+            error=str(exc),
+        )
+
+    exc_info: tuple[Any, Any, Any] = (None, None, None)
+    try:
+        if use_custom_guard:
+            blocked_res = _check_extra_active_paths(repo_abs, wt_abs, guarded_val)
+            if blocked_res is not None:
+                return blocked_res
+        elif use_promoted_guard:
+            allowed_rm, block_reason = guarded_val
+            if not allowed_rm:
+                return WorktreeRemoveResult(
+                    removed=False,
+                    blocked=True,
+                    reason=str(block_reason or ""),
+                )
+            if callable(extra_active_paths_fn):
+                try:
+                    extra_vals = extra_active_paths_fn()
+                except OSError:
+                    extra_vals = None
+                blocked_res = _check_extra_active_paths(repo_abs, wt_abs, extra_vals)
+                if blocked_res is not None:
+                    return blocked_res
+        elif callable(extra_active_paths_fn):
+            try:
+                extra_vals = extra_active_paths_fn()
+            except OSError:
+                extra_vals = None
+            blocked_res = _check_extra_active_paths(repo_abs, wt_abs, extra_vals)
+            if blocked_res is not None:
+                return blocked_res
+
+        already_absent = False
+        removed = False
+        rm_rc: int | None = None
+        rm_stderr = ""
+        rm_error = ""
+        if check_registered:
+            list_rc, list_out, list_err = _exec_git_cmd(
+                repo_abs,
+                ["worktree", "list", "--porcelain", "-z"],
+                run_cmd=run_cmd,
+                timeout=timeout,
+            )
+            if list_rc != 0:
+                err_detail = (list_err or list_out).strip() or "git worktree list failed"
+                return WorktreeRemoveResult(
+                    removed=False,
+                    blocked=False,
+                    reason="worktree_list_failed",
+                    error=f"{wt_abs}: {err_detail}",
+                    stderr=list_err,
+                    returncode=list_rc,
+                )
+            is_reg, is_main = _is_worktree_registered(list_out, wt_abs)
+            if is_main:
+                return WorktreeRemoveResult(
+                    removed=False,
+                    blocked=True,
+                    reason="main_worktree",
+                    error=f"{wt_abs}: refusing to remove main worktree",
+                )
+            if not is_reg:
+                if rmtree_fallback and force and (wt_abs.is_symlink() or wt_abs.exists()):
+                    if not _can_rmtree_worktree(wt_abs):
+                        is_git_dir = False
+                        try:
+                            is_git_dir = (not wt_abs.is_symlink()) and (wt_abs / ".git").is_dir()
+                        except OSError:
+                            is_git_dir = False
+                        return WorktreeRemoveResult(
+                            removed=False,
+                            blocked=True,
+                            reason="main_worktree" if is_git_dir else "unsafe_rmtree_target",
+                            error=f"{wt_abs}: refusing rmtree fallback on unsafe target",
+                        )
+                    shutil.rmtree(wt_abs, ignore_errors=True)
+                    removed = not wt_abs.exists()
+                    if not removed:
+                        return WorktreeRemoveResult(
+                            removed=False,
+                            blocked=False,
+                            reason="rmtree_fallback_failed",
+                            error=f"{wt_abs}: failed to remove unregistered directory",
+                        )
+                else:
+                    already_absent = True
+                    removed = True
+
+        if not removed:
+            rm_args = ["worktree", "remove", *(["--force"] if force else []), "--", str(wt_abs)]
+            rm_rc, rm_out, rm_stderr = _exec_git_cmd(
+                repo_abs,
+                rm_args,
+                run_cmd=run_cmd,
+                timeout=timeout,
+            )
+            if rm_rc == 0:
+                removed = True
+            elif "main working tree" in (rm_stderr or rm_out).lower():
+                return WorktreeRemoveResult(
+                    removed=False,
+                    blocked=True,
+                    reason="main_worktree",
+                    error=f"{wt_abs}: {(rm_stderr or rm_out).strip()}",
+                    stderr=rm_stderr,
+                    returncode=rm_rc,
+                )
+            elif rmtree_fallback and force and _can_rmtree_worktree(wt_abs):
+                shutil.rmtree(wt_abs, ignore_errors=True)
+                removed = not wt_abs.exists()
+                if not removed:
+                    err_detail = (rm_stderr or rm_out).strip() or "git worktree remove failed"
+                    rm_error = f"{wt_abs}: {err_detail}"
+            else:
+                err_detail = (rm_stderr or rm_out).strip() or "git worktree remove failed"
+                rm_error = f"{wt_abs}: {err_detail}"
+
+        if not removed:
+            return WorktreeRemoveResult(
+                removed=False,
+                blocked=False,
+                reason="git_worktree_remove_failed",
+                error=rm_error,
+                stderr=rm_stderr,
+                returncode=rm_rc,
+                pruned=False,
+                already_absent=False,
+            )
+
+        if cleanup_empty_parent:
+            _worktree_parent_cleanup(wt_abs)
+
+        post_errors: list[str] = []
+        post_stderr = ""
+        pruned = False
+        if prune_after:
+            prune_rc, prune_out, prune_err = _exec_git_cmd(
+                repo_abs,
+                ["worktree", "prune"],
+                run_cmd=run_cmd,
+                timeout=timeout,
+            )
+            if prune_rc == 0:
+                pruned = True
+            else:
+                prune_detail = (prune_err or prune_out).strip() or "git worktree prune failed"
+                post_errors.append(f"git worktree prune: {prune_detail}")
+                if prune_err:
+                    post_stderr = prune_err
+
+        if delete_branch:
+            del_rc, del_out, del_err = _exec_git_cmd(
+                repo_abs,
+                ["branch", "-D", "--", delete_branch],
+                run_cmd=run_cmd,
+                timeout=timeout,
+            )
+            if del_rc != 0:
+                del_detail = (del_err or del_out).strip() or f"git branch -D {delete_branch} failed"
+                post_errors.append(f"{delete_branch}: {del_detail}")
+                if del_err:
+                    post_stderr = f"{post_stderr}\n{del_err}".strip() if post_stderr else del_err
+
+        final_error = "; ".join(post_errors)
+        final_stderr = post_stderr if post_stderr else rm_stderr
+        return WorktreeRemoveResult(
+            removed=True,
+            blocked=False,
+            reason="",
+            error=final_error,
+            stderr=final_stderr,
+            returncode=rm_rc,
+            pruned=pruned,
+            already_absent=already_absent,
+        )
+    except BaseException:
+        exc_info = sys.exc_info()
+        raise
+    finally:
+        guard_cm.__exit__(*exc_info)
 
 
 def _registrations(repo: Path) -> list[_Registration]:
@@ -394,9 +871,25 @@ def _unique_commits(repo: Path, branch: str, target_oid: str, base_oid: str) -> 
 
 def _worktree_parent_cleanup(path: Path) -> None:
     parent = path.parent
-    if parent.name.startswith("hflow-") and _safe_path(parent):
+    if parent.is_symlink() or path.is_symlink() or ".." in parent.parts:
+        return
+    candidate = parent
+    if not _safe_path(candidate):
         try:
-            parent.rmdir()
+            resolved = parent.resolve(strict=False)
+        except OSError:
+            return
+        raw_str = str(parent)
+        if (
+            _safe_path(resolved)
+            and resolved.name == parent.name
+            and raw_str.startswith(("/var/", "/tmp/"))
+            and str(resolved) == f"/private{raw_str}"
+        ):
+            candidate = resolved
+    if candidate.name.startswith("hflow-") and _safe_path(candidate):
+        try:
+            candidate.rmdir()
         except OSError:
             pass
 
@@ -618,29 +1111,22 @@ def _apply_git_plan(
     if any(entry.path == path for entry in registrations[1:]):
         # Final live reload + removal serialized under remove_guard (when supplied) so no
         # concurrent promotion can commit between reloading SQLite and executing git worktree remove.
-        from contextlib import nullcontext
-
-        guard_cm = remove_guard(path) if callable(remove_guard) else nullcontext(None)
-        with guard_cm as guarded_extra:
-            if callable(remove_guard):
-                final_extra = guarded_extra
-            elif callable(extra_active_paths_fn):
-                final_extra = extra_active_paths_fn()
-            else:
-                final_extra = ()
-            if final_extra is None:
-                report.kept_paths.append(str(path))
-                raise OSError(f"{path}: unable to reload live protected paths before worktree removal")
-            if final_extra:
-                final_active = tuple(_tree_path(repo, str(p)).resolve() for p in final_extra if str(p))
-                if any(_overlaps(path, protected) for protected in final_active):
-                    report.kept_paths.append(str(path))
-                    raise OSError(f"{path}: worktree gained protected path before removal (active_path)")
-            args = ["--force"] if plan.discard_unmerged else []
-            result = _git(repo, "worktree", "remove", *args, "--", str(path))
-        if result.returncode:
+        rm_result = safe_remove_worktree(
+            repo,
+            path,
+            force=plan.discard_unmerged,
+            skip_promoted_guard=(remove_guard is None),
+            remove_guard=remove_guard,
+            extra_active_paths_fn=extra_active_paths_fn,
+            check_registered=False,
+            timeout=30.0,
+        )
+        if not rm_result.removed:
             report.kept_paths.append(str(path))
-            raise OSError(f"{path}: {result.stderr.strip() or 'git worktree remove failed'}")
+            raise OSError(
+                rm_result.error
+                or f"{path}: {rm_result.stderr.strip() or 'git worktree remove failed'}"
+            )
         paths = report.removed_worktrees if present else report.pruned_registrations
         paths.append(str(path))
     _worktree_parent_cleanup(path)
@@ -1163,16 +1649,11 @@ def plan_stop_run(
 
 def _make_stop_remove_guard(ledger: Any, errors: list[str]) -> Callable[[Path], Any]:
     """Build a ``remove_guard`` context manager holding ``LOCK_EX`` across live promotion checks."""
-    from contextlib import contextmanager
     from . import ledger as _ledger_mod, prune as _prune_mod
 
     @contextmanager
     def _stop_remove_guard(_wt_path: Path):
-        if ledger is not None:
-            raw_db = getattr(ledger, "db_path", None)
-            lock_paths = [Path(raw_db)] if raw_db is not None else []
-        else:
-            lock_paths = [_prune_mod._default_db_path()]
+        lock_paths = _prune_mod._resolve_guard_db_paths(ledger=ledger)
         if lock_paths:
             try:
                 lcm = _ledger_mod.ledger_io_lock(lock_paths, exclusive=True)

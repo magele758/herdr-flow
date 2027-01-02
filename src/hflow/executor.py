@@ -39,7 +39,7 @@ _FAST_ABORT_CLOSE_WORKERS = 8
 
 
 class _PromotedWorktreeProtectedError(RuntimeError):
-    """Raised when a worktree holds a ledger-recorded promoted research destination."""
+    """Raised when the shared worktree removal guard preserves a worktree."""
 
 
 def _wait_or_sleep(stop_event: threading.Event | None, seconds: float) -> bool:
@@ -3235,25 +3235,24 @@ class HerdrFleetWorkerExecutor:
         return out or "", err or ""
 
     def _remove_worktree(self, path: str, repo: str) -> None:
-        from . import prune as _prune_mod
+        from . import worktree_gc
 
         with self._lock:
             if path not in self._worktrees:
                 return
-        with _prune_mod.guarded_worktree_remove_lock(path, ledger=self.ledger) as (
-            allowed_rm,
-            block_reason,
-        ):
-            if not allowed_rm:
-                raise _PromotedWorktreeProtectedError(
-                    f"Preserved worktree {path}: {block_reason}"
-                )
-            registered = _git_output(repo, "worktree", "list", "--porcelain", "-z").split("\0")
-            if f"worktree {path}" in registered:
-                _git_output(repo, "worktree", "remove", "--force", "--", path)
-            with self._lock:
-                self._worktrees.pop(path, None)
-                self._worktree_meta.pop(path, None)
+        res = worktree_gc.safe_remove_worktree(
+            repo, path, force=True, ledger=self.ledger, check_registered=True,
+            run_cmd=lambda argv: _git(repo, *argv[1:]),
+        )
+        if res.blocked:
+            if res.reason == "promoted_research_check_failed":
+                raise OSError(res.error)
+            raise _PromotedWorktreeProtectedError(f"Preserved worktree {path}: {res.reason or res.error}")
+        if not res.removed:
+            raise RuntimeError(res.stderr.strip() or res.error)
+        with self._lock:
+            self._worktrees.pop(path, None)
+            self._worktree_meta.pop(path, None)
 
     def _is_unmodified_worktree(self, path: str, base_sha: str) -> bool:
         if not base_sha or not Path(path).is_dir():

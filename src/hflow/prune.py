@@ -266,11 +266,6 @@ def _parse_promotion_payload(
     return targets
 
 
-def _promotion_digests(payload: Any) -> list[str]:
-    """Only the producer's surviving SHA list backed by concrete destinations is valid."""
-    return [sha for _repo, _dest, sha in _parse_promotion_payload(payload, fallback_repo="__any__")]
-
-
 def _matches_promoted_destination(
     repo_root: str,
     dest_rel: str,
@@ -1135,20 +1130,6 @@ def _note_dir(media: Path) -> Path:
     return parent
 
 
-def _pid_is_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except PermissionError:
-        return True
-    except ProcessLookupError:
-        return False
-    except OSError:
-        return False
-
-
 def _dead_coordinator_run(
     runs_dirs: list[Path],
     run_id: str,
@@ -1678,20 +1659,6 @@ def _merge_ledger_runs(
                 active_ids.append(run_id)
 
 
-def _merge_ledger_ownership(
-    view: Any,
-    active_set: set[str],
-    active_ids: list[str] | None,
-    mapping: dict[tuple[str, str, bool], str],
-    known_runs: set[str],
-    active_alias_owners: dict[str, str] | None = None,
-) -> None:
-    _merge_ledger_runs(view, active_set, active_ids, known_runs)
-    extra, _map_errors = _ledger_tid_to_run(view, active_set, None, active_alias_owners)
-    for host_key, run_id in extra.items():
-        _remember_terminal_owner(mapping, host_key, run_id, active_set)
-
-
 def _unquote_assignment(value: str) -> str:
     text = str(value or "").strip()
     if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
@@ -1788,28 +1755,6 @@ def _load_foreign_ledger_views(
         cache[key] = view
         views.append(view)
     return views, unreadable
-
-
-def _bind_foreign_ledgers(
-    paths: list[str],
-    known_db_paths: set[str],
-    cache: dict[str, Any],
-    active_set: set[str],
-    active_ids: list[str] | None,
-    mapping: dict[tuple[str, str, bool], str],
-    known_runs: set[str],
-    errors: list[str],
-    active_alias_owners: dict[str, str] | None = None,
-) -> bool:
-    """Load ledgers named by the terminal. False when one cannot be read."""
-    views, unreadable = _load_foreign_ledger_views(paths, known_db_paths, cache, errors)
-    for view in views:
-        _merge_ledger_runs(view, active_set, active_ids, known_runs)
-    for view in views:
-        extra, _map_errors = _ledger_tid_to_run(view, active_set, None, active_alias_owners)
-        for host_key, run_id in extra.items():
-            _remember_terminal_owner(mapping, host_key, run_id, active_set)
-    return not unreadable
 
 
 def _default_hflow_home() -> Path:
@@ -3863,6 +3808,40 @@ def _collect_protected_research_from_ledger_or_default(
     return protected_paths, protected_inodes
 
 
+def _resolve_guard_db_paths(
+    *,
+    ledger: Any = None,
+    db_paths: Sequence[Path] | None = None,
+) -> list[Path]:
+    """Resolve the ledger DB path(s) to lock for promoted-research worktree guards."""
+    if db_paths is not None:
+        return [Path(p) for p in db_paths]
+    if ledger is not None:
+        raw_db = getattr(ledger, "db_path", None)
+        return [Path(raw_db)] if raw_db is not None else []
+    return [_default_db_path()]
+
+
+def _reload_live_protected_research(
+    opened: Any,
+    errors: list[str],
+    *,
+    context: str = "",
+) -> tuple[set[Path], set[tuple[int, int]]] | None:
+    """Reload a ``_LedgerView`` if changed and collect live promoted destinations fail-closed."""
+    if isinstance(opened, _LedgerView):
+        reload_errs, blocked = opened.reload_from_disk(if_changed=True)
+        errors.extend(reload_errs)
+        if blocked:
+            return None
+    try:
+        return _collect_protected_research_destinations(opened, {}, raise_on_error=True)
+    except OSError as exc:
+        suffix = f" ({context})" if context else ""
+        errors.append(f"live research protection check failed{suffix}: {exc}")
+        return None
+
+
 @contextmanager
 def guarded_worktree_remove_lock(
     worktree: Path | str,
@@ -3878,14 +3857,7 @@ def guarded_worktree_remove_lock(
     """
     from . import ledger as ledger_mod, worktree_gc
 
-    if db_paths is not None:
-        lock_paths = [Path(p) for p in db_paths]
-    elif ledger is not None:
-        raw_db = getattr(ledger, "db_path", None)
-        lock_paths = [Path(raw_db)] if raw_db is not None else []
-    else:
-        lock_paths = [_default_db_path()]
-
+    lock_paths = _resolve_guard_db_paths(ledger=ledger, db_paths=db_paths)
     lock_cm = ledger_mod.ledger_io_lock(lock_paths, exclusive=True) if lock_paths else nullcontext()
     with lock_cm:
         prot_paths, _ = _collect_protected_research_from_ledger_or_default(
@@ -3951,20 +3923,11 @@ def _make_research_delete_guard(
             yield "lock_failed"
             return
         try:
-            if isinstance(opened, _LedgerView):
-                reload_errs, blocked = opened.reload_from_disk(if_changed=True)
-                errors.extend(reload_errs)
-                if blocked:
-                    yield "reload_blocked"
-                    return
-            try:
-                live_paths, live_inodes = _collect_protected_research_destinations(
-                    opened, {}, raise_on_error=True,
-                )
-            except OSError as exc:
-                errors.append(f"live research protection check failed ({target_path}): {exc}")
+            reloaded = _reload_live_protected_research(opened, errors, context=str(target_path))
+            if reloaded is None:
                 yield "reload_blocked"
                 return
+            live_paths, live_inodes = reloaded
             if (live_paths or live_inodes) and _overlaps_protected_research(
                 target_path, live_paths, live_inodes,
             ):
@@ -4808,18 +4771,10 @@ def _apply_git_gc(
         remove_guard = None
         if not include_research_artifacts and opened is not None:
             def _live_protected_research_paths() -> tuple[str, ...] | None:
-                if isinstance(opened, _LedgerView):
-                    reload_errs, blocked = opened.reload_from_disk(if_changed=True)
-                    errors.extend(reload_errs)
-                    if blocked:
-                        return None
-                try:
-                    live_paths, _live_inodes = _collect_protected_research_destinations(
-                        opened, {}, raise_on_error=True,
-                    )
-                except OSError as exc:
-                    errors.append(f"live research protection check failed: {exc}")
+                reloaded = _reload_live_protected_research(opened, errors)
+                if reloaded is None:
                     return None
+                live_paths, _live_inodes = reloaded
                 return tuple(str(p) for p in live_paths)
 
             @contextmanager

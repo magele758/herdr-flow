@@ -6553,12 +6553,7 @@ class FormationOrchestrator:
                     if callable(remove_worktree):
                         remove_worktree(work_dir, self.repo)
                     elif _is_repository(work_dir):
-                        with prune.guarded_worktree_remove_lock(work_dir, ledger=self.ledger) as (
-                            allowed_rm,
-                            _block_reason,
-                        ):
-                            if allowed_rm:
-                                _git(self.repo, "worktree", "remove", "--force", "--", work_dir)
+                        worktree_gc.safe_remove_worktree(self.repo, work_dir, force=True, ledger=self.ledger)
                 except (OSError, RuntimeError, subprocess.SubprocessError):
                     pass
 

@@ -548,12 +548,14 @@ hflow compute clear-cache --repo .                        # 清理当前仓库�
   - **远端 `git bundle` 流式回退与 `poll` 真实错误摘要**：Worker 无法直连 Git Hub（非 `255` 退出码且命中连接错误）时，`GitBranchHub.prepare_remote_worktree` 自动经 SSH `stdin` 流式导入 `git bundle`（`transport="bundle"`），跳过 hub 推送，故障转移抢救仅提交不推送（`push=False`），回收提交时经 SSH `stdout` 以 base64 bundle 拉回（`pull_remote_branch_bundle`）。`RemoteTmuxExecutor.poll` 在失败时附带去除 ANSI 的 `$marker.log` 尾部（`log_tail`）与单行摘要（最多 240 字符）写入 `error`，并在 `poll`、`read_log`、`tail`、`salvage_git_work`、`send`、`kill` 中统一透传 `wsl_distro`。
 - **远端 CoW 缓存**：Linux SSH worktree 检出成功后，若 `~/.hflow-worktrees/<slug>/.warm-cache` 存在，会尽力用 `cp -a --reflink=always` 水合其中被 git 忽略的顶层及下一层 `node_modules`、`dist`、`build`、`out`。文件系统不支持 reflink 时，依赖回退为符号链接，构建产物做有界复制或干净跳过。水合不向 stdout 输出，也不导致 worktree 创建失败。`HFLOW_WORKSPACE_HYDRATION=off` 关闭该行为。
 - **OPC OS 与 v1 兼容**：`--json-events` 输出 NDJSON 生命周期事件流；全面兼容 v2 `ExecutionSpec`（`repoPath`、`verifyCommand`、`qaPolicy`、`closeoutPolicy`）与 v1 `spawn` 批次。
-- **零依赖单文件分发**：刻意**不是** `pip install` 包。[`scripts/build.py`](scripts/build.py) 将全部 **41 个纯标准库模块** 打进单个自包含可执行文件（`dist/hflow` → `~/.local/bin/hflow`，约 **4.9 MB**），内嵌 SHA-256 构建清单（`hflow --build-info`），原子替换并留存 `hflow.prev` 备份，同步 Skill/规则并安装两款 Herdr Mod（`mods/hflow-graph/` 与 `mods/hflow-workers/`，本机检测到 `herdr-app` 时自动执行 `herdr-app check` 校验）。
+- **零依赖单文件分发**：刻意**不是** `pip install` 包。[`scripts/build.py`](scripts/build.py) 将全部 **45 个纯标准库模块** 打进单个自包含可执行文件（`dist/hflow` → `~/.local/bin/hflow`，约 **4.9 MB**），内嵌 SHA-256 构建清单（`hflow --build-info`），原子替换并留存 `hflow.prev` 备份，同步 Skill/规则并安装两款 Herdr Mod（`mods/hflow-graph/` 与 `mods/hflow-workers/`，本机检测到 `herdr-app` 时自动执行 `herdr-app check` 校验）。
 
 ### 项目级研究文档沉淀（`hflow research`）
 
 将调研、架构设计、RFC 与分析报告沉淀在目标仓库内，避免散落在临时或工具私有目录：
 
+- **模块化实现**：`research.py` 是兼容门面，重导出公开研究 API。实现分布在 `research_io.py`（路径策略、fd 锚定文件操作与同步）、`research_index.py`（主题元数据与生成的 `INDEX.md`）、`research_ops.py`（主题初始化与主控沉淀）以及 `research_lifecycle.py`（简报上下文、worktree 发现、审计与抢救）。
+- **统一 worktree 删除**：`worktree_gc.safe_remove_worktree()` 是带锁保护的统一删除原语，供 GC、closeout、executor、formations、v1 close 与 retro 共用。它持有已沉淀研究保护锁（或调用方提供的 `remove_guard`），复核受保护路径后再执行 `git worktree remove`。
 - **7 级目录解析与路径围栏**：按优先级从高到低解析项目研究目录：`--research-dir` > `ExecutionSpec.research.root_dir` > `HFLOW_RESEARCH_DIR` > 仓库 `.hflow/research.json` > 命中的 `$HFLOW_HOME/rules/<pack>/rule.json` > `$HFLOW_HOME/config.json` 的 `research` > `docs/research`。配置文件（`.hflow/research.json`、`rule.json`、`$HFLOW_HOME/config.json`）、`ExecutionSpec.research.root_dir` 与 `HFLOW_RESEARCH_DIR` 拒绝绝对路径；CLI `--research-dir` 支持工作区内绝对路径（归一化为仓库相对路径），且所有读写仍执行逐层 `O_NOFOLLOW` 围栏，拒绝 `..`、符号链接与禁用目录。（提示：`qa_closeout.py` 与 `delivery.py` 在脏树暂存/自动提交时会忽略 `.hflow/`，如需共享 `.hflow/research.json` 请显式提交到 Git。）
 - **标准主题结构与幂等索引**：主题目录固定为 `<research_dir>/<YYYY-MM-DD>-<slug>/`，含受限 YAML 1.2 frontmatter、`SUMMARY.md`（发布与索引扫描均受 **16 MiB** 上限约束；手工放入的 `>16 MiB` 摘要会在扫描索引时跳过，但不阻塞后续无关文档沉淀或更小摘要的 `--overwrite` 替换）与哨兵围栏管理的幂等 `INDEX.md`（`<!-- hflow-research-index:start -->` / `<!-- hflow-research-index:end -->`）。刷新已有 `INDEX.md` 依赖文件系统原子交换（macOS `renameatx_np` `RENAME_SWAP` / Linux `renameat2` `RENAME_EXCHANGE`），底层不支持时 fail-closed 拒绝覆写以防丢失并发保存。通过 `hflow research init <slug>|list|show <topic>|index|promote` 管理（`list` 与 `show <topic> [--full] [--doc]` 属于 Worker 只读数据面；`init <slug>`（其 `--doc` 在 `--dry-run` 与落盘前均拒绝 `SUMMARY.md` 及 `SUMMARY.md/*` 嵌套子路径）、`index [--check]`、`promote` 仅限主控）。`promote --topic <id|slug>`（配 `--create` 可新建主题）支持从 run 产物/笔记（`--from-run`、`--artifact`、`--task`、`--kind`、`--include-notes`）、隔离 worktree（`--from-worktree`、`--path`、`--include-ignored`）或外部文件（`--from`、`--as`、`--assets-subdir` / `--no-assets-subdir`）沉淀，内置 SHA-256 幂等去重、冲突策略（`--overwrite` / `--rename-on-conflict`）、`--dry-run` 预览与隐私检查（`--privacy-check block|warn|off`）；`research.promoted` 账本事件严格执行单条 12 KiB UTF-8 JSON 预算（大批量自动分片，单条超限或会被账本截断时在写盘前 fail-closed 中止）；本机默认策略通过 `hflow config set-research` 配置。
 - **简报规范与连续上下文注入**：非 mock Worker 简报自动注入按角色和写范围定制的 `[项目内研究文档沉淀规范]`，严禁将报告写入 `.claude/`、`~/.claude/plans/`、宿主 `brain/scratch`、`/tmp` 等目录；可在 `ExecutionSpec.research` / `.hflow/research.json` / `rule.json` / `$HFLOW_HOME/config.json` 中可选设置 `research.topic_slug`（`topicSlug`，须为 `<research_dir>` 下的单个安全目录名，严格校验防路径逃逸）以引导 Worker 写入指定主题目录，也可在 `ExecutionSpec` 中设置可选的 `designDocPath`（`design_doc_path`）将设计文档路径直接附入简报目标；非 `qa_fix`、非 mock Worker 还会注入有界且已脱敏的只读 `[项目已有研究索引摘要]`（由扫描 `<research_dir>` 下各主题 frontmatter/元数据生成，默认 `max_context_topics=8`、`max_context_chars=1600`，可用 `HFLOW_RESEARCH_CONTEXT=0|1` 覆盖）。
@@ -919,7 +921,7 @@ hflow ui --run "$RUN_ID"
 <summary><strong>目录结构与 Makefile 目标</strong></summary>
 
 ```text
-src/hflow/                # 41 个纯标准库模块，单文件打包至 ~/.local/bin/hflow
+src/hflow/                # 45 个纯标准库模块，单文件打包至 ~/.local/bin/hflow
   __init__.py             包入口与版本元信息
   contracts.py            冻结 v3 数据类、退出码、GraphSnapshot v1 与用户配置
   executor_manifest.py    6-CLI 声明式执行器清单注册表与安全本机 JSON 覆盖
@@ -945,11 +947,15 @@ src/hflow/                # 41 个纯标准库模块，单文件打包至 ~/.loc
   model_stack.py          自适应模型发现、排序、固定、漂移检测与目录缓存
   config_ui.py            本机回环可视化配置中心
   repo_rules.py           私有仓库规则引擎（5 个生命周期阶段与自主交付规则）
-  research.py             项目级研究文档沉淀、7 级目录解析、INDEX.md 索引、提升与抢救
+  research_io.py          研究路径策略、fd 锚定文件操作与同步
+  research_index.py       主题元数据、frontmatter 扫描与 INDEX.md 生成
+  research_ops.py         主题初始化与主控沉淀流程
+  research_lifecycle.py   简报上下文、worktree 发现、审计与抢救
+  research.py             项目级研究 API 兼容门面（重导出子模块）
   ui_verify.py            UI / 工作流录屏、Stage 0 预检与媒体门禁
   ui_review.py            隔离只读多模态录像审查
   prune.py                计划优先的磁盘与终端回收：UI 草稿、过期录像、孤儿活跃与已结束 Herdr 终端（hc rm）及临时目录
-  worktree_gc.py          协调器活性检测、安全 Git worktree/分支回收、死亡 run 自愈、v3 优雅停止与 SIGKILL 看门狗
+  worktree_gc.py          协调器活性检测、安全 Git worktree/分支回收、统一带锁 safe_remove_worktree()、死亡 run 自愈、v3 优雅停止与 SIGKILL 看门狗
   agy_discovery.py        本机 Herdr agy 终端发现、会话 UUID 识别与重载规划
   agy_switch.py           官方 agy OAuth 切号与并发优雅重载 Herdr 终端
   graph.py                只读 GraphSnapshot v1 投影与跨波 Pipe 血缘推导
