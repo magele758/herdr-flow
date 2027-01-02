@@ -33,7 +33,9 @@ from .contracts import (
     TaskBoard,
     VerdictComparison,
     WriteClaim,
+    aggregate_audit_subscores,
     new_id,
+    normalize_audit_subscores,
 )
 from .ledger import Ledger
 from .workspace_hydration import hydrate_workspace, resolve_hydration_policy
@@ -410,6 +412,43 @@ def _defect_list(value: Any) -> list[str]:
     return out
 
 
+_DEFECT_PRIORITY = re.compile(r"^\s*(?:\[\s*P([0-3])\s*\]|P([0-3])\b)\s*[:：-]?\s*", re.IGNORECASE)
+
+
+def _merged_defects(data: dict[str, Any]) -> list[str]:
+    """Keep flat order, filling in missing labels and retaining explicit P0s."""
+    flat = _defect_list(data.get("defects"))
+    buckets = (("blocking_defects", "0"), ("blocking_p0", "0"), ("advisory_defects", "1"), ("advisory_p1", "1"))
+    if not any(data.get(key) for key, _ in buckets):
+        return flat
+
+    defects: dict[str, str] = {}
+
+    def add(text: str, default: str = "") -> None:
+        # Formations may already have prefixed a labeled item with its bucket.
+        body = text.strip()
+        priority = ""
+        while label := _DEFECT_PRIORITY.match(body):
+            if priority != "0":
+                priority = label[1] or label[2]
+                text = body
+            body = body[label.end():].strip()
+        if not priority and default:
+            priority = default
+            text = f"[P{default}] {body}"
+        previous = defects.get(body)
+        if previous is None or previous.strip() == body or priority == "0":
+            defects[body] = text
+
+    for item in flat:
+        add(item)
+    for key, default in buckets:
+        value = data.get(key)
+        for item in _defect_list([value] if isinstance(value, str) else value):
+            add(item, default)
+    return list(defects.values())
+
+
 def parse_strict_verdict_json(
     raw_text: str,
     *,
@@ -442,8 +481,16 @@ def parse_strict_verdict_json(
             raise ValueError("passed and decision must be JSON booleans")
         if data["passed"] != data["decision"]:
             raise ValueError("decision must explicitly agree with passed")
+        raw_subscores = data.get("subscores")
+        if raw_subscores is None:
+            raw_subscores = data.get("sub_scores")
+        if raw_subscores is None:
+            raw_subscores = data.get("dimension_scores")
+        subscores = normalize_audit_subscores(raw_subscores, strict=True) if raw_subscores is not None else {}
         score = data.get("score")
-        if score is not None:
+        if score is None and subscores:
+            score = aggregate_audit_subscores(subscores)
+        elif score is not None:
             if type(score) not in (float, int):
                 raise ValueError("score must be a finite JSON number")
             try:
@@ -461,14 +508,27 @@ def parse_strict_verdict_json(
     summary = data.get("summary")
     findings = data.get("findings")
     error_fingerprint = data.get("error_fingerprint")
+    diff_warning = data.get("diff_warning")
+    triage = data.get("needs_human_triage")
+    audit_round = data.get("audit_round")
+    streak = data.get("non_convergence_streak")
+    prior_verdict_id = data.get("prior_verdict_id")
+    incremental_from = data.get("incremental_from")
     return AuditVerdict(
         passed=passed, decision=decision,
         summary=summary if isinstance(summary, str) and summary else f"Audit decision: {decision}",
-        defects=_defect_list(data.get("defects")),
+        defects=_merged_defects(data),
         evidence_refs=_string_list(data.get("evidence_refs")),
         findings=[item for item in findings if isinstance(item, dict)] if isinstance(findings, list) else [],
         error_fingerprint=error_fingerprint if isinstance(error_fingerprint, str) else "",
-        score=score, **context,
+        score=score, subscores=subscores,
+        diff_warning=diff_warning if isinstance(diff_warning, str) else "",
+        needs_human_triage=triage if isinstance(triage, dict) else None,
+        audit_round=audit_round if type(audit_round) is int else 1,
+        non_convergence_streak=streak if type(streak) is int else 0,
+        prior_verdict_id=prior_verdict_id if isinstance(prior_verdict_id, str) else "",
+        incremental_from=incremental_from if isinstance(incremental_from, str) else "",
+        **context,
     )
 
 
