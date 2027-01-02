@@ -3963,6 +3963,32 @@ def sync_index(
     }
 
 
+def _fs_is_case_insensitive(path: Path) -> bool:
+    """Read-only empirical check whether the filesystem backing ``path`` is case-insensitive."""
+    cur = path.resolve(strict=False)
+    checked = False
+    for cand in (cur, *cur.parents):
+        name = cand.name
+        if not name or not any("A" <= ch <= "Z" or "a" <= ch <= "z" for ch in name):
+            continue
+        swapped = name.swapcase()
+        if swapped == name:
+            continue
+        try:
+            st1 = os.lstat(cand)
+            checked = True
+        except OSError:
+            continue
+        try:
+            st2 = os.lstat(cand.with_name(swapped))
+            return (st1.st_dev, st1.st_ino) == (st2.st_dev, st2.st_ino)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            continue
+    return sys.platform in ("darwin", "win32") if not checked else False
+
+
 def init_topic(
     repo_path: str | Path,
     slug: str,
@@ -4109,7 +4135,21 @@ def _init_topic_locked(
     warnings: list[str] = []
     if existed:
         existing_docs = _list_topic_documents_nofollow(resolution.workspace_root, topic_parts, warnings)
-    planned_doc_rels = sorted(set(existing_docs) | {"/".join(parts) for parts in validated_docs})
+    ci_fs = _fs_is_case_insensitive(resolution.workspace_root)
+    existing_doc_by_key: dict[str, str] = {
+        (d.casefold() if ci_fs else d): d for d in existing_docs
+    }
+    effective_validated_docs: list[tuple[str, ...]] = []
+    effective_doc_rels: set[str] = set(existing_docs)
+    for doc_parts in validated_docs:
+        rel = "/".join(doc_parts)
+        key = rel.casefold() if ci_fs else rel
+        if key in existing_doc_by_key:
+            continue
+        existing_doc_by_key[key] = rel
+        effective_doc_rels.add(rel)
+        effective_validated_docs.append(doc_parts)
+    planned_doc_rels = sorted(effective_doc_rels)
 
     # Start from existing_fm so superseded_by and custom keys survive --reuse
     meta: dict[str, Any] = dict(existing_fm)
@@ -4140,12 +4180,17 @@ def _init_topic_locked(
     summary_content = render_frontmatter(meta) + "\n" + body
     if not summary_content.endswith("\n"):
         summary_content += "\n"
+    summary_utf8_len = len(summary_content.encode("utf-8"))
+    if summary_utf8_len > MAX_TEXT_READ_BYTES:
+        raise ResearchPathError(
+            f"{SUMMARY_FILENAME} exceeds {MAX_TEXT_READ_BYTES} byte limit ({summary_utf8_len} bytes)"
+        )
 
     summary_rel = f"{resolution.relative_dir}/{topic_id}/{SUMMARY_FILENAME}"
     created_files: list[str] = []
     if not summary_exists:
         created_files.append(summary_rel)
-    for doc_parts in validated_docs:
+    for doc_parts in effective_validated_docs:
         full_doc_parts = (*topic_parts, *doc_parts)
         doc_exists, doc_is_sym = _lstat_contained_exists(resolution.workspace_root, full_doc_parts)
         if doc_is_sym:
@@ -4197,7 +4242,7 @@ def _init_topic_locked(
         if not prosp_init_derived_title:
             first_md = next((d for d in prosp_init_docs if d.lower().endswith(".md")), "")
             if first_md:
-                stub_rels = {"/".join(parts) for parts in validated_docs}
+                stub_rels = {"/".join(parts) for parts in effective_validated_docs}
                 raw_md = ""
                 try:
                     raw_md = read_regular_contained(
@@ -4280,7 +4325,7 @@ def _init_topic_locked(
         summary_content,
         exclusive=(not reuse),
     )
-    for doc_parts in validated_docs:
+    for doc_parts in effective_validated_docs:
         full_doc_parts = (*topic_parts, *doc_parts)
         try:
             fd, _ = open_regular_contained_nofollow(resolution.workspace_root, full_doc_parts)
@@ -5123,10 +5168,10 @@ def promote_research(
             for attempt in attempts:
                 if str(attempt.get("host") or "local") not in ("", "local"):
                     continue
-                wt_str = str(attempt.get("work_dir") or "").strip()
-                if not wt_str:
+                raw_wt = attempt.get("work_dir")
+                if not isinstance(raw_wt, str) or not raw_wt.strip() or "\0" in raw_wt:
                     continue
-                wt_path = Path(wt_str).expanduser()
+                wt_path = Path(raw_wt).expanduser()
                 if wt_path.is_symlink() or not wt_path.is_dir():
                     continue
                 wt_resolved = wt_path.resolve()
@@ -5561,15 +5606,32 @@ def _execute_promote_phases_2_and_3(
     # Phase 2b: Pre-render prospective SUMMARY.md & INDEX.md row and run privacy scan BEFORE any writes
     summary_parts = (*topic_parts, SUMMARY_FILENAME)
     has_sum_on_disk = False
+    existing_summary_oversized = False
+    raw_summary_disk_bytes = b""
     raw_summary_disk = ""
     if not topic_created:
         try:
-            raw_summary_disk = read_regular_contained(
+            raw_summary_disk_bytes = read_regular_contained(
                 resolution.workspace_root, summary_parts,
-            ).decode("utf-8", errors="replace")
+            )
+            raw_summary_disk = raw_summary_disk_bytes.decode("utf-8", errors="replace")
             has_sum_on_disk = True
         except FileNotFoundError:
             has_sum_on_disk = False
+        except ResearchPathError:
+            # Distinguish a manually placed oversized (>16 MiB) SUMMARY.md regular file from
+            # symlinks/special files so oversized summaries never brick follow-up promotions.
+            try:
+                s_fd, s_info = open_regular_contained_nofollow(resolution.workspace_root, summary_parts)
+                os.close(s_fd)
+            except FileNotFoundError:
+                has_sum_on_disk = False
+            else:
+                if s_info.st_size > MAX_TEXT_READ_BYTES:
+                    existing_summary_oversized = True
+                    has_sum_on_disk = True
+                else:
+                    raise
 
     promoted_summary_plan = next(
         (
@@ -5584,12 +5646,16 @@ def _execute_promote_phases_2_and_3(
         raw_summary = promoted_summary_plan.cand.data.decode("utf-8", errors="replace")
         fm, body = parse_frontmatter(raw_summary)
         has_sum = True
-    elif has_sum_on_disk:
+    elif has_sum_on_disk and not existing_summary_oversized:
         raw_summary = raw_summary_disk
         fm, body = parse_frontmatter(raw_summary)
         has_sum = True
     else:
         raw_summary, fm, body, has_sum = "", {}, "", False
+        if existing_summary_oversized:
+            warnings.append(
+                f"Skipped updating oversized {SUMMARY_FILENAME} (exceeds {MAX_TEXT_READ_BYTES} bytes)"
+            )
 
     prospective_docs = sorted(
         set(existing_disk_docs)
@@ -5653,16 +5719,21 @@ def _execute_promote_phases_2_and_3(
         if not prospective_summary.endswith("\n"):
             prospective_summary += "\n"
 
-    will_write_summary = (has_sum or topic_created) and (meta_changed or not has_sum_on_disk)
-    eff_summary_bytes = (
-        prospective_summary.encode("utf-8")
-        if will_write_summary
-        else (raw_summary_disk.encode("utf-8") if has_sum_on_disk else b"")
+    will_write_summary = (has_sum or topic_created) and (
+        meta_changed or not has_sum_on_disk or promoted_summary_plan is not None
     )
-    prosp_summary_readable = bool(
-        (has_sum or topic_created)
-        and len(eff_summary_bytes) <= MAX_TEXT_READ_BYTES
-    )
+    prospective_summary_utf8_len = len(prospective_summary.encode("utf-8")) if will_write_summary else 0
+    if will_write_summary and prospective_summary_utf8_len > MAX_TEXT_READ_BYTES:
+        raise ResearchPathError(
+            f"{SUMMARY_FILENAME} exceeds {MAX_TEXT_READ_BYTES} byte limit "
+            f"({prospective_summary_utf8_len} bytes)"
+        )
+    if will_write_summary:
+        prosp_summary_readable = True
+    elif has_sum_on_disk and not existing_summary_oversized:
+        prosp_summary_readable = len(raw_summary_disk_bytes) <= MAX_TEXT_READ_BYTES
+    else:
+        prosp_summary_readable = False
     topic_dir_date = ""
     _tdm = _DATE_PREFIX_RE.fullmatch(topic_id)
     if _tdm:
@@ -6820,10 +6891,10 @@ def audit_run_research(
         for attempt in attempts:
             if str(attempt.get("host") or "local") not in ("", "local"):
                 continue
-            wt_str = str(attempt.get("work_dir") or "").strip()
-            if not wt_str:
+            raw_wt = attempt.get("work_dir")
+            if not isinstance(raw_wt, str) or not raw_wt.strip() or "\0" in raw_wt:
                 continue
-            wt_path = Path(wt_str).expanduser()
+            wt_path = Path(raw_wt).expanduser()
             if wt_path.is_symlink() or not wt_path.is_dir():
                 continue
             wt_resolved = wt_path.resolve()

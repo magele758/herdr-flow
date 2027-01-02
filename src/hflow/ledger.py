@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
@@ -985,19 +985,26 @@ class Ledger:
         self.runs_root = Path(runs_root) if runs_root else (self.db_path.parent / "runs")
         if self._read_only:
             return
-        if not self.db_path.parent.is_dir():
-            # Hold LOCK_SH on the nearest existing ancestor while creating db_path.parent
-            # AND initializing the DB so concurrent prune --apply holding LOCK_EX on that
-            # ancestor cannot miss a first-time ledger creation + promotion.
-            with ledger_io_lock(self.db_path, exclusive=False):
-                self.db_path.parent.mkdir(parents=True, exist_ok=True)
-                self.runs_root.mkdir(parents=True, exist_ok=True)
-                with ledger_io_lock(self.db_path, exclusive=False):
-                    self._initialize_database()
-        else:
+        with ExitStack() as stack:
+            target_parent = self.db_path.expanduser().resolve(strict=False).parent
+            # Stepwise hand-over-hand directory creation & LOCK_SH locking (shallow -> deep)
+            # so a concurrent prune --apply can never acquire LOCK_EX on an unlocked newly
+            # created intermediate directory while multi-level mkdir is still in progress.
+            while not target_parent.is_dir():
+                anc, _ = _nearest_existing_dir(target_parent)
+                stack.enter_context(ledger_io_lock(anc / "ledger.db", exclusive=False))
+                try:
+                    rel_parts = target_parent.relative_to(anc).parts
+                except ValueError:
+                    break
+                if not rel_parts:
+                    break
+                next_dir = anc / rel_parts[0]
+                next_dir.mkdir(exist_ok=True)
+                stack.enter_context(ledger_io_lock(next_dir / "ledger.db", exclusive=False))
+            stack.enter_context(ledger_io_lock(self.db_path, exclusive=False))
             self.runs_root.mkdir(parents=True, exist_ok=True)
-            with ledger_io_lock(self.db_path, exclusive=False):
-                self._initialize_database()
+            self._initialize_database()
 
     def _initialize_database(self) -> None:
         with closing(self._connect()) as db:

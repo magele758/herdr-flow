@@ -6070,7 +6070,7 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         huge_src.write_text(huge_payload, encoding="utf-8")
         self.assertGreater(huge_src.stat().st_size, research.MAX_TEXT_READ_BYTES)
         with patch.object(research, "_rename_swap_at", return_value=False):
-            with self.assertRaisesRegex(research.ResearchPathError, "Atomic exchange unavailable"):
+            with self.assertRaisesRegex(research.ResearchPathError, "exceeds .* byte limit"):
                 research.promote_research(
                     self.repo,
                     topic_ref="2027-01-09-bigsum",
@@ -6531,7 +6531,7 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             orig_dd_sum + ("d" * (16 * 1024 * 1024 + 4096)) + "\n", encoding="utf-8",
         )
         with patch.object(research, "_rename_swap_at", return_value=False):
-            with self.assertRaisesRegex(research.ResearchPathError, "Atomic exchange unavailable"):
+            with self.assertRaisesRegex(research.ResearchPathError, "exceeds .* byte limit"):
                 research.promote_research(
                     self.repo, topic_ref="2027-01-01-datedrift",
                     from_paths=[huge_dd_src], target_name="SUMMARY.md", on_conflict="overwrite",
@@ -6566,7 +6566,7 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         idx.write_text("# Research Index\n\n" + research._render_index_block(stale_topics2) + "\n", encoding="utf-8")
 
         with patch.object(research, "_rename_swap_at", return_value=False):
-            with self.assertRaisesRegex(research.ResearchPathError, "Atomic exchange unavailable"):
+            with self.assertRaisesRegex(research.ResearchPathError, "exceeds .* byte limit"):
                 research.init_topic(
                     self.repo, slug="initbig", date="2027-01-10",
                     reuse=True, docs=["design-notes.md"],
@@ -6872,9 +6872,24 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             ng_l_run, "task-ngl", "att-ngl", base_sha=self.base, subject_sha=self.base,
             files=[("report", ng_l_art)],
         )
+        from hflow import ledger as hflow_ledger
+
         at_ng_del = threading.Event()
         allow_ng_del = threading.Event()
+        promo_at_lock = threading.Event()
+        promo_entered_lock = threading.Event()
         ng_promo_done = threading.Event()
+        real_ledger_io_lock = hflow_ledger.ledger_io_lock
+
+        @contextlib.contextmanager
+        def spy_ledger_io_lock(*args, **kwargs):
+            is_promo = threading.current_thread().name == "ng-promo-worker"
+            if is_promo:
+                promo_at_lock.set()
+            with real_ledger_io_lock(*args, **kwargs):
+                if is_promo:
+                    promo_entered_lock.set()
+                yield
 
         def pause_ng_del(path_arg):
             if path_arg == ng_l_victim:
@@ -6902,16 +6917,234 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             )
             ng_promo_done.set()
 
-        t_ngp = threading.Thread(target=run_ng_l_prune)
-        t_ngp.start()
-        self.assertTrue(at_ng_del.wait(timeout=5.0))
-        t_ngw = threading.Thread(target=run_ng_l_promo)
-        t_ngw.start()
-        # Real promote_research MUST block on LOCK_SH while _delete_tree holds LOCK_EX!
-        self.assertFalse(ng_promo_done.wait(timeout=0.15))
-        allow_ng_del.set()
-        t_ngp.join(timeout=10.0)
-        t_ngw.join(timeout=10.0)
+        with patch.object(hflow_ledger, "ledger_io_lock", side_effect=spy_ledger_io_lock):
+            t_ngp = threading.Thread(target=run_ng_l_prune, name="ng-prune-worker")
+            t_ngp.start()
+            self.assertTrue(at_ng_del.wait(timeout=5.0))
+            t_ngw = threading.Thread(target=run_ng_l_promo, name="ng-promo-worker")
+            t_ngw.start()
+            # Deterministically confirm promote_research finished preflight and reached promo_lock_cm,
+            # and stayed blocked on LOCK_SH while _delete_tree held LOCK_EX!
+            self.assertTrue(promo_at_lock.wait(timeout=5.0))
+            self.assertFalse(promo_entered_lock.wait(timeout=0.15))
+            self.assertFalse(ng_promo_done.is_set())
+            allow_ng_del.set()
+            t_ngp.join(timeout=10.0)
+            t_ngw.join(timeout=10.0)
+        self.assertTrue(promo_entered_lock.is_set())
         self.assertTrue(ng_promo_done.is_set())
         self.assertTrue(ng_l_rep[0].ok, ng_l_rep[0].errors)
         self.assertFalse(ng_l_victim.exists())
+
+    def test_vrd_f031_all_seven_defects(self):
+        import contextlib
+        import threading
+        from hflow import (
+            ledger as hflow_ledger,
+            prune as hflow_prune,
+        )
+
+        # P0 #1: Multi-level missing ledger parent dirs (a/b/c/ledger.db where BOTH b and c are
+        # initially absent): stepwise hand-over-hand LOCK_SH holds b immediately after creating b,
+        # so concurrent prune --apply targeting a/b/c BLOCKS on LOCK_EX(b) until Ledger.__init__
+        # creates c and initializes ledger.db, then re-targets c and reloads the initialized DB!
+        ml_root = self.root / "ml-root"
+        ml_root.mkdir()
+        ml_home = ml_root / "mid-b" / "leaf-c"
+        ml_scan = self.root / "ml-tmp-scan"
+        ml_victim = ml_scan / "hflow-ml-victim"
+        ml_victim.mkdir(parents=True)
+        ml_note = ml_victim / "note.txt"
+        ml_note.write_text("multi-level\n", encoding="utf-8")
+        old_ts_ml = time.time() - 72 * 3600
+        os.utime(ml_note, (old_ts_ml, old_ts_ml))
+        os.utime(ml_victim, (old_ts_ml, old_ts_ml))
+
+        mid_b_locked = threading.Event()
+        allow_leaf_c = threading.Event()
+        prune_at_lock = threading.Event()
+        prune_entered_lock = threading.Event()
+        real_io_lock = hflow_ledger.ledger_io_lock
+
+        @contextlib.contextmanager
+        def spy_ml_lock(paths, *, exclusive=False):
+            is_prune = threading.current_thread().name == "ml-prune"
+            if is_prune and exclusive:
+                prune_at_lock.set()
+            with real_io_lock(paths, exclusive=exclusive):
+                if is_prune and exclusive:
+                    prune_entered_lock.set()
+                # Pause Ledger.__init__ RIGHT AFTER acquiring LOCK_SH on newly created mid-b
+                # and BEFORE creating leaf-c!
+                if (
+                    not exclusive
+                    and threading.current_thread().name == "ml-ledger-init"
+                    and isinstance(paths, Path)
+                    and paths.parent.name == "mid-b"
+                    and not mid_b_locked.is_set()
+                ):
+                    mid_b_locked.set()
+                    allow_leaf_c.wait(timeout=5.0)
+                yield
+
+        ml_prune_rep: list[Any] = []
+
+        def run_ml_ledger():
+            led = Ledger(db_path=ml_home / "ledger.db", runs_root=ml_home / "runs")
+            led.create_run(self.spec, run_id="run-ml", base_sha=self.base)
+            led.update_run_status("run-ml", "completed")
+
+        def run_ml_prune():
+            pol = hflow_prune.PrunePolicy(
+                max_age_days=0.0, max_total_mb=0.0, tmp_max_age_hours=0.0,
+                tmp_dirs=[ml_scan], runs_dir=None,
+                include_media=False, include_tmp=True, include_scratch=False,
+                include_rule_evidence=False, include_terminals=False,
+                include_finished_terminals=False, include_evolve=False,
+            )
+            with patch.dict(os.environ, {"HFLOW_HOME": str(ml_home), "HFLOW_LEDGER_DB": ""}):
+                ml_prune_rep.append(hflow_prune.run_prune(pol, ledger=None, apply=True))
+
+        with patch.object(hflow_ledger, "ledger_io_lock", side_effect=spy_ml_lock):
+            t_init = threading.Thread(target=run_ml_ledger, name="ml-ledger-init")
+            t_init.start()
+            self.assertTrue(mid_b_locked.wait(timeout=5.0))
+            self.assertTrue((ml_root / "mid-b").is_dir())
+            self.assertFalse(ml_home.exists())
+            t_pr = threading.Thread(target=run_ml_prune, name="ml-prune")
+            t_pr.start()
+            # Prune MUST reach LOCK_EX(mid-b) and stay BLOCKED while Ledger.__init__ holds LOCK_SH(mid-b)!
+            self.assertTrue(prune_at_lock.wait(timeout=5.0))
+            self.assertFalse(prune_entered_lock.wait(timeout=0.15))
+            allow_leaf_c.set()
+            t_init.join(timeout=10.0)
+            t_pr.join(timeout=10.0)
+        self.assertTrue(prune_entered_lock.is_set())
+        self.assertTrue((ml_home / "ledger.db").is_file())
+        self.assertTrue(ml_prune_rep[0].ok, ml_prune_rep[0].errors)
+
+        # P0 #2: (a) Publishing >16 MiB SUMMARY.md fails closed upfront in both promote_research
+        # and init_topic; (b) A manually placed >16 MiB SUMMARY.md does NOT brick follow-up
+        # unrelated note promotions OR smaller --overwrite SUMMARY.md replacements!
+        manual_topic = self.repo / "docs/research/2027-01-11-manual-big"
+        manual_sum = manual_topic / "SUMMARY.md"
+        manual_topic.mkdir(parents=True, exist_ok=True)
+        manual_sum.write_bytes(b"# Huge Manual Summary\n" + (b"z" * (16 * 1024 * 1024 + 1024)))
+        self.assertGreater(manual_sum.stat().st_size, research.MAX_TEXT_READ_BYTES)
+        research.sync_index(self.repo)
+
+        # (b1) Adding an unrelated note succeeds cleanly with a warning (topic NOT bricked!)
+        extra_note = self.write(self.root / "extra-note.md", "# Extra Note\nFollow-up finding.\n")
+        res_extra = research.promote_research(
+            self.repo, topic_ref="2027-01-11-manual-big", from_paths=[extra_note],
+        )
+        self.assertTrue(res_extra["ok"])
+        self.assertTrue((manual_topic / "extra-note.md").is_file())
+        self.assertTrue(any("oversized" in w.lower() for w in res_extra.get("warnings", [])), res_extra)
+        self.assertGreater(manual_sum.stat().st_size, research.MAX_TEXT_READ_BYTES)
+
+        # (b2) Explicitly replacing the oversized SUMMARY.md with a smaller <=16 MiB summary succeeds!
+        small_sum = self.write(
+            self.root / "repaired-summary.md",
+            "---\nschema_version: 1\ntopic_id: 2027-01-11-manual-big\ntitle: Repaired Topic\n"
+            "date: 2027-01-11\nstatus: active\nsummary: Back under 16 MiB.\n---\n# Repaired Topic\n",
+        )
+        res_repair = research.promote_research(
+            self.repo, topic_ref="2027-01-11-manual-big",
+            from_paths=[small_sum], target_name="SUMMARY.md", on_conflict="overwrite",
+        )
+        self.assertTrue(res_repair["ok"])
+        self.assertIn("Repaired Topic", (self.repo / "docs/research/INDEX.md").read_text(encoding="utf-8"))
+
+        # P0 #3: On a case-insensitive filesystem, init_topic deduplicates differently cased stub
+        # names in preflight and creation so INDEX.md doc counts match disk 1-to-1!
+        ci_topic = self.repo / "docs/research/2027-01-11-cistub"
+        self.write(
+            ci_topic / "SUMMARY.md",
+            "---\nschema_version: 1\ntopic_id: 2027-01-11-cistub\ntitle: CI Stub\n"
+            "date: 2027-01-11\nstatus: active\nsummary: Case-insensitive stubs.\n---\n# CI Stub\n",
+        )
+        self.write(ci_topic / "note.md", "# Note\n")
+        research.sync_index(self.repo)
+        with (
+            patch.object(research, "_fs_is_case_insensitive", return_value=True),
+            patch.object(research, "_rename_swap_at", return_value=False),
+        ):
+            ci_reuse = research.init_topic(
+                self.repo, slug="cistub", date="2027-01-11",
+                reuse=True, docs=["Note.md", "NOTE.md"],
+            )
+            self.assertTrue(ci_reuse["ok"])
+            self.assertEqual(ci_reuse["created_files"], [])
+        with patch.object(research, "_fs_is_case_insensitive", return_value=True):
+            ci_new = research.init_topic(
+                self.repo, slug="cistub-new", date="2027-01-11",
+                docs=["Alpha.md", "alpha.md"],
+            )
+            self.assertTrue(ci_new["ok"])
+            # Exactly SUMMARY.md + one Alpha.md stub!
+            self.assertEqual(len(ci_new["created_files"]), 2, ci_new["created_files"])
+
+        # P1 #4: Exact 16 MiB SUMMARY.md containing an invalid UTF-8 byte (0xff) MUST NOT inflate
+        # past 16 MiB on no-write promotion preflight (raw disk byte count stays <= 16 MiB)!
+        raw16_topic = self.repo / "docs/research/2027-01-11-raw16"
+        raw16_header = (
+            b"---\nschema_version: 1\ntopic_id: 2027-01-11-raw16\ntitle: Raw16 Title\n"
+            b"date: 2027-01-11\nstatus: active\nsummary: Exact 16 MiB summary.\n"
+            b"documents:\n- same.md\n---\n# Raw16 Title\n\n"
+        )
+        raw16_body_pad = b"a" * (research.MAX_TEXT_READ_BYTES - len(raw16_header) - 2) + b"\xff\n"
+        raw16_bytes = raw16_header + raw16_body_pad
+        self.assertEqual(len(raw16_bytes), research.MAX_TEXT_READ_BYTES)
+        self.assertGreater(len(raw16_bytes.decode("utf-8", errors="replace").encode("utf-8")), research.MAX_TEXT_READ_BYTES)
+        raw16_topic.mkdir(parents=True, exist_ok=True)
+        (raw16_topic / "SUMMARY.md").write_bytes(raw16_bytes)
+        raw16_note = self.write(raw16_topic / "same.md", "# Same Note\n")
+        research.sync_index(self.repo)
+        self.assertIn("Raw16 Title", (self.repo / "docs/research/INDEX.md").read_text(encoding="utf-8"))
+        with patch.object(research, "_rename_swap_at", return_value=False):
+            raw16_res = research.promote_research(
+                self.repo, topic_ref="2027-01-11-raw16",
+                from_paths=[raw16_note], target_name="same.md",
+            )
+            self.assertTrue(raw16_res["ok"])
+        # Clean up 16 MiB file so subsequent syncs stay fast
+        (raw16_topic / "SUMMARY.md").unlink()
+        raw16_note.unlink()
+        raw16_topic.rmdir()
+        research.sync_index(self.repo)
+
+        # P1 #6: Run-backed promotion preserves significant trailing whitespace in recorded attempt work_dir!
+        if os.sep == "/":
+            wt_sp_run = self.root / "wt-run-space "
+            self.git("worktree", "add", "-b", "hf-run-space", str(wt_sp_run), "HEAD")
+            self.write(
+                wt_sp_run / "docs/research/2027-01-11-tsrun/spaced-finding.md",
+                "# Spaced Worktree Finding\nDiscovered without stripping work_dir.\n",
+            )
+            sp_home = self.root / "ts-run-wt-home"
+            sp_ledger = Ledger(db_path=sp_home / "ledger.db", runs_root=sp_home / "runs")
+            sp_run = "run-ts-worktree"
+            sp_ledger.create_run(self.spec, run_id=sp_run, base_sha=self.base)
+            sp_ledger.register_attempt(
+                sp_run, "task-spwt", "att-spwt", runner="codex", role="worker",
+                work_dir=str(wt_sp_run), branch="hf-run-space", status="completed",
+            )
+            sp_ledger.update_run_status(sp_run, "completed")
+            sp_res = research.promote_research(
+                self.repo, topic_ref="tsrun", create_topic=True, date="2027-01-11",
+                from_run=sp_run, ledger=sp_ledger, home=sp_home,
+            )
+            self.assertTrue(sp_res["ok"])
+            self.assertTrue(
+                (self.repo / "docs/research/2027-01-11-tsrun/spaced-finding.md").is_file()
+            )
+
+        # P1 #7: README.md and README.zh-CN.md document the 16 MiB SUMMARY.md cap and keep
+        # --discard-unmerged clearly scoped to v3 stop vs --force on legacy v1 close!
+        repo_root = Path(__file__).resolve().parent.parent
+        for readme_name in ("README.md", "README.zh-CN.md"):
+            text = (repo_root / readme_name).read_text(encoding="utf-8")
+            self.assertIn("16 MiB", text, readme_name)
+            self.assertNotIn("--discard-unmerged` / `--force", text, readme_name)
+            self.assertNotIn("--discard-unmerged` 或 `--force", text, readme_name)
