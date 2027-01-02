@@ -177,12 +177,12 @@
         {
           "id": "DG-05",
           "title": "safe_selective drops allowed_paths filtering on local_merge and push_branch",
-          "status": "open",
+          "status": "resolved",
           "locations": [
             "src/hflow/delivery.py",
             "src/hflow/qa_closeout.py"
           ],
-          "description": "When Release Judge returns ship with safe_selective, local_merge and push_branch invoke run_closeout with allowed_paths=None, staging and committing all non-.hflow dirty files outside the allowed scope."
+          "description": "At sync_commit 30473418, safe_selective invoked run_closeout with allowed_paths=None on local_merge and push_branch. Resolved on this branch: DeliveryEngine now forwards allowed_paths to run_closeout on both targets (verified in tests/test_delivery.py)."
         },
         {
           "id": "DG-06",

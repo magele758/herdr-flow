@@ -6910,11 +6910,13 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             with patch.object(hflow_prune, "_delete_tree", side_effect=pause_ng_del):
                 ng_l_rep.append(hflow_prune.run_prune(pol, ledger=None, apply=True))
 
+        ng_promo_res_holder: list[Any] = []
+
         def run_ng_l_promo():
-            research.promote_research(
+            ng_promo_res_holder.append(research.promote_research(
                 self.repo, topic_ref="ng-lock-promo", create_topic=True, date="2027-01-10",
                 from_run=ng_l_run, ledger=ng_l_ledger, home=ng_l_home,
-            )
+            ))
             ng_promo_done.set()
 
         with patch.object(hflow_ledger, "ledger_io_lock", side_effect=spy_ledger_io_lock):
@@ -6933,6 +6935,10 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             t_ngw.join(timeout=10.0)
         self.assertTrue(promo_entered_lock.is_set())
         self.assertTrue(ng_promo_done.is_set())
+        self.assertEqual(len(ng_promo_res_holder), 1)
+        self.assertTrue(ng_promo_res_holder[0]["ok"])
+        self.assertTrue((self.repo / "docs/research/2027-01-10-ng-lock-promo/ng-note.md").is_file())
+        self.assertEqual(len(ng_l_ledger.list_events(ng_l_run, event_types=["research.promoted"])), 1)
         self.assertTrue(ng_l_rep[0].ok, ng_l_rep[0].errors)
         self.assertFalse(ng_l_victim.exists())
 
@@ -7148,3 +7154,307 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             self.assertIn("16 MiB", text, readme_name)
             self.assertNotIn("--discard-unmerged` / `--force", text, readme_name)
             self.assertNotIn("--discard-unmerged` 或 `--force", text, readme_name)
+
+    def test_vrd_fe48_all_eight_defects(self):
+        import contextlib
+        import threading
+        from hflow import (
+            ledger as hflow_ledger,
+            memory as hflow_memory,
+            prune as hflow_prune,
+            v1_driver as hflow_v1,
+            worktree_gc as hflow_wt_gc,
+        )
+
+        # P0 #1: Closeout/delivery cleanup preserves trailing whitespace in recorded attempt work_dir
+        # so a recorded 'wt-close-target ' NEVER targets the distinct sibling 'wt-close-target'!
+        if os.sep == "/":
+            wt_plain = self.root / "wt-close-target"
+            wt_spaced = self.root / "wt-close-target "
+            self.git("worktree", "add", "-b", "hf-close-plain", str(wt_plain), "HEAD")
+            self.git("worktree", "add", "-b", "hf-close-spaced", str(wt_spaced), "HEAD")
+            self.write(wt_spaced / "docs/research/2027-01-12-sp/note.md", "# Spaced WT Research\n")
+
+            cl_home = self.root / "close-space-home"
+            cl_ledger = Ledger(db_path=cl_home / "ledger.db", runs_root=cl_home / "runs")
+            cl_run = "run-close-space"
+            cl_ledger.create_run(self.spec, run_id=cl_run, base_sha=self.base)
+            cl_ledger.register_attempt(
+                cl_run, "task-cl", "att-cl", runner="codex", role="worker",
+                work_dir=str(wt_spaced), branch="hf-close-spaced", status="completed",
+            )
+            cl_run_rec = cl_ledger.get_run(cl_run)
+            cl_attempts = cl_ledger.list_attempts(cl_run)
+            cleanup_fn = cli._build_run_cleanup_fn(
+                cl_attempts,
+                repo_path=str(self.repo),
+                main_work_dir=None,
+                ledger=cl_ledger,
+                run=cl_run_rec,
+                research_policy=ResearchPolicy(),
+            )
+            self.assertIsNotNone(cleanup_fn)
+            cl_res = cleanup_fn()
+            self.assertTrue(cl_res["ok"], cl_res)
+            # Plain sibling MUST be untouched; spaced worktree was salvaged & removed!
+            self.assertTrue(wt_plain.is_dir())
+            self.assertFalse(wt_spaced.exists())
+            salvaged = cl_ledger.list_manifests(cl_run)
+            self.assertTrue(
+                any(any(e.kind == "research_salvage" for e in m.entries) for m in salvaged),
+                salvaged,
+            )
+
+        # P0 #2: Oversized SUMMARY.md recovery:
+        # (a) 16,777,259-byte SUMMARY.md with oversized frontmatter comment is NEVER marked 'unchanged'
+        # when replaced via --overwrite with a 15-byte summary!
+        ov_topic = self.repo / "docs/research/2027-01-12-ovrec"
+        ov_topic.mkdir(parents=True, exist_ok=True)
+        ov_sum = ov_topic / "SUMMARY.md"
+        ov_comment_pad = "# " + ("c" * (research.MAX_TEXT_READ_BYTES - 120)) + "\n"
+        ov_big_bytes = (
+            "---\nschema_version: 1\ntopic_id: 2027-01-12-ovrec\ntitle: Short\n"
+            "date: 2027-01-12\nstatus: active\nsummary: \"\"\n"
+            + ov_comment_pad
+            + "---\n# Short\n"
+        ).encode("utf-8")
+        self.assertGreater(len(ov_big_bytes), research.MAX_TEXT_READ_BYTES)
+        ov_sum.write_bytes(ov_big_bytes)
+        short_rep = self.write(self.root / "short-replacement.md", "# Short\n")
+        res_ov = research.promote_research(
+            self.repo, topic_ref="2027-01-12-ovrec",
+            from_paths=[short_rep], target_name="SUMMARY.md", on_conflict="overwrite",
+        )
+        self.assertTrue(res_ov["ok"])
+        self.assertEqual(res_ov["items"][0]["status"], "overwritten")
+        self.assertLess(ov_sum.stat().st_size, 4096)
+
+        # (b) Existing >100 MiB SUMMARY.md (sparse file, zero real disk blocks) does NOT crash
+        # destination fingerprinting: on_conflict='fail' raises ResearchConflictError, and
+        # on_conflict='overwrite' cleanly replaces it!
+        with open(ov_sum, "wb") as fh:
+            fh.truncate(research.MAX_RESEARCH_FILE_BYTES + 4096)
+        self.assertGreater(ov_sum.stat().st_size, research.MAX_RESEARCH_FILE_BYTES)
+        with self.assertRaises(research.ResearchConflictError):
+            research.promote_research(
+                self.repo, topic_ref="2027-01-12-ovrec",
+                from_paths=[short_rep], target_name="SUMMARY.md", on_conflict="fail",
+            )
+        res_ov100 = research.promote_research(
+            self.repo, topic_ref="2027-01-12-ovrec",
+            from_paths=[short_rep], target_name="SUMMARY.md", on_conflict="overwrite",
+        )
+        self.assertTrue(res_ov100["ok"])
+        self.assertEqual(res_ov100["items"][0]["status"], "overwritten")
+        self.assertLess(ov_sum.stat().st_size, 4096)
+
+        # P0 #3: (a) Exact mkdir -> LOCK_SH handoff gap when 2+ parent dirs are missing:
+        # pause Ledger.__init__ AFTER creating mid-b and BEFORE acquiring LOCK_SH(mid-b) (while
+        # ONLY holding LOCK_SH(ho_root)!) -> prune MUST block on LOCK_EX(ho_root) instead of
+        # slipping into unlocked mid-b!
+        ho_root = self.root / "handoff-root"
+        ho_root.mkdir()
+        ho_home = ho_root / "mid-gap" / "leaf-gap"
+        ho_scan = self.root / "handoff-tmp-scan"
+        ho_victim = ho_scan / "hflow-ho-victim"
+        ho_victim.mkdir(parents=True)
+        ho_f = ho_victim / "old.txt"
+        ho_f.write_text("old\n", encoding="utf-8")
+        old_ts_ho = time.time() - 72 * 3600
+        os.utime(ho_f, (old_ts_ho, old_ts_ho))
+        os.utime(ho_victim, (old_ts_ho, old_ts_ho))
+
+        mid_created_not_locked = threading.Event()
+        allow_mid_lock = threading.Event()
+        ho_prune_at_lock = threading.Event()
+        ho_prune_entered = threading.Event()
+        real_io_lock = hflow_ledger.ledger_io_lock
+
+        @contextlib.contextmanager
+        def spy_handoff_lock(paths, *, exclusive=False):
+            tname = threading.current_thread().name
+            if tname == "ho-prune" and exclusive:
+                ho_prune_at_lock.set()
+            # Pause BEFORE acquiring LOCK_SH on newly created mid-gap!
+            if (
+                not exclusive
+                and tname == "ho-ledger-init"
+                and isinstance(paths, Path)
+                and paths.parent.name == "mid-gap"
+                and not mid_created_not_locked.is_set()
+            ):
+                mid_created_not_locked.set()
+                allow_mid_lock.wait(timeout=5.0)
+            with real_io_lock(paths, exclusive=exclusive):
+                if tname == "ho-prune" and exclusive:
+                    ho_prune_entered.set()
+                yield
+
+        ho_prune_rep: list[Any] = []
+
+        def run_ho_ledger():
+            Ledger(db_path=ho_home / "ledger.db", runs_root=ho_home / "runs")
+
+        def run_ho_prune():
+            pol = hflow_prune.PrunePolicy(
+                max_age_days=0.0, max_total_mb=0.0, tmp_max_age_hours=0.0,
+                tmp_dirs=[ho_scan], runs_dir=None,
+                include_media=False, include_tmp=True, include_scratch=False,
+                include_rule_evidence=False, include_terminals=False,
+                include_finished_terminals=False, include_evolve=False,
+            )
+            with patch.dict(os.environ, {"HFLOW_HOME": str(ho_home), "HFLOW_LEDGER_DB": ""}):
+                ho_prune_rep.append(hflow_prune.run_prune(pol, ledger=None, apply=True))
+
+        with patch.object(hflow_ledger, "ledger_io_lock", side_effect=spy_handoff_lock):
+            t_hl = threading.Thread(target=run_ho_ledger, name="ho-ledger-init")
+            t_hl.start()
+            self.assertTrue(mid_created_not_locked.wait(timeout=5.0))
+            # mid-gap EXISTS on disk, leaf-gap does NOT, and Ledger has NOT acquired LOCK_SH(mid-gap) yet!
+            self.assertTrue((ho_root / "mid-gap").is_dir())
+            self.assertFalse(ho_home.exists())
+            t_hp = threading.Thread(target=run_ho_prune, name="ho-prune")
+            t_hp.start()
+            self.assertTrue(ho_prune_at_lock.wait(timeout=5.0))
+            # Prune MUST block on LOCK_EX(ho_root) during the mkdir -> LOCK_SH handoff gap!
+            self.assertFalse(ho_prune_entered.wait(timeout=0.15))
+            allow_mid_lock.set()
+            t_hl.join(timeout=10.0)
+            t_hp.join(timeout=10.0)
+        self.assertTrue(ho_prune_entered.is_set())
+        self.assertTrue((ho_home / "ledger.db").is_file())
+        self.assertTrue(ho_prune_rep[0].ok, ho_prune_rep[0].errors)
+
+        # (b) Legacy v1 _v1_existing_ledger() delegates directory creation to Ledger.__init__
+        # (never calls mkdir outside ledger_io_lock), so it blocks while LOCK_EX holds the ancestor!
+        v1_parent = self.root / "v1-lock-parent"
+        v1_parent.mkdir()
+        v1_db = v1_parent / "v1-mid" / "v1-leaf" / "ledger.db"
+        v1_done = threading.Event()
+
+        def run_v1_init():
+            with patch.dict(os.environ, {"HFLOW_LEDGER_DB": str(v1_db), "HFLOW_HOME": ""}):
+                led = hflow_v1._v1_existing_ledger()
+                self.assertIsNotNone(led)
+            v1_done.set()
+
+        with hflow_ledger.ledger_io_lock(v1_db, exclusive=True):
+            tv1 = threading.Thread(target=run_v1_init)
+            tv1.start()
+            self.assertFalse(v1_done.wait(timeout=0.15))
+            self.assertFalse((v1_parent / "v1-mid").exists())
+        tv1.join(timeout=10.0)
+        self.assertTrue(v1_done.is_set())
+        self.assertTrue(v1_db.is_file())
+
+        # P0 #4 + P1 #6: (a) macOS APFS NFC/NFD Unicode stub deduplication ('Café.md' vs 'Cafe\u0301.md');
+        # (b) _fs_is_case_insensitive inspects the research subtree's own st_dev mount;
+        # (c) File-vs-directory stub conflict ('Notes' vs 'notes/details.md') rejected BEFORE dry_run!
+        if sys.platform == "darwin":
+            nfc_cafe = "Caf\u00e9.md"
+            nfd_cafe = "Cafe\u0301.md"
+            dry_cafe = research.init_topic(
+                self.repo, slug="apfs-unicode", date="2027-01-12",
+                docs=[nfc_cafe, nfd_cafe], dry_run=True,
+            )
+            self.assertEqual(len(dry_cafe["created_files"]), 2, dry_cafe["created_files"])
+            real_cafe = research.init_topic(
+                self.repo, slug="apfs-unicode", date="2027-01-12",
+                docs=[nfc_cafe, nfd_cafe],
+            )
+            self.assertTrue(real_cafe["ok"])
+            self.assertEqual(len(real_cafe["created_files"]), 2)
+
+        with patch.object(research, "_fs_is_case_insensitive", return_value=True):
+            with self.assertRaisesRegex(research.ResearchPathError, "Conflicting file and directory stub paths"):
+                research.init_topic(
+                    self.repo, slug="stub-dir-conflict", date="2027-01-12",
+                    docs=["Notes", "notes/details.md"], dry_run=True,
+                )
+            self.assertFalse((self.repo / "docs/research/2027-01-12-stub-dir-conflict").exists())
+
+        # Mount-aware _fs_is_case_insensitive: research subtree on a different st_dev than workspace_root
+        # uses its own child entry's case semantics instead of workspace_root's parent!
+        mount_ws = self.root / "mount-ws"
+        mount_res = mount_ws / "docs" / "research"
+        mount_res.mkdir(parents=True)
+        (mount_res / "Alpha.md").write_text("# A\n", encoding="utf-8")
+        real_lstat = os.lstat
+
+        def fake_mount_lstat(p, *args, **kwargs):
+            ps = str(p)
+            if ps.endswith("/research/aLPHA.MD"):
+                raise FileNotFoundError(ps)
+            st = real_lstat(p, *args, **kwargs)
+            if "/docs/research" in ps:
+                # Simulate separate case-sensitive mount (distinct st_dev=99999)
+                return os.stat_result((st.st_mode, st.st_ino, 99999, st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+            return st
+
+        with patch.object(os, "lstat", side_effect=fake_mount_lstat):
+            self.assertFalse(research._fs_is_case_insensitive(mount_res))
+
+        # P0 #5: hflow stop --apply (and plan_stop_run) protect Git-ignored, ledger-recorded
+        # promoted research written into a worktree via a one-off --research-dir override!
+        wt_stop = self._branch_worktree("hf-stop-custom-res")
+        self.write(wt_stop / ".gitignore", "custom-stop/\n")
+        self.git("add", ".gitignore", cwd=wt_stop)
+        self.git("commit", "-qm", "Add custom-stop gitignore", cwd=wt_stop)
+        self.git("merge", "--ff-only", "hf-stop-custom-res", cwd=self.repo)
+
+        st_home = self.root / "stop-custom-res-home"
+        st_ledger = Ledger(db_path=st_home / "ledger.db", runs_root=st_home / "runs")
+        st_run = "run-stop-custom-res"
+        st_ledger.create_run(self.spec, run_id=st_run, base_sha=self.base)
+        st_ledger.register_attempt(
+            st_run, "task-st", "att-st", runner="codex", role="worker",
+            work_dir=str(wt_stop), branch="hf-stop-custom-res", status="completed",
+        )
+        st_ledger.update_run_status(
+            st_run, "awaiting_closeout",
+            summary={"work_dir": str(wt_stop), "work_branch": "hf-stop-custom-res"},
+        )
+        st_art = st_ledger.run_dir(st_run) / "oneoff.md"
+        st_art.parent.mkdir(parents=True, exist_ok=True)
+        st_art.write_text("# One-Off Custom Dir Promoted Report\n", encoding="utf-8")
+        hflow_memory.SharedMemory(st_ledger).publish_artifact(
+            st_run, "task-st", "att-st", base_sha=self.base, subject_sha=self.base,
+            files=[("report", st_art)],
+        )
+        st_promo = research.promote_research(
+            wt_stop, topic_ref="oneoff", create_topic=True, date="2027-01-12",
+            from_run=st_run, cli_research_dir="custom-stop",
+            ledger=st_ledger, home=st_home,
+        )
+        self.assertTrue(st_promo["ok"])
+        oneoff_dest = wt_stop / "custom-stop/2027-01-12-oneoff/oneoff.md"
+        self.assertTrue(oneoff_dest.is_file())
+
+        stop_plan = hflow_wt_gc.plan_stop_run(
+            st_ledger, st_run, runs_dirs=[st_home / "runs"], discard_unmerged=False,
+        )
+        self.assertTrue(stop_plan.ok, stop_plan.errors)
+        self.assertTrue(
+            any(p.worktree_path == str(wt_stop.resolve()) and p.action == "keep" and p.reason == "active_path"
+                for p in stop_plan.git_gc.plans),
+            [p.to_dict() for p in stop_plan.git_gc.plans],
+        )
+        stop_exec = hflow_wt_gc.execute_stop_run(
+            st_ledger, st_run, runs_dirs=[st_home / "runs"], discard_unmerged=False,
+            list_terminals_fn=lambda: [],
+        )
+        self.assertTrue(stop_exec.ok, stop_exec.errors)
+        self.assertTrue(wt_stop.is_dir())
+        self.assertTrue(oneoff_dest.is_file())
+
+        # P1 #8: formal/manifest.json marks DG-05 resolved (18 open, 1 resolved = 19 total)
+        # matching both README.md and README.zh-CN.md!
+        repo_root = Path(__file__).resolve().parent.parent
+        manifest_data = json.loads((repo_root / "formal/manifest.json").read_text(encoding="utf-8"))
+        all_findings = [f for s in manifest_data["specs"] for f in s["known_findings"]]
+        dg05 = next(f for f in all_findings if f["id"] == "DG-05")
+        self.assertEqual(dg05["status"], "resolved")
+        self.assertEqual(sum(1 for f in all_findings if f["status"] == "open"), 18)
+        self.assertEqual(sum(1 for f in all_findings if f["status"] == "resolved"), 1)
+        self.assertIn("`18` open, `1` resolved", (repo_root / "README.md").read_text(encoding="utf-8"))
+        self.assertIn("`18` 项待修、`1` 项已解", (repo_root / "README.zh-CN.md").read_text(encoding="utf-8"))

@@ -1071,7 +1071,6 @@ def _v1_existing_ledger():
         if _v1_skip_default_ledger():
             return None
         db_path = default_ledger_path()
-        db_path.parent.mkdir(parents=True, exist_ok=True)
         return Ledger(db_path=db_path)
     except Exception:
         return None

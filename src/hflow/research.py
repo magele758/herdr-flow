@@ -3964,10 +3964,40 @@ def sync_index(
 
 
 def _fs_is_case_insensitive(path: Path) -> bool:
-    """Read-only empirical check whether the filesystem backing ``path`` is case-insensitive."""
+    """Empirical read-only check on the exact filesystem mount backing ``path``."""
     cur = path.resolve(strict=False)
-    checked = False
-    for cand in (cur, *cur.parents):
+    probe_dir = cur
+    while not probe_dir.is_dir() and probe_dir.parent != probe_dir:
+        probe_dir = probe_dir.parent
+    try:
+        dir_st = os.lstat(probe_dir)
+    except OSError:
+        return sys.platform in ("darwin", "win32")
+    # First inspect child entries directly inside probe_dir (guaranteed same st_dev mount).
+    try:
+        for name in sorted(os.listdir(probe_dir)):
+            if not any("A" <= ch <= "Z" or "a" <= ch <= "z" for ch in name):
+                continue
+            swapped = name.swapcase()
+            if swapped == name:
+                continue
+            try:
+                st1 = os.lstat(probe_dir / name)
+            except OSError:
+                continue
+            if st1.st_dev != dir_st.st_dev:
+                continue
+            try:
+                st2 = os.lstat(probe_dir / swapped)
+                return (st1.st_dev, st1.st_ino) == (st2.st_dev, st2.st_ino)
+            except FileNotFoundError:
+                return False
+            except OSError:
+                continue
+    except OSError:
+        pass
+    # Fallback: check ancestor names ONLY while staying on the exact same st_dev mount.
+    for cand in (probe_dir, *probe_dir.parents):
         name = cand.name
         if not name or not any("A" <= ch <= "Z" or "a" <= ch <= "z" for ch in name):
             continue
@@ -3976,7 +4006,8 @@ def _fs_is_case_insensitive(path: Path) -> bool:
             continue
         try:
             st1 = os.lstat(cand)
-            checked = True
+            if st1.st_dev != dir_st.st_dev:
+                break
         except OSError:
             continue
         try:
@@ -3986,7 +4017,13 @@ def _fs_is_case_insensitive(path: Path) -> bool:
             return False
         except OSError:
             continue
-    return sys.platform in ("darwin", "win32") if not checked else False
+    return sys.platform in ("darwin", "win32")
+
+
+def _fs_rel_key(rel: str, *, ci_fs: bool) -> str:
+    """Filesystem entry identity key handling macOS APFS Unicode NFD normalization and casefolding."""
+    norm = unicodedata.normalize("NFD", rel) if sys.platform == "darwin" else rel
+    return norm.casefold() if ci_fs else norm
 
 
 def init_topic(
@@ -4135,20 +4172,55 @@ def _init_topic_locked(
     warnings: list[str] = []
     if existed:
         existing_docs = _list_topic_documents_nofollow(resolution.workspace_root, topic_parts, warnings)
-    ci_fs = _fs_is_case_insensitive(resolution.workspace_root)
+    topic_probe_path = resolution.workspace_root.joinpath(*topic_parts)
+    ci_fs = _fs_is_case_insensitive(topic_probe_path)
     existing_doc_by_key: dict[str, str] = {
-        (d.casefold() if ci_fs else d): d for d in existing_docs
+        _fs_rel_key(d, ci_fs=ci_fs): d for d in existing_docs
     }
     effective_validated_docs: list[tuple[str, ...]] = []
     effective_doc_rels: set[str] = set(existing_docs)
     for doc_parts in validated_docs:
         rel = "/".join(doc_parts)
-        key = rel.casefold() if ci_fs else rel
+        key = _fs_rel_key(rel, ci_fs=ci_fs)
         if key in existing_doc_by_key:
             continue
         existing_doc_by_key[key] = rel
         effective_doc_rels.add(rel)
         effective_validated_docs.append(doc_parts)
+    # Reject file-vs-directory conflicts among existing docs and requested stubs (e.g., 'Notes'
+    # alongside 'notes/details.md' on a case-insensitive or Unicode-normalizing volume) BEFORE dry_run.
+    file_part_keys: dict[tuple[str, ...], str] = {}
+    dir_prefix_keys: dict[tuple[str, ...], str] = {}
+    for rel in sorted(effective_doc_rels):
+        key_parts = tuple(_fs_rel_key(seg, ci_fs=ci_fs) for seg in rel.split("/"))
+        file_part_keys[key_parts] = rel
+        for depth in range(1, len(key_parts)):
+            dir_prefix_keys.setdefault(key_parts[:depth], rel)
+    for f_key, f_rel in file_part_keys.items():
+        if f_key in dir_prefix_keys:
+            raise ResearchPathError(
+                f"Conflicting file and directory stub paths: {f_rel!r} vs {dir_prefix_keys[f_key]!r}"
+            )
+    for doc_parts in effective_validated_docs:
+        for depth in range(1, len(doc_parts)):
+            anc_parts = (*topic_parts, *doc_parts[:depth])
+            anc_exists, anc_is_sym = _lstat_contained_exists(resolution.workspace_root, anc_parts)
+            if anc_is_sym:
+                raise ResearchPathError(f"Stub parent path is a symbolic link: {'/'.join(anc_parts)}")
+            if anc_exists:
+                anc_path = resolution.workspace_root.joinpath(*anc_parts)
+                if not anc_path.is_dir():
+                    raise ResearchPathError(
+                        f"Stub parent conflicts with existing non-directory: {'/'.join(doc_parts[:depth])}"
+                    )
+        leaf_parts = (*topic_parts, *doc_parts)
+        leaf_exists, leaf_is_sym = _lstat_contained_exists(resolution.workspace_root, leaf_parts)
+        if leaf_is_sym:
+            raise ResearchPathError(f"Stub path is a symbolic link: {'/'.join(leaf_parts)}")
+        if leaf_exists and resolution.workspace_root.joinpath(*leaf_parts).is_dir():
+            raise ResearchPathError(
+                f"Stub path conflicts with existing directory: {'/'.join(doc_parts)}"
+            )
     planned_doc_rels = sorted(effective_doc_rels)
 
     # Start from existing_fm so superseded_by and custom keys survive --reuse
@@ -5465,7 +5537,7 @@ def _execute_promote_phases_2_and_3(
         return text.replace("\r\n", "\n").replace("\r", "\n").strip("\n").lstrip("\ufeff").strip("\n")
 
     def _summary_matches_promoted_disk(existing_raw: bytes | None, cand_raw: bytes) -> bool:
-        if existing_raw is None:
+        if existing_raw is None or len(existing_raw) > MAX_TEXT_READ_BYTES:
             return False
         try:
             disk_text = existing_raw.decode("utf-8")
@@ -5527,6 +5599,21 @@ def _execute_promote_phases_2_and_3(
             except FileNotFoundError:
                 disk_bytes_by_key[dest_key] = None
                 disk_shas[dest_key] = None
+            except ResearchPathError:
+                # Allow --overwrite recovery when an existing destination regular file exceeds
+                # MAX_RESEARCH_FILE_BYTES (100 MiB); symlinks/special files still raise.
+                try:
+                    d_fd, d_info = open_regular_contained_nofollow(resolution.workspace_root, dest_parts)
+                    os.close(d_fd)
+                except FileNotFoundError:
+                    disk_bytes_by_key[dest_key] = None
+                    disk_shas[dest_key] = None
+                else:
+                    if d_info.st_size > MAX_RESEARCH_FILE_BYTES:
+                        disk_bytes_by_key[dest_key] = None
+                        disk_shas[dest_key] = f"oversized:{d_info.st_size}"
+                    else:
+                        raise
 
         existing_sha = reserved_dests[dest_key] if dest_key in reserved_dests else disk_shas[dest_key]
         idx = len(planned_writes)

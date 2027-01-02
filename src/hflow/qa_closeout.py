@@ -1699,8 +1699,8 @@ def run_closeout(
         task_id = spec.task_id
         try:
             for att in reversed(eff_ledger.list_attempts(announcement_run_id)):
-                wd = str(att.get("work_dir") or "").strip()
-                if wd and Path(wd).expanduser().resolve() == work:
+                wd = att.get("work_dir")
+                if isinstance(wd, str) and wd.strip() and "\0" not in wd and Path(wd).expanduser().resolve() == work:
                     attempt_id = str(att.get("attempt_id") or "")
                     task_id = str(att.get("task_id") or task_id)
                     break

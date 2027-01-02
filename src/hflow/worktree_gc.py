@@ -1103,6 +1103,12 @@ def _stop_git_plans(
             str(_resolve_gc_path(item["work_dir"])) for item in ledger.list_attempts(other["run_id"])
             if item.get("work_dir") and _local_host(item)
         )
+    if not discard_unmerged:
+        from . import prune as _prune_mod
+
+        prot_paths, _prot_inodes = _prune_mod._collect_protected_research_destinations(ledger, {})
+        for prot_p in prot_paths:
+            active.add(str(prot_p))
     target = _run_spec(run).get("target_branch") or run.get("target_ref") or "main"
     return plan_run_git_gc(
         repo, normalized_attempts, run_id=run["run_id"], target_branch=target, base_sha=run.get("base_sha") or "",
@@ -1202,7 +1208,35 @@ def execute_stop_run(
                             f"Discarded unpromoted research in {plan.worktree_path}: "
                             + ", ".join(plan._research_paths)
                         )
-                report.git_gc = apply_run_git_gc(plans)
+                remove_guard = None
+                if not discard_unmerged:
+                    from contextlib import contextmanager
+                    from . import ledger as _ledger_mod, prune as _prune_mod
+
+                    db_path = getattr(ledger, "db_path", None)
+
+                    @contextmanager
+                    def _stop_remove_guard(_wt_path: Path):
+                        lock_paths = [Path(db_path)] if db_path is not None else []
+                        if lock_paths:
+                            try:
+                                lcm = _ledger_mod.ledger_io_lock(lock_paths, exclusive=True)
+                                lcm.__enter__()
+                            except OSError as exc:
+                                report.errors.append(f"ledger lock failed before stop worktree removal: {exc}")
+                                yield None
+                                return
+                        else:
+                            lcm = None
+                        try:
+                            live_paths, _ = _prune_mod._collect_protected_research_destinations(ledger, {})
+                            yield tuple(str(p) for p in live_paths)
+                        finally:
+                            if lcm is not None:
+                                lcm.__exit__(None, None, None)
+
+                    remove_guard = _stop_remove_guard
+                report.git_gc = apply_run_git_gc(plans, remove_guard=remove_guard)
                 report.errors.extend(report.git_gc.errors)
     except Exception as exc:
         _stop_refusal(report, "stop_failed", str(exc))

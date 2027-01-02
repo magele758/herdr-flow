@@ -830,11 +830,15 @@ def ledger_io_lock(
         fallback_keys: list[tuple[int, str]] = []
         seen_fb: set[str] = set()
         for td in target_dirs:
-            lock_dir, _ = _nearest_existing_dir(td)
-            key_str = str(lock_dir)
-            if key_str not in seen_fb:
-                seen_fb.add(key_str)
-                fallback_keys.append((len(lock_dir.parts), key_str))
+            lock_dir, is_exact = _nearest_existing_dir(td)
+            fb_dirs = [lock_dir]
+            if exclusive and not is_exact and lock_dir.parent != lock_dir:
+                fb_dirs.insert(0, lock_dir.parent)
+            for ld in fb_dirs:
+                key_str = str(ld)
+                if key_str not in seen_fb:
+                    seen_fb.add(key_str)
+                    fallback_keys.append((len(ld.parts), key_str))
         acquired_fb: list[threading.RLock] = []
         try:
             for _depth, key_str in sorted(fallback_keys):
@@ -900,26 +904,37 @@ def ledger_io_lock(
                 lock_dir, is_exact = _nearest_existing_dir(td)
                 if not is_exact:
                     non_exact_targets.append((td, lock_dir))
-                try:
-                    dir_fd = os.open(
-                        lock_dir,
-                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
-                    )
-                except FileNotFoundError:
+                dirs_to_lock = [lock_dir]
+                if exclusive and not is_exact and lock_dir.parent != lock_dir:
+                    # Also lock lock_dir.parent (shallow -> deep) so prune blocks if a concurrent
+                    # Ledger.__init__ just created lock_dir while still holding LOCK_SH on its
+                    # parent and before acquiring LOCK_SH on lock_dir!
+                    dirs_to_lock.insert(0, lock_dir.parent)
+                vanished = False
+                for ld in dirs_to_lock:
+                    try:
+                        dir_fd = os.open(
+                            ld,
+                            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+                        )
+                    except FileNotFoundError:
+                        vanished = True
+                        break
+                    try:
+                        st = os.fstat(dir_fd)
+                        key = (st.st_dev, st.st_ino)
+                    except BaseException:
+                        os.close(dir_fd)
+                        raise
+                    depth = len(ld.parts)
+                    if key in candidates:
+                        os.close(dir_fd)
+                    else:
+                        candidates[key] = (depth, dir_fd)
+                        opened_fds.append(dir_fd)
+                if vanished:
                     # Directory vanished concurrently -> re-resolve on next attempt.
                     break
-                try:
-                    st = os.fstat(dir_fd)
-                    key = (st.st_dev, st.st_ino)
-                except BaseException:
-                    os.close(dir_fd)
-                    raise
-                depth = len(lock_dir.parts)
-                if key in candidates:
-                    os.close(dir_fd)
-                else:
-                    candidates[key] = (depth, dir_fd)
-                    opened_fds.append(dir_fd)
             else:
                 ordered = sorted(
                     ((depth, key[0], key[1], key, dir_fd) for key, (depth, dir_fd) in candidates.items()),

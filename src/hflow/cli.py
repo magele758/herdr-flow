@@ -2779,8 +2779,8 @@ def _build_run_cleanup_fn(
         tid = str(attempt.get("terminal_id") or "").strip()
         if tid and tid not in terminal_ids:
             terminal_ids.append(tid)
-        raw_dir = str(attempt.get("work_dir") or "").strip()
-        if raw_dir:
+        raw_dir = attempt.get("work_dir")
+        if isinstance(raw_dir, str) and raw_dir.strip() and "\0" not in raw_dir:
             candidate = Path(raw_dir).expanduser()
             if candidate.is_symlink():
                 continue
