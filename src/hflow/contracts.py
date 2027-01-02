@@ -5,7 +5,7 @@ Stdlib-only Python 3.10+ so it bundles cleanly into single-file ~/.local/bin/hfl
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 import hashlib
 import json
 import ntpath
@@ -65,6 +65,9 @@ VERDICT_DECISIONS: tuple[str, ...] = ("pass", "fail", "inconclusive")
 VERDICT_KINDS: tuple[str, ...] = (
     "candidate", "navigator", "independent_audit", "mainline", "qa", "summary", "ui_visual", "delivery_judge",
 )
+AUDIT_SUBSCORE_DIMENSIONS: tuple[str, ...] = ("correctness", "architecture", "edge_cases", "tests")
+AUDIT_OVERSIZED_DIFF_TOTAL_LINES: int = 3000
+AUDIT_OVERSIZED_DIFF_FILE_LINES: int = 1500
 COMPARE_OUTCOMES: tuple[str, ...] = ("match_pass", "match_fail", "mismatch", "stale", "inconclusive")
 
 UI_VERIFY_MODES: tuple[str, ...] = ("off", "auto", "always")
@@ -2524,6 +2527,8 @@ class ExecutionSpec:
     target_sha: str | None = None
     target_branch: str | None = None
     mainline_verdict_ref: str | None = None
+    incremental_from: str | None = field(default=None, kw_only=True)
+    prior_verdict_ref: str | None = field(default=None, kw_only=True)
     post_formations: list[str] = field(default_factory=list)
     allow_same_family_race: bool = False
     verify_digest: str = ""
@@ -2572,6 +2577,10 @@ class ExecutionSpec:
         if isinstance(shorthand_dir, str) and shorthand_dir.strip():
             research.root_dir = normalize_research_root_dir(shorthand_dir) or shorthand_dir.strip()
             research._explicit_fields = tuple(sorted(set(research.explicit_fields()) | {"root_dir"}))
+        incremental_from = raw.get("incrementalFrom", raw.get("incremental_from"))
+        prior_verdict_ref = raw.get(
+            "priorVerdictRef", raw.get("prior_verdict_ref", raw.get("priorVerdict", raw.get("prior_verdict")))
+        )
         return cls(
             task_id=str(raw.get("taskId", raw.get("task_id", f"task-{int(time.time())}"))),
             project=str(raw.get("project", "default")),
@@ -2609,6 +2618,8 @@ class ExecutionSpec:
             target_sha=raw.get("targetSha", raw.get("target_sha")),
             target_branch=raw.get("targetBranch", raw.get("target_branch")),
             mainline_verdict_ref=raw.get("mainlineVerdictRef", raw.get("mainline_verdict_ref")),
+            incremental_from=(incremental_from.strip() or None) if isinstance(incremental_from, str) else None,
+            prior_verdict_ref=(prior_verdict_ref.strip() or None) if isinstance(prior_verdict_ref, str) else None,
             post_formations=list(raw.get("postFormations", raw.get("post_formations", [])) or []),
             allow_same_family_race=bool(raw.get("allowSameFamilyRace", raw.get("allow_same_family_race", False))),
         )
@@ -2926,6 +2937,44 @@ class VerifyResult:
         return d
 
 
+def normalize_audit_subscores(raw: Any, *, strict: bool = False) -> dict[str, float]:
+    """Return canonical scores, with validation errors surfaced in strict mode."""
+    if not isinstance(raw, Mapping):
+        if strict:
+            raise ValueError("audit subscores must be a mapping")
+        return {}
+
+    aliases = {
+        "edgecases": "edge_cases",
+        "code_architecture": "architecture",
+        "code_cleanliness": "architecture",
+        "test_rigor": "tests",
+    }
+    normalized: dict[str, float] = {}
+    for key, value in raw.items():
+        dimension = key.strip().lower() if isinstance(key, str) else None
+        if dimension == "":
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= value <= 1.0:
+            if strict:
+                raise ValueError(f"audit subscore {key!r} must be a finite number in [0, 1]")
+            continue
+        if dimension is None:
+            continue
+        dimension = aliases.get(dimension, dimension)
+        if dimension in AUDIT_SUBSCORE_DIMENSIONS:
+            normalized[dimension] = round(float(value), 4)
+    return normalized
+
+
+def aggregate_audit_subscores(subscores: Mapping[str, Any] | None) -> float | None:
+    """Return the mean of the available audit dimensions."""
+    normalized = normalize_audit_subscores(subscores)
+    if not normalized:
+        return None
+    return round(sum(normalized.values()) / len(normalized), 4)
+
+
 @dataclass
 class AuditVerdict:
     passed: bool
@@ -2951,6 +3000,13 @@ class AuditVerdict:
     score: float | None = None
     created_at: str = field(default_factory=utc_now_iso)
     schema_version: int = SCHEMA_VERSION
+    subscores: dict[str, float] = field(default_factory=dict)
+    diff_warning: str = ""
+    needs_human_triage: dict[str, Any] | None = None
+    audit_round: int = 1
+    non_convergence_streak: int = 0
+    prior_verdict_id: str = ""
+    incremental_from: str = ""
 
     def __post_init__(self) -> None:
         if not self.decision:
@@ -2960,9 +3016,24 @@ class AuditVerdict:
             self.passed = False
         if self.decision != "pass":
             self.passed = False
+        self.subscores = normalize_audit_subscores(self.subscores, strict=False) if self.subscores else {}
+        if self.score is None and self.subscores:
+            self.score = aggregate_audit_subscores(self.subscores)
+        self.diff_warning = str(self.diff_warning or "")
+        self.prior_verdict_id = str(self.prior_verdict_id or "")
+        self.incremental_from = str(self.incremental_from or "")
+        self.audit_round = max(1, int(self.audit_round or 1))
+        self.non_convergence_streak = max(0, int(self.non_convergence_streak or 0))
+        self.needs_human_triage = (
+            dict(self.needs_human_triage) if isinstance(self.needs_human_triage, Mapping) else None
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "AuditVerdict":
+        return cls(**{item.name: data[item.name] for item in fields(cls) if item.name in data})
 
 
 @dataclass
