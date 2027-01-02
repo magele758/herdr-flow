@@ -23,6 +23,7 @@ import hashlib
 import inspect
 import json
 import math
+import ntpath
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -34,7 +35,7 @@ from types import SimpleNamespace
 from typing import Any, Sequence
 from urllib.parse import urlsplit
 
-from . import model_stack, qa_closeout, repo_rules, resources, ui_verify
+from . import model_stack, qa_closeout, repo_rules, resources, ui_verify, research
 from .contracts import (
     DEFAULT_DELIVERY_AUTONOMY,
     DEFAULT_DELIVERY_CI_TIMEOUT_SECS,
@@ -198,25 +199,39 @@ def _call_run_cmd(
     if run_cmd is None:
         try:
             io_kwargs: dict[str, Any] = (
-                {"input": input_text} if input_text is not None else {"stdin": subprocess.DEVNULL}
+                {"input": input_text.encode("utf-8", errors="surrogateescape")}
+                if input_text is not None
+                else {"stdin": subprocess.DEVNULL}
             )
             proc = subprocess.run(
                 argv,
                 cwd=cwd,
                 capture_output=True,
-                text=True,
-                errors="replace",
                 timeout=timeout,
                 env=env,
                 check=False,
                 **io_kwargs,
             )
-            return _normalize_proc(proc)
+            return SimpleNamespace(
+                returncode=proc.returncode,
+                stdout=(proc.stdout or b"").decode("utf-8", errors="surrogateescape"),
+                stderr=(proc.stderr or b"").decode("utf-8", errors="surrogateescape"),
+            )
         except subprocess.TimeoutExpired as exc:
+            out_raw = exc.stdout
+            err_raw = exc.stderr
             return SimpleNamespace(
                 returncode=124,
-                stdout=str(exc.stdout or ""),
-                stderr=str(exc.stderr or f"Command timed out after {timeout}s"),
+                stdout=(
+                    out_raw.decode("utf-8", errors="surrogateescape")
+                    if isinstance(out_raw, bytes)
+                    else str(out_raw or "")
+                ),
+                stderr=(
+                    err_raw.decode("utf-8", errors="surrogateescape")
+                    if isinstance(err_raw, bytes)
+                    else str(err_raw or f"Command timed out after {timeout}s")
+                ),
             )
         except OSError as exc:
             return SimpleNamespace(returncode=127, stdout="", stderr=str(exc))
@@ -284,19 +299,49 @@ def _is_github_remote_url(remote_url: str) -> bool:
     return bool(_GITHUB_SCP_RE.match(url))
 
 
+def _unescape_git_c_quoted(raw: str) -> str:
+    """Decode Git C-quoted porcelain path without translating literal backslashes into slashes."""
+    if not (len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"'):
+        return raw
+    inner = raw[1:-1]
+    out = bytearray()
+    i = 0
+    n = len(inner)
+    simple = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+    while i < n:
+        ch = inner[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = inner[i + 1]
+            if nxt in simple:
+                out.append(simple[nxt])
+                i += 2
+                continue
+            if i + 3 < n and all(c in "01234567" for c in inner[i + 1 : i + 4]):
+                out.append(int(inner[i + 1 : i + 4], 8) & 0xFF)
+                i += 4
+                continue
+        out.extend(ch.encode("utf-8", errors="surrogateescape"))
+        i += 1
+    return out.decode("utf-8", errors="surrogateescape")
+
+
 def _parse_porcelain_v1(output: str) -> dict[str, str]:
-    """Parse `git status --porcelain=v1` lines into `{path: xy}` excluding `.hflow/`."""
+    """Parse `git status --porcelain=v1` (NUL-separated `-z` or legacy line output) excluding `.hflow/`."""
+    if not output:
+        return {}
+    if "\0" in output:
+        return qa_closeout._closeout_dirty_paths(output)
     dirty: dict[str, str] = {}
-    for line in (output or "").splitlines():
+    for line in output.splitlines():
         if len(line) < 4:
             continue
         xy = line[:2]
-        raw_path = line[3:].strip()
-        if " -> " in raw_path:
-            raw_path = raw_path.split(" -> ", 1)[1].strip()
-        if len(raw_path) >= 2 and raw_path[0] == '"' and raw_path[-1] == '"':
-            raw_path = raw_path[1:-1]
-        norm = raw_path.replace("\\", "/")
+        raw_path = line[3:]
+        if " -> " in raw_path and not raw_path.startswith('"'):
+            raw_path = raw_path.split(" -> ", 1)[1]
+        elif '" -> "' in raw_path:
+            raw_path = '"' + raw_path.split('" -> "', 1)[1]
+        norm = _unescape_git_c_quoted(raw_path)
         while norm.startswith("./"):
             norm = norm[2:]
         norm = norm.lstrip("/")
@@ -307,29 +352,96 @@ def _parse_porcelain_v1(output: str) -> dict[str, str]:
 
 
 def _normalize_rel_posix(path_str: str) -> str:
-    cleaned = str(path_str or "").strip().replace("\\", "/")
+    cleaned = str(path_str or "")
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
     return cleaned.rstrip("/")
 
 
-def _path_in_allowed(rel_path: str, allowed_paths: list[str]) -> bool:
+def _is_existing_literal_scope(
+    pat: str,
+    *,
+    work_dir: Path | str | None = None,
+    known_paths: set[str] | frozenset[str] | None = None,
+) -> bool:
+    """Return True when a bracket-only pattern exists literally in ``work_dir`` or ``known_paths``."""
+    stripped = pat.rstrip("/")
+    if known_paths and (pat in known_paths or stripped in known_paths):
+        return True
+    if work_dir is not None and stripped:
+        try:
+            os.lstat(Path(work_dir) / stripped)
+            return True
+        except OSError:
+            pass
+    return False
+
+
+def _path_in_allowed(
+    rel_path: str,
+    allowed_paths: list[str],
+    *,
+    work_dir: Path | str | None = None,
+    known_paths: set[str] | frozenset[str] | None = None,
+) -> bool:
+    """Match a changed Git path against ``allowed_paths`` with worktree-aware literal bracket disambiguation.
+
+    Literal paths always match via ``Path.is_relative_to``. Patterns containing ``*`` or ``?``
+    (without backslashes) also match as repository globs. Bracket-only patterns (containing ``[``
+    without ``*``, ``?``, or ``\\``) match strictly literally when the path exists in ``work_dir``
+    or ``known_paths`` (protecting dynamic routes like ``web/[id].tsx`` from authorizing sibling
+    files like ``web/i.tsx``), and otherwise preserve baseline bracket-glob matching (e.g.
+    ``pkg/feature-[ab].py``).
+    """
     norm_path = _normalize_rel_posix(rel_path)
     if not norm_path:
         return True
-    p_obj = PurePosixPath(norm_path)
-    for raw_allowed in allowed_paths:
-        allowed = _normalize_rel_posix(raw_allowed)
-        if not allowed:
-            continue
-        if any(ch in allowed for ch in ("*", "?", "[")):
-            if fnmatchcase(norm_path, allowed):
+    if not allowed_paths:
+        return False
+    literal_patterns: list[str] = []
+    glob_patterns: list[str] = []
+    for raw_pat in allowed_paths:
+        if not isinstance(raw_pat, str) or not raw_pat.strip():
+            return False
+        pat = raw_pat
+        rel_parts = [p for p in pat.split("/") if p and p != "."]
+        rel_norm = "/".join(rel_parts)
+        if (
+            "\0" in pat
+            or pat.startswith("/")
+            or ntpath.splitdrive(pat)[0]
+            or ntpath.splitdrive(rel_norm)[0]
+            or any(ntpath.splitdrive(p)[0] for p in rel_parts)
+            or ".." in Path(pat).parts
+        ):
+            return False
+        if "\\" not in pat:
+            if any(ch in pat for ch in "*?"):
+                glob_patterns.append(pat)
+            elif "[" in pat and not _is_existing_literal_scope(
+                pat, work_dir=work_dir, known_paths=known_paths,
+            ):
+                glob_patterns.append(pat)
+        literal_patterns.append(pat)
+    from . import memory
+    if glob_patterns:
+        try:
+            memory._normalize_paths(glob_patterns)
+        except Exception:
+            return False
+    for pat in literal_patterns:
+        try:
+            if Path(norm_path).is_relative_to(Path(pat)):
                 return True
-            continue
-        a_obj = PurePosixPath(allowed)
-        if p_obj == a_obj or p_obj.is_relative_to(a_obj):
-            return True
-    return False
+        except ValueError:
+            pass
+    if not glob_patterns:
+        return False
+    try:
+        return bool(memory.path_matches_scope(norm_path, glob_patterns))
+    except Exception:
+        # Fail closed on malformed scope patterns instead of falling back to slash-crossing fnmatch.
+        return False
 
 
 def _added_diff_lines(diff_text: str) -> list[str]:
@@ -853,8 +965,15 @@ def _normalize_human_question(
     }
 
 
+def _append_delivery_note(result: DeliveryResult, note: str) -> None:
+    """Attach a non-fatal lifecycle hint once."""
+    text = str(note or "").strip()
+    if text and text not in result.notes:
+        result.notes.append(text)
+
+
 def _delivery_result_from_dict(data: dict[str, Any]) -> DeliveryResult:
-    return DeliveryResult(
+    result = DeliveryResult(
         delivery_id=str(data.get("delivery_id") or new_id("dlv")),
         run_id=str(data.get("run_id") or ""),
         repo_path=str(data.get("repo_path") or ""),
@@ -883,6 +1002,10 @@ def _delivery_result_from_dict(data: dict[str, Any]) -> DeliveryResult:
         updated_at=str(data.get("updated_at") or utc_now_iso()),
         schema_version=int(data.get("schema_version", 1)),
     )
+    notes = data.get("notes")
+    if isinstance(notes, list):
+        result.notes = [str(item) for item in notes if str(item).strip()]
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1243,6 +1366,8 @@ def enforce_delivery_guardrails(
     diff_text: str = "",
     ship_commands: list[str] | None = None,
     dual_verdicts: list[DeliveryVerdict] | None = None,
+    work_dir: str | Path | None = None,
+    research_dir: str = "",
 ) -> DeliveryVerdict:
     """Enforce deterministic Python safety guardrails that the LLM Judge cannot bypass."""
     out = DeliveryVerdict.from_dict(verdict.to_dict())
@@ -1317,11 +1442,21 @@ def enforce_delivery_guardrails(
     if not dirty_conflict and dirty_files and allowed_paths:
         if out.dirty_tree_isolation != "safe_selective":
             dirty_paths = list(dirty_files.keys()) if isinstance(dirty_files, dict) else list(dirty_files)
+            dirty_known = frozenset(_normalize_rel_posix(str(p)) for p in dirty_paths if str(p))
+            work_path_obj = Path(work_dir) if work_dir else None
             for path in dirty_paths:
                 norm = _normalize_rel_posix(str(path))
                 if not norm or norm == ".hflow" or norm.startswith(".hflow/"):
                     continue
-                if not _path_in_allowed(norm, allowed_paths):
+                in_allowed = _path_in_allowed(
+                    norm, allowed_paths, work_dir=work_path_obj, known_paths=dirty_known,
+                )
+                if not in_allowed and work_path_obj is not None and research_dir:
+                    aliased = qa_closeout._normalize_research_alias_path(work_path_obj, research_dir, norm)
+                    in_allowed = _path_in_allowed(
+                        aliased, allowed_paths, work_dir=work_path_obj, known_paths=dirty_known,
+                    )
+                if not in_allowed:
                     dirty_conflict = True
                     break
     if dirty_conflict:
@@ -1553,7 +1688,10 @@ def _collect_diff_context(
     """Collect `(diff_stat, bounded_diff_excerpt, full_diff_text, dirty_files)` read-only."""
     status_proc = _call_run_cmd(
         run_cmd,
-        ["git", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"],
+        [
+            "git", "status", "--porcelain=v1", "-z", "--no-renames",
+            "--untracked-files=all", "--ignore-submodules=none",
+        ],
         cwd=work_dir,
         timeout=15,
     )
@@ -1674,6 +1812,8 @@ def run_release_judge(
     if policy.get("ship_instructions"):
         ship_cmds.append(str(policy["ship_instructions"]))
 
+    judge_research_dir, _, _ = qa_closeout._research_root_and_policy(Path(work_dir), spec)
+
     if not runners:
         reasons = ["no_judge_runner_available"]
         if dual:
@@ -1693,6 +1833,8 @@ def run_release_judge(
             allowed_paths=spec.paths or None,
             diff_text=full_diff_text,
             ship_commands=ship_cmds,
+            work_dir=work_dir,
+            research_dir=judge_research_dir,
         )
 
     prompt = _build_release_judge_prompt(
@@ -1804,6 +1946,8 @@ def run_release_judge(
         diff_text=full_diff_text,
         ship_commands=ship_cmds,
         dual_verdicts=verdicts if complete and dual else None,
+        work_dir=work_dir,
+        research_dir=judge_research_dir,
     )
     if complete and failures:
         judges = ", ".join(runner for runner, _ in valid)
@@ -2404,23 +2548,159 @@ class DeliveryEngine:
         result: DeliveryResult,
         *,
         selective: bool = False,
+        rule_stages: Sequence[str] = ("closeout", "release"),
     ) -> tuple[bool, str]:
         """Commit dirty files (excluding `.hflow/`) on the current work branch without merging."""
-        status_proc = self._cmd(
-            ["git", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"],
-            cwd=work,
-            timeout=15,
-        )
+        status_args = ["git", "status", "--porcelain=v1", "-z", "--no-renames",
+                       "--untracked-files=all", "--ignore-submodules=none"]
+        status_proc = self._cmd(status_args, cwd=work, timeout=15)
         if status_proc.returncode != 0:
             return False, (status_proc.stderr or status_proc.stdout or "git status failed").strip()
-        dirty = _parse_porcelain_v1(status_proc.stdout)
-        if selective and spec.paths:
-            dirty = {p: xy for p, xy in dirty.items() if _path_in_allowed(p, spec.paths)}
+        dirty = qa_closeout._closeout_dirty_paths(status_proc.stdout)
+        research_dir, research_enabled, _ = qa_closeout._research_root_and_policy(Path(work), spec)
+        work_path_obj = Path(work)
+        index_protected = False
+        dirty_known = frozenset(dirty.keys())
+        outside: list[str] = []
+        if spec.paths:
+            outside = [
+                p for p in dirty
+                if not (
+                    _path_in_allowed(p, spec.paths, work_dir=work_path_obj, known_paths=dirty_known)
+                    or _path_in_allowed(
+                        qa_closeout._normalize_research_alias_path(work_path_obj, research_dir, p),
+                        spec.paths,
+                        work_dir=work_path_obj,
+                        known_paths=dirty_known,
+                    )
+                )
+            ]
+            if outside and not selective:
+                return False, "Uncommitted changes outside allowed_paths: " + ", ".join(map(repr, outside))
+            index_protected = bool(research_dir) and any(
+                research.is_root_index_rel(p, research_dir) for p in outside
+            )
+            for path in outside:
+                del dirty[path]
+        target = result.target_branch or spec.target_branch
+        head_sha = self._git_stdout(work, "rev-parse", "--verify", "HEAD")
+        target_sha = ""
+        if target:
+            target_sha = (
+                self._git_stdout(work, "rev-parse", "--verify", f"refs/heads/{target}^{{commit}}")
+                or self._git_stdout(work, "rev-parse", "--verify", f"{target}^{{commit}}")
+            )
+        diff_base = target_sha if (target_sha and target_sha != head_sha) else ""
+        if not diff_base and self.ledger is not None and result.run_id:
+            try:
+                run_row = self.ledger.get_run(result.run_id)
+                cand_base = str((run_row or {}).get("base_sha") or "").strip() if isinstance(run_row, dict) else ""
+                if cand_base and cand_base != head_sha:
+                    if self._cmd(["git", "cat-file", "-e", f"{cand_base}^{{commit}}"], cwd=work, timeout=15).returncode == 0:
+                        diff_base = cand_base
+            except Exception:
+                diff_base = ""
+        work_path = Path(work)
+        written_meta: dict[str, Any] = {}
+        generated: str | None = None
+        if research_dir and research_enabled and not index_protected:
+            try:
+                generated = qa_closeout._sync_research_index(
+                    work_path, spec, research_dir, dirty,
+                    base=diff_base,
+                    in_scope=lambda p: not spec.paths or _path_in_allowed(
+                        p, spec.paths, work_dir=work_path_obj, known_paths=dirty_known,
+                    ),
+                    git=lambda *args: self._cmd(list(args), cwd=work, timeout=15),
+                    note=lambda text: _append_delivery_note(result, text), run_id=result.run_id, ledger=self.ledger,
+                    excluded_dirty=outside,
+                    emit_event=False,
+                    written_meta=written_meta,
+                )
+            except RuntimeError as exc:
+                return False, str(exc)
+        has_dirty_index = bool(research_dir) and any(
+            research.is_root_index_rel(
+                qa_closeout._normalize_research_alias_path(work_path_obj, research_dir, p),
+                research_dir,
+            )
+            for p in dirty
+        )
+        if generated or has_dirty_index:
+            def _rollback_delivery_index() -> None:
+                if not generated:
+                    return
+                research._rollback_index_if_unchanged(
+                    work_path,
+                    research_dir,
+                    written_stat=written_meta.get("written_stat"),
+                    written_sha256=str(written_meta.get("written_sha256") or ""),
+                    had_before=bool(written_meta.get("had_before", False)),
+                    prior_bytes=written_meta.get("prior_bytes"),
+                    index_name=str(written_meta.get("index_name") or research.INDEX_FILENAME),
+                    prior_mode=written_meta.get("prior_mode"),
+                )
+
+            repo_target = Path(result.repo_path or work)
+            stages_to_check = tuple(dict.fromkeys(str(s) for s in (rule_stages or ("closeout",)) if str(s))) or ("closeout",)
+            for stage_name in stages_to_check:
+                try:
+                    post_rules = repo_rules.evaluate_repo_rules(
+                        repo_target,
+                        stage=stage_name,
+                        work_dir=work_path,
+                        target_sha=head_sha,
+                        base_sha=target_sha or diff_base,
+                        apply=True,
+                        run_id=result.run_id,
+                        repo_hint=repo_target,
+                    )
+                except ValueError as exc:
+                    _rollback_delivery_index()
+                    return False, f"Repository rules: {exc}"
+                if post_rules.blocked or not post_rules.passed:
+                    _rollback_delivery_index()
+                    return False, post_rules.summary or "Blocked by repository rules"
+            if generated:
+                if result.run_id:
+                    try:
+                        research._emit_research_event(
+                            self.ledger,
+                            result.run_id,
+                            "research.indexed",
+                            {
+                                "research_dir": research_dir,
+                                "index_path": generated,
+                            },
+                        )
+                    except Exception:
+                        pass
+                status_proc = self._cmd(
+                    [*status_args, "--", f":(top,literal){generated}"], cwd=work, timeout=15,
+                )
+                if status_proc.returncode != 0:
+                    return False, (status_proc.stderr or status_proc.stdout or "git status failed").strip()
+                dirty.pop(generated, None)
+                refreshed = qa_closeout._closeout_dirty_paths(status_proc.stdout)
+                if generated in refreshed:
+                    dirty[generated] = refreshed[generated]
+        try:
+            audit = research.audit_run_research(
+                work, ledger=self.ledger, run_id=result.run_id, work_dir=work,
+                research_dir=research_dir or None, spec_policy=getattr(spec, "research", None),
+            )
+            for artifact in audit.get("unpromoted_artifacts") or []:
+                uri = str(artifact.get("uri") or artifact.get("kind") or "research artifact")
+                _append_delivery_note(result, f"Unpromoted research artifact: {uri}")
+        except Exception as exc:
+            _append_delivery_note(result, f"Research audit: {exc}")
         if dirty:
-            paths = sorted(dirty.keys())
-            add_proc = self._cmd(["git", "add", "-A", "--", *paths], cwd=work, timeout=30)
-            if add_proc.returncode != 0:
-                return False, (add_proc.stderr or add_proc.stdout or "git add failed").strip()
+            paths = [f":(top,literal){path}" for path in sorted(dirty)]
+            to_stage = [f":(top,literal){path}" for path, xy in dirty.items() if xy[1] != " "]
+            if to_stage:
+                add_proc = self._cmd(["git", "add", "-A", "--", *to_stage], cwd=work, timeout=30)
+                if add_proc.returncode != 0:
+                    return False, (add_proc.stderr or add_proc.stdout or "git add failed").strip()
             cached = self._cmd(["git", "diff", "--cached", "--quiet", "--", *paths], cwd=work, timeout=15)
             if cached.returncode == 1:
                 title = " ".join((spec.title or "deliver changes").split())
@@ -2743,6 +3023,8 @@ class DeliveryEngine:
             work,
             "status",
             "--porcelain=v1",
+            "-z",
+            "--no-renames",
             "--untracked-files=all",
             "--ignore-submodules=none",
             timeout=15,
@@ -3021,6 +3303,8 @@ class DeliveryEngine:
             work,
             "status",
             "--porcelain=v1",
+            "-z",
+            "--no-renames",
             "--untracked-files=all",
             "--ignore-submodules=none",
             timeout=15,
@@ -3190,24 +3474,40 @@ class DeliveryEngine:
                 ),
             )
             try:
-                plan_res = qa_closeout.run_closeout(
-                    plan_spec,
-                    repo_path=repo,
-                    work_dir=work,
-                    work_branch=work_branch,
-                    target_branch=effective_target_branch,
-                    run_cmd=self.run_cmd,
-                    emitter=self.emitter,
-                    apply=False,
-                    allowed_paths=spec.paths or None,
-                    expected_verified_sha=None,
-                    cleanup_terminals_fn=cleanup_terminals_fn,
-                    cleanup_ui_fn=cleanup_ui_fn,
-                    comms=comms,
-                    run_id=result.run_id,
-                    included_tasks=included_tasks,
-                    ui_gate=ui_gate,
-                )
+                plan_run_base = ""
+                if self.ledger is not None and result.run_id:
+                    try:
+                        run_row = self.ledger.get_run(result.run_id)
+                        if isinstance(run_row, dict):
+                            plan_run_base = str(run_row.get("base_sha") or "").strip()
+                    except Exception:
+                        plan_run_base = ""
+                plan_kwargs: dict[str, Any] = {
+                    "repo_path": repo,
+                    "work_dir": work,
+                    "work_branch": work_branch,
+                    "target_branch": effective_target_branch,
+                    "run_cmd": self.run_cmd,
+                    "emitter": self.emitter,
+                    "apply": False,
+                    "allowed_paths": spec.paths or None,
+                    "expected_verified_sha": None,
+                    "cleanup_terminals_fn": cleanup_terminals_fn,
+                    "cleanup_ui_fn": cleanup_ui_fn,
+                    "comms": comms,
+                    "run_id": result.run_id,
+                    "included_tasks": included_tasks,
+                    "ui_gate": ui_gate,
+                    "research_note": lambda text: _append_delivery_note(result, text),
+                    "ledger": self.ledger,
+                    "base_sha": plan_run_base,
+                }
+                plan_params = inspect.signature(qa_closeout.run_closeout).parameters
+                if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in plan_params.values()):
+                    for opt_key in ("ledger", "base_sha", "research_note"):
+                        if opt_key not in plan_params:
+                            plan_kwargs.pop(opt_key, None)
+                plan_res = qa_closeout.run_closeout(plan_spec, **plan_kwargs)
                 result.closeout = plan_res.to_dict()
                 plan_summary = plan_res.summary
             except Exception as exc:
@@ -3268,6 +3568,23 @@ class DeliveryEngine:
                 self._mark_step(result, "judged", {"decision": "ship", "approved_by_human": True})
             self._emit("delivery.judged", result, decision="ship", approved_by_human=True)
         elif same_judged_sha and result.decision == "ship":
+            # Never reuse a cached 'ship' decision on resume if live hard gates or repo rules
+            # now fail (e.g. a leftover unvetted INDEX.md from a prior failed staging cleanup).
+            resume_blockers: list[str] = list(hard_gate_blockers(merged_gates))
+            for gname in (*(policy.get("required_gates") or ()), *stages_to_eval):
+                gkey = str(gname).strip()
+                if gkey and gkey in merged_gates and _gate_failed(merged_gates[gkey]) and gkey not in resume_blockers:
+                    resume_blockers.append(gkey)
+            if resume_blockers:
+                return self._escalate(
+                    result,
+                    policy,
+                    status="needs_human",
+                    decision="ask_human",
+                    summary="Hard gates failed on delivery resume: " + ", ".join(resume_blockers),
+                    reasons=["hard_gate_failed", *resume_blockers],
+                    project_path=repo,
+                )
             if isinstance(result.verdict, dict):
                 verdict_obj = DeliveryVerdict.from_dict(result.verdict)
         else:
@@ -3380,7 +3697,9 @@ class DeliveryEngine:
             result.status = "closing_out"
             self._persist(result)
             if "closeout_commit" not in result.completed_steps:
-                ok, err = self._commit_worktree(spec, work, result, selective=selective_staging)
+                ok, err = self._commit_worktree(
+                    spec, work, result, selective=selective_staging, rule_stages=stages_to_eval,
+                )
                 if not ok:
                     return self._escalate(
                         result, policy, status="failed", decision=None,
@@ -3401,23 +3720,34 @@ class DeliveryEngine:
                         cleanup_all=spec.closeout_policy.cleanup_all,
                     ),
                 )
-                c_res = qa_closeout.run_closeout(
-                    merge_spec,
-                    repo_path=repo,
-                    work_dir=work,
-                    work_branch=result.branch or work_branch,
-                    target_branch=effective_target_branch,
-                    run_cmd=self.run_cmd,
-                    emitter=self.emitter,
-                    apply=True,
-                    allowed_paths=(spec.paths or None) if not selective_staging else None,
-                    cleanup_terminals_fn=cleanup_terminals_fn,
-                    cleanup_ui_fn=cleanup_ui_fn,
-                    comms=comms,
-                    run_id=result.run_id,
-                    included_tasks=included_tasks,
-                    ui_gate=ui_gate,
-                )
+                closeout_kwargs: dict[str, Any] = {
+                    "repo_path": repo,
+                    "work_dir": work,
+                    "work_branch": result.branch or work_branch,
+                    "target_branch": effective_target_branch,
+                    "run_cmd": self.run_cmd,
+                    "emitter": self.emitter,
+                    "apply": True,
+                    "allowed_paths": spec.paths or None,
+                    "research_note": lambda text: _append_delivery_note(result, text),
+                    "cleanup_terminals_fn": cleanup_terminals_fn,
+                    "cleanup_ui_fn": cleanup_ui_fn,
+                    "comms": comms,
+                    "run_id": result.run_id,
+                    "included_tasks": included_tasks,
+                    "ui_gate": ui_gate,
+                    "ledger": self.ledger,
+                    "base_sha": str((self.ledger.get_run(result.run_id) or {}).get("base_sha") or "")
+                    if (self.ledger is not None and result.run_id) else "",
+                    "rule_stages": stages_to_eval,
+                    "allow_bracket_globs": True,
+                }
+                accepted_params = inspect.signature(qa_closeout.run_closeout).parameters
+                if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in accepted_params.values()):
+                    for opt_key in ("ledger", "base_sha", "research_note", "rule_stages", "allow_bracket_globs"):
+                        if opt_key not in accepted_params:
+                            closeout_kwargs.pop(opt_key, None)
+                c_res = qa_closeout.run_closeout(merge_spec, **closeout_kwargs)
                 result.closeout = c_res.to_dict()
                 if not c_res.ok:
                     return self._escalate(
@@ -3442,23 +3772,34 @@ class DeliveryEngine:
                         cleanup_all=False,
                     ),
                 )
-                c_res = qa_closeout.run_closeout(
-                    merge_spec,
-                    repo_path=repo,
-                    work_dir=work,
-                    work_branch=result.branch or work_branch,
-                    target_branch=effective_target_branch,
-                    run_cmd=self.run_cmd,
-                    emitter=self.emitter,
-                    apply=True,
-                    allowed_paths=(spec.paths or None) if not selective_staging else None,
-                    cleanup_terminals_fn=cleanup_terminals_fn,
-                    cleanup_ui_fn=cleanup_ui_fn,
-                    comms=comms,
-                    run_id=result.run_id,
-                    included_tasks=included_tasks,
-                    ui_gate=ui_gate,
-                )
+                closeout_kwargs: dict[str, Any] = {
+                    "repo_path": repo,
+                    "work_dir": work,
+                    "work_branch": result.branch or work_branch,
+                    "target_branch": effective_target_branch,
+                    "run_cmd": self.run_cmd,
+                    "emitter": self.emitter,
+                    "apply": True,
+                    "allowed_paths": spec.paths or None,
+                    "research_note": lambda text: _append_delivery_note(result, text),
+                    "cleanup_terminals_fn": cleanup_terminals_fn,
+                    "cleanup_ui_fn": cleanup_ui_fn,
+                    "comms": comms,
+                    "run_id": result.run_id,
+                    "included_tasks": included_tasks,
+                    "ui_gate": ui_gate,
+                    "ledger": self.ledger,
+                    "base_sha": str((self.ledger.get_run(result.run_id) or {}).get("base_sha") or "")
+                    if (self.ledger is not None and result.run_id) else "",
+                    "rule_stages": stages_to_eval,
+                    "allow_bracket_globs": True,
+                }
+                accepted_params = inspect.signature(qa_closeout.run_closeout).parameters
+                if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in accepted_params.values()):
+                    for opt_key in ("ledger", "base_sha", "research_note", "rule_stages", "allow_bracket_globs"):
+                        if opt_key not in accepted_params:
+                            closeout_kwargs.pop(opt_key, None)
+                c_res = qa_closeout.run_closeout(merge_spec, **closeout_kwargs)
                 result.closeout = c_res.to_dict()
                 if not c_res.ok:
                     return self._escalate(
@@ -3487,7 +3828,9 @@ class DeliveryEngine:
                 result.status = "closing_out"
                 self._persist(result)
                 if "closeout_commit" not in result.completed_steps:
-                    ok, err = self._commit_worktree(spec, work, result, selective=selective_staging)
+                    ok, err = self._commit_worktree(
+                    spec, work, result, selective=selective_staging, rule_stages=stages_to_eval,
+                )
                     if not ok:
                         return self._escalate(
                             result, policy, status="failed", decision=None,
@@ -3519,7 +3862,9 @@ class DeliveryEngine:
                 result.status = "closing_out"
                 self._persist(result)
                 if "closeout_commit" not in result.completed_steps:
-                    ok, err = self._commit_worktree(spec, work, result, selective=selective_staging)
+                    ok, err = self._commit_worktree(
+                    spec, work, result, selective=selective_staging, rule_stages=stages_to_eval,
+                )
                     if not ok:
                         return self._escalate(
                             result, policy, status="failed", decision=None,
@@ -3550,7 +3895,9 @@ class DeliveryEngine:
                     self._mark_step(result, "pr_branch", {"branch": new_branch})
 
                 if "closeout_commit" not in result.completed_steps:
-                    ok, err = self._commit_worktree(spec, work, result, selective=selective_staging)
+                    ok, err = self._commit_worktree(
+                    spec, work, result, selective=selective_staging, rule_stages=stages_to_eval,
+                )
                     if not ok:
                         return self._escalate(
                             result, policy, status="failed", decision=None,

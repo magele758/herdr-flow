@@ -1071,7 +1071,6 @@ def _v1_existing_ledger():
         if _v1_skip_default_ledger():
             return None
         db_path = default_ledger_path()
-        db_path.parent.mkdir(parents=True, exist_ok=True)
         return Ledger(db_path=db_path)
     except Exception:
         return None
@@ -2885,6 +2884,85 @@ def _interactive_runner_command(
     return [binary, *options, *effort_args, *extra_args, *model_args, *prompt_args]
 
 
+def _hflow_run_id_present(extra_env: dict[str, str] | None = None) -> bool:
+    for source in (extra_env or {}, os.environ):
+        if str(source.get("HFLOW_RUN_ID") or source.get(getattr(contracts, "ENV_HFLOW_RUN_ID", "HFLOW_RUN_ID")) or "").strip():
+            return True
+    return False
+
+
+def _build_launch_research_directive(
+    prompt_text: str,
+    *,
+    runner: str,
+    role: str,
+    work_dir: str,
+    allowed_paths: Sequence[str] | None,
+    extra_env: dict[str, str] | None,
+    readonly: bool = False,
+) -> str:
+    try:
+        from hflow import research as research_mod
+    except ImportError:
+        return ""
+    header = research_mod.WORKER_RESEARCH_PERSISTENCE_HEADER
+    if header in (prompt_text or ""):
+        return ""
+    repo_path = work_dir.strip()
+    if not repo_path:
+        return ""
+    try:
+        resolution = research_mod.resolve_research_root(repo_path, strict_config=False)
+    except Exception:
+        return ""
+    if not bool(resolution.effective_policy.get("inject_directive", True)):
+        return ""
+    raw_slug = str(resolution.effective_policy.get("topic_slug") or "").strip()
+    try:
+        topic_slug = research_mod.validate_topic_slug_hint(raw_slug) if raw_slug else ""
+    except Exception:
+        topic_slug = ""
+    topic_dir = f"{resolution.relative_dir}/{topic_slug}/" if topic_slug else ""
+    try:
+        return research_mod.build_worker_research_persistence_directive(
+            research_dir=resolution.relative_dir,
+            runner=runner,
+            role=role,
+            readonly=readonly,
+            allowed_paths=tuple(allowed_paths or ()),
+            topic_dir=topic_dir,
+            is_v1=not _hflow_run_id_present(extra_env),
+        )
+    except Exception:
+        return ""
+
+
+def _worktree_unmerged_research_reason(wt: Path, repo_root: str, branch: str | None, base_sha: str) -> str:
+    try:
+        from hflow import research as research_mod
+    except ImportError:
+        return ""
+    repo_head = ""
+    head_res = run_cmd(["git", "rev-parse", "--verify", "HEAD"], cwd=repo_root)
+    if getattr(head_res, "returncode", 1) == 0:
+        repo_head = str(getattr(head_res, "stdout", "") or "").strip()
+    try:
+        resolved_dir = research_mod.resolve_research_root(wt, strict_config=True).relative_dir
+        discovered = research_mod.discover_worktree_research(
+            wt, research_dir=resolved_dir, base_sha=repo_head or str(base_sha or ""),
+        )
+    except Exception:
+        return "unreadable research files"
+    research_dir = str(discovered.get("research_dir") or "docs/research")
+    if discovered.get("has_uncommitted_research") or discovered.get("committed_new") or discovered.get("ignored"):
+        return research_dir
+    if branch and discovered.get("has_research"):
+        anc = run_cmd(["git", "merge-base", "--is-ancestor", str(branch), "HEAD"], cwd=repo_root)
+        if getattr(anc, "returncode", 1) != 0:
+            return research_dir
+    return ""
+
+
 def launch_hc_worker(
     job_info: dict,
     batch_id: str,
@@ -2899,6 +2977,7 @@ def launch_hc_worker(
     *,
     stop_event: threading.Event | None = None,
     on_terminal_created: Callable[[str], None] | None = None,
+    inject_research_directive: bool = True,
 ) -> dict:
     name = job_info["name"]
     runner = job_info["runner"]
@@ -2932,12 +3011,26 @@ def launch_hc_worker(
         inbox_directive = build_worker_inbox_suppression_directive(runner=runner, role=worker_role)
         if inbox_directive:
             inbox_block = f"\n\n{inbox_directive}"
+    research_block = ""
+    if runner != "mock" and inject_research_directive:
+        research_directive = _build_launch_research_directive(
+            prompt_text,
+            runner=runner,
+            role=worker_role,
+            work_dir=str(wt_dir or ""),
+            allowed_paths=owned_paths,
+            extra_env=extra_env,
+            readonly=bool(job_info.get("readonly")),
+        )
+        if research_directive:
+            research_block = f"\n\n{research_directive}"
     preamble = QA_FIX_PREAMBLE if qa_fix else DYNAMIC_FEATURE_PREAMBLE
     combined_prompt = (
         preamble
         + prompt_text
         + multi_agent_block
         + inbox_block
+        + research_block
         + build_sync_footer(ready_file, isolation=isolation, owned_paths=owned_paths)
     )
 
@@ -5408,7 +5501,7 @@ def cmd_fix(args) -> int:
     return 0
 
 
-def close_batch(repo_root: str, bid: str, state: dict) -> None:
+def close_batch(repo_root: str, bid: str, state: dict, *, force: bool = False) -> None:
     view = state.get("view")
     if view != "hidden":
         ls_data = herdr_app_ls()
@@ -5459,25 +5552,76 @@ def close_batch(repo_root: str, bid: str, state: dict) -> None:
 
     repo_resolved = Path(repo_root).resolve()
     had_worktrees = False
+    preserved: list[str] = []
 
     for w in state["workers"]:
         tid = w["tid"]
         run_cmd([hc_bin(), "kill", tid])
         run_cmd([hc_bin(), "rm", tid])
         wt_str = w.get("worktree")
+        skip_worktree = False
         if wt_str:
             wt = Path(wt_str)
             if wt.resolve() != repo_resolved:
                 had_worktrees = True
-                if wt.exists():
-                    rm_res = run_cmd(["git", "worktree", "remove", "--force", str(wt)], cwd=repo_root)
-                    if rm_res.returncode != 0 and wt.exists():
-                        shutil.rmtree(wt, ignore_errors=True)
-        if w.get("branch"):
+                if wt.exists() and not force:
+                    reason = _worktree_unmerged_research_reason(
+                        wt, repo_root, w.get("branch"), str(state.get("base_sha") or ""),
+                    )
+                    if reason:
+                        skip_worktree = True
+                        preserved.append(str(wt))
+                        print(
+                            f"[hflow] 拒绝删除含未合并研究文档的 worktree: {wt} ({reason}/)。"
+                            f"请先 hflow merge，或 hflow research promote --from-worktree {wt} --topic <slug>，"
+                            "或 hflow close --force。",
+                            file=sys.stderr,
+                        )
+                if wt.exists() and not skip_worktree:
+                    if not force:
+                        from hflow import prune as _prune_mod
+
+                        try:
+                            with _prune_mod.guarded_worktree_remove_lock(wt, ledger=None) as (
+                                allowed_rm,
+                                _block_reason,
+                            ):
+                                if not allowed_rm:
+                                    skip_worktree = True
+                                    preserved.append(str(wt))
+                                    print(
+                                        f"[hflow] 拒绝删除含已沉淀研究目标的 worktree: {wt}。"
+                                        "如需强制删除请使用 hflow close --force。",
+                                        file=sys.stderr,
+                                    )
+                                else:
+                                    rm_res = run_cmd(["git", "worktree", "remove", "--force", str(wt)], cwd=repo_root)
+                                    if rm_res.returncode != 0 and wt.exists():
+                                        shutil.rmtree(wt, ignore_errors=True)
+                        except OSError as exc:
+                            skip_worktree = True
+                            preserved.append(str(wt))
+                            print(
+                                f"[hflow] 已沉淀研究校验失败，保留 worktree {wt}: {exc}",
+                                file=sys.stderr,
+                            )
+                    else:
+                        rm_res = run_cmd(["git", "worktree", "remove", "--force", str(wt)], cwd=repo_root)
+                        if rm_res.returncode != 0 and wt.exists():
+                            shutil.rmtree(wt, ignore_errors=True)
+        if w.get("branch") and not skip_worktree:
             run_cmd(["git", "branch", "-D", w["branch"]], cwd=repo_root)
 
     if had_worktrees or state.get("isolation", "worktree") == "worktree":
         run_cmd(["git", "worktree", "prune"], cwd=repo_root)
+    if preserved:
+        save_state(repo_root, bid, state)
+        _publish_batch_viz(repo_root, bid, no_viz=state.get("no_viz", False))
+        print(
+            f"PARTIAL CLOSE batch={bid}: 已关闭终端，但保留 {len(preserved)} 个含未合并研究文档的 worktree。"
+            "使用 hflow close --force 可强制删除。"
+        )
+        return
     state["closed"] = True
     save_state(repo_root, bid, state)
     _publish_batch_viz(repo_root, bid, no_viz=state.get("no_viz", False))
@@ -5572,7 +5716,7 @@ def cmd_merge(args) -> int:
 def cmd_close(args) -> int:
     repo_root = git_root()
     bid, state = load_state(repo_root, args.batch)
-    close_batch(repo_root, bid, state)
+    close_batch(repo_root, bid, state, force=bool(getattr(args, "force", False)))
     return 0
 
 
@@ -5746,6 +5890,11 @@ def register_v1_subcommands(sub, *, include_status: bool = True, include_wait: b
 
     sp_close = sub.add_parser("close", help="关闭并清理指定批次的终端、分屏/Tab 与 worktree")
     sp_close.add_argument("--batch", help="指定批次 ID（默认最新）")
+    sp_close.add_argument(
+        "--force",
+        action="store_true",
+        help="即使 worktree 含未合并的项目研究文档也强制删除",
+    )
     sp_close.set_defaults(func=cmd_close)
 
 

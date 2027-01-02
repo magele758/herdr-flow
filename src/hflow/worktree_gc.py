@@ -6,6 +6,7 @@ Pure Python 3.10+ stdlib only.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -18,6 +19,7 @@ import re
 import signal
 import stat
 import subprocess
+import sys
 import time
 from typing import Any, Callable, Iterator
 
@@ -43,10 +45,20 @@ class WorktreeGcPlan:
     dirty: bool = False
     discard_unmerged: bool = False
     _git_refs: tuple[str, str] = field(default=("main", ""), init=False, repr=False, compare=False)
+    _research_paths: list[str] = field(default_factory=list, init=False, repr=False, compare=False)
+    _research_dir: str = field(default="", init=False, repr=False, compare=False)
+    _explicit_research_dir: str = field(default="", init=False, repr=False, compare=False)
+    _spec_policy: Any = field(default=None, init=False, repr=False, compare=False)
+    _active_paths: tuple[str, ...] = field(default=(), init=False, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         del data["_git_refs"]
+        del data["_research_paths"]
+        del data["_research_dir"]
+        del data["_explicit_research_dir"]
+        del data["_spec_policy"]
+        del data["_active_paths"]
         return data
 
 
@@ -300,8 +312,54 @@ def _tree_path(repo: Path, value: str) -> Path:
     return path if path.is_absolute() else repo / path
 
 
+def _ancestor_inodes(path: Path) -> set[tuple[int, int]]:
+    inodes: set[tuple[int, int]] = set()
+    cur = path
+    while cur != Path(cur.anchor):
+        try:
+            st = os.lstat(cur)
+            if not stat.S_ISLNK(st.st_mode):
+                inodes.add((st.st_dev, st.st_ino))
+        except OSError:
+            pass
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return inodes
+
+
 def _overlaps(path: Path, other: Path) -> bool:
-    return path.is_relative_to(other) or other.is_relative_to(path)
+    if path.is_relative_to(other) or other.is_relative_to(path):
+        return True
+    try:
+        p_res = path.expanduser().resolve(strict=False)
+    except OSError:
+        p_res = path
+    try:
+        o_res = other.expanduser().resolve(strict=False)
+    except OSError:
+        o_res = other
+    if p_res.is_relative_to(o_res) or o_res.is_relative_to(p_res):
+        return True
+    if sys.platform in ("darwin", "win32"):
+        p_parts = tuple(part.casefold() for part in p_res.parts)
+        o_parts = tuple(part.casefold() for part in o_res.parts)
+        n = min(len(p_parts), len(o_parts))
+        if n > 0 and p_parts[:n] == o_parts[:n]:
+            return True
+    try:
+        pst = os.lstat(p_res)
+        if not stat.S_ISLNK(pst.st_mode) and (pst.st_dev, pst.st_ino) in _ancestor_inodes(o_res):
+            return True
+    except OSError:
+        pass
+    try:
+        ost = os.lstat(o_res)
+        if not stat.S_ISLNK(ost.st_mode) and (ost.st_dev, ost.st_ino) in _ancestor_inodes(p_res):
+            return True
+    except OSError:
+        pass
+    return False
 
 
 def _git_oid(repo: Path, ref: str) -> str:
@@ -353,6 +411,8 @@ def plan_run_git_gc(
     discard_unmerged: bool = False,
     active_paths: set[str] | tuple[str, ...] = (),
     extra_worktrees: list[tuple[str, str]] | None = None,
+    run: Mapping[str, Any] | None = None,
+    research_dir: str = "",
 ) -> list[WorktreeGcPlan]:
     """Plan safe git worktree & managed branch cleanup without mutating git state."""
     repo = Path(repo).absolute()
@@ -365,6 +425,7 @@ def plan_run_git_gc(
         return []
 
     plans = []
+    policy = _run_spec(run).get("research") if run else None
     registrations = _registrations(repo) if _safe_path(repo) else []
     main = registrations[0].path if registrations else repo
     by_path = {entry.path: entry for entry in registrations[1:]}
@@ -400,8 +461,25 @@ def plan_run_git_gc(
         elif not registration and any(entry.branch == branch for entry in registrations):
             plan.reason = "branch_checked_out"
         else:
-            _plan_managed_worktree(plan, path, repo, registration, target_ref, target_oid, base_oid)
+            plan._explicit_research_dir = research_dir
+            plan._research_dir = research_dir
+            plan._spec_policy = policy
+            plan._active_paths = tuple(str(p) for p in active)
+            _plan_managed_worktree(
+                plan, path, repo, registration, target_ref, target_oid, base_oid, spec_policy=policy,
+            )
     return plans
+
+
+def _run_spec(run: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Ledger records decode spec; read-only snapshots can retain its JSON text."""
+    spec = run.get("spec") or run.get("spec_json")
+    if isinstance(spec, str):
+        try:
+            spec = json.loads(spec)
+        except ValueError:
+            return {}
+    return spec if isinstance(spec, Mapping) else {}
 
 
 def _plan_managed_worktree(
@@ -412,6 +490,8 @@ def _plan_managed_worktree(
     target_ref: str,
     target_oid: str,
     base_oid: str,
+    *,
+    spec_policy: Any = None,
 ) -> None:
     branch_oid = _git_oid(repo, f"refs/heads/{plan.branch}")
     if not branch_oid:
@@ -427,6 +507,39 @@ def _plan_managed_worktree(
             plan.reason = "status_unavailable"
             return
         plan.dirty = bool(status.stdout)
+        # Research outputs may be untracked or gitignored and therefore are not
+        # represented by a normal dirty-worktree check. Keep them unless the
+        # caller explicitly requested discard_unmerged.
+        try:
+            from . import research
+            from .contracts import ResearchPolicy
+            policy_obj = ResearchPolicy.from_dict(spec_policy) if spec_policy else None
+            resolved_dir = research.resolve_research_root(
+                path,
+                cli_research_dir=(plan._explicit_research_dir or None),
+                spec_policy=policy_obj,
+                strict_config=True,
+            ).relative_dir
+            plan._research_dir = resolved_dir
+            discovered = research.discover_worktree_research(path, research_dir=resolved_dir)
+            research_paths = sorted(set(
+                str(item) for key in ("dirty_tracked", "untracked", "ignored")
+                for item in (discovered.get(key) or [])
+                if str(item)
+            ))
+        except Exception:
+            if not plan.discard_unmerged:
+                plan.dirty = True
+                plan.action = "keep"
+                plan.reason = "unpromoted_research"
+                return
+            research_paths = []
+        plan._research_paths = research_paths
+        if research_paths and not plan.discard_unmerged:
+            plan.dirty = True
+            plan.action = "keep"
+            plan.reason = "unpromoted_research"
+            return
 
     unique = _unique_commits(repo, branch_oid, target_oid, base_oid)
     plan.unique_commits = unique or []
@@ -442,6 +555,8 @@ def apply_run_git_gc(
     plans: list[WorktreeGcPlan],
     *,
     prune_registrations: bool = True,
+    extra_active_paths_fn: Callable[[], Sequence[str] | None] | None = None,
+    remove_guard: Callable[[Path], Any] | None = None,
 ) -> WorktreeGcReport:
     """Execute planned worktree removals, safe branch deletions, and stale registration prune."""
     report = WorktreeGcReport(dry_run=False, plans=list(plans))
@@ -452,20 +567,45 @@ def apply_run_git_gc(
             report.kept_paths.append(plan.worktree_path)
             continue
         try:
-            _apply_git_plan(plan, report)
+            _apply_git_plan(
+                plan,
+                report,
+                extra_active_paths_fn=extra_active_paths_fn,
+                remove_guard=remove_guard,
+            )
         except (OSError, ValueError) as exc:
             report.errors.append(str(exc))
     report.ok = not report.errors
     return report
 
 
-def _apply_git_plan(plan: WorktreeGcPlan, report: WorktreeGcReport) -> None:
+def _apply_git_plan(
+    plan: WorktreeGcPlan,
+    report: WorktreeGcReport,
+    *,
+    extra_active_paths_fn: Callable[[], Sequence[str] | None] | None = None,
+    remove_guard: Callable[[Path], Any] | None = None,
+) -> None:
     repo, path = Path(plan.repo_path), Path(plan.worktree_path)
     target, base = plan._git_refs
+    live_extra: tuple[str, ...] = ()
+    if callable(extra_active_paths_fn):
+        fetched = extra_active_paths_fn()
+        if fetched is None:
+            report.kept_paths.append(str(path))
+            raise OSError(f"{path}: unable to reload live protected paths before worktree removal")
+        live_extra = tuple(str(p) for p in fetched if str(p))
+    recheck_active = tuple(dict.fromkeys((
+        *(p.worktree_path for p in report.plans if p.reason == "active_path"),
+        *plan._active_paths,
+        *live_extra,
+    )))
     current, = plan_run_git_gc(
         repo, [], target_branch=target, base_sha=base, discard_unmerged=plan.discard_unmerged,
         extra_worktrees=[(str(path), plan.branch)],
-        active_paths=tuple(p.worktree_path for p in report.plans if p.reason == "active_path"),
+        active_paths=recheck_active,
+        research_dir=plan._explicit_research_dir,
+        run=({"spec": {"research": plan._spec_policy}} if plan._spec_policy else None),
     )
     if current.action != plan.action:
         report.kept_paths.append(str(path))
@@ -476,8 +616,28 @@ def _apply_git_plan(plan: WorktreeGcPlan, report: WorktreeGcReport) -> None:
     registrations = _registrations(repo)
     present = path.exists()
     if any(entry.path == path for entry in registrations[1:]):
-        args = ["--force"] if plan.discard_unmerged else []
-        result = _git(repo, "worktree", "remove", *args, "--", str(path))
+        # Final live reload + removal serialized under remove_guard (when supplied) so no
+        # concurrent promotion can commit between reloading SQLite and executing git worktree remove.
+        from contextlib import nullcontext
+
+        guard_cm = remove_guard(path) if callable(remove_guard) else nullcontext(None)
+        with guard_cm as guarded_extra:
+            if callable(remove_guard):
+                final_extra = guarded_extra
+            elif callable(extra_active_paths_fn):
+                final_extra = extra_active_paths_fn()
+            else:
+                final_extra = ()
+            if final_extra is None:
+                report.kept_paths.append(str(path))
+                raise OSError(f"{path}: unable to reload live protected paths before worktree removal")
+            if final_extra:
+                final_active = tuple(_tree_path(repo, str(p)).resolve() for p in final_extra if str(p))
+                if any(_overlaps(path, protected) for protected in final_active):
+                    report.kept_paths.append(str(path))
+                    raise OSError(f"{path}: worktree gained protected path before removal (active_path)")
+            args = ["--force"] if plan.discard_unmerged else []
+            result = _git(repo, "worktree", "remove", *args, "--", str(path))
         if result.returncode:
             report.kept_paths.append(str(path))
             raise OSError(f"{path}: {result.stderr.strip() or 'git worktree remove failed'}")
@@ -943,10 +1103,18 @@ def _stop_git_plans(
             str(_resolve_gc_path(item["work_dir"])) for item in ledger.list_attempts(other["run_id"])
             if item.get("work_dir") and _local_host(item)
         )
-    target = (run.get("spec") or {}).get("target_branch") or run.get("target_ref") or "main"
+    if not discard_unmerged:
+        from . import prune as _prune_mod
+
+        prot_paths, _prot_inodes = _prune_mod._collect_protected_research_from_ledger_or_default(
+            ledger, raise_on_error=True,
+        )
+        for prot_p in prot_paths:
+            active.add(str(prot_p))
+    target = _run_spec(run).get("target_branch") or run.get("target_ref") or "main"
     return plan_run_git_gc(
         repo, normalized_attempts, run_id=run["run_id"], target_branch=target, base_sha=run.get("base_sha") or "",
-        discard_unmerged=discard_unmerged, active_paths=tuple(active), extra_worktrees=extra,
+        discard_unmerged=discard_unmerged, active_paths=tuple(active), extra_worktrees=extra, run=run,
     )
 
 
@@ -972,6 +1140,12 @@ def plan_stop_run(
             report.git_gc.kept_paths = [
                 plan.worktree_path for plan in report.git_gc.plans if plan.action == "keep"
             ]
+        for plan in report.git_gc.plans:
+            if plan.discard_unmerged and plan._research_paths:
+                report.notes.append(
+                    f"Discarded unpromoted research in {plan.worktree_path}: "
+                    + ", ".join(plan._research_paths)
+                )
         report.notes.append(f"Cancel with reason {reason}")
         if report.coordinator_liveness == "live":
             matched = (
@@ -985,6 +1159,45 @@ def plan_stop_run(
         _stop_refusal(report, "stop_plan_failed", str(exc))
     report.ok = not report.errors
     return report
+
+
+def _make_stop_remove_guard(ledger: Any, errors: list[str]) -> Callable[[Path], Any]:
+    """Build a ``remove_guard`` context manager holding ``LOCK_EX`` across live promotion checks."""
+    from contextlib import contextmanager
+    from . import ledger as _ledger_mod, prune as _prune_mod
+
+    @contextmanager
+    def _stop_remove_guard(_wt_path: Path):
+        if ledger is not None:
+            raw_db = getattr(ledger, "db_path", None)
+            lock_paths = [Path(raw_db)] if raw_db is not None else []
+        else:
+            lock_paths = [_prune_mod._default_db_path()]
+        if lock_paths:
+            try:
+                lcm = _ledger_mod.ledger_io_lock(lock_paths, exclusive=True)
+                lcm.__enter__()
+            except OSError as exc:
+                errors.append(f"ledger lock failed before stop worktree removal: {exc}")
+                yield None
+                return
+        else:
+            lcm = None
+        try:
+            try:
+                live_paths, _ = _prune_mod._collect_protected_research_from_ledger_or_default(
+                    ledger, db_paths=lock_paths if ledger is None else None, raise_on_error=True,
+                )
+            except OSError as exc:
+                errors.append(f"live research protection check failed before stop removal: {exc}")
+                yield None
+                return
+            yield tuple(str(p) for p in live_paths)
+        finally:
+            if lcm is not None:
+                lcm.__exit__(None, None, None)
+
+    return _stop_remove_guard
 
 
 def execute_stop_run(
@@ -1030,7 +1243,14 @@ def execute_stop_run(
                 report.notes.append("Git cleanup deferred because terminal cleanup failed")
             elif not keep_git:
                 plans = _stop_git_plans(ledger, latest, attempts, discard_unmerged)
-                report.git_gc = apply_run_git_gc(plans)
+                for plan in plans:
+                    if plan.discard_unmerged and plan._research_paths:
+                        report.notes.append(
+                            f"Discarded unpromoted research in {plan.worktree_path}: "
+                            + ", ".join(plan._research_paths)
+                        )
+                remove_guard = _make_stop_remove_guard(ledger, report.errors) if not discard_unmerged else None
+                report.git_gc = apply_run_git_gc(plans, remove_guard=remove_guard)
                 report.errors.extend(report.git_gc.errors)
     except Exception as exc:
         _stop_refusal(report, "stop_failed", str(exc))

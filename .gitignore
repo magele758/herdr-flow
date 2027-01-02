@@ -9,3 +9,11 @@ dist/
 mods/*/gpui-kit.d.ts
 mods/*/herdr.d.ts
 mods/*/jsconfig.json
+
+# sTLA+ / TLC artifacts
+formal/states/
+formal/*.dump
+formal/*_TTrace_*
+*.jar
+*.class
+metadir/

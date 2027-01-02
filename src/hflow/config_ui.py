@@ -424,6 +424,7 @@ def _state(cfg_file: Path, cfg: dict[str, Any], rules_home: Path | None, *, refr
             "targets": list(contracts.DELIVERY_TARGETS),
             "judge_slot_options": ["high", *reviewer_options[1:]],
         },
+        "research": contracts.research_config(cfg),
         "sound": {
             **contracts.sound_config(cfg),
             "presets": list(contracts.SOUND_PRESETS),
@@ -1147,6 +1148,46 @@ def _edit_delivery(action: str, payload: Mapping[str, Any], cfg: dict[str, Any])
     cfg["delivery"] = {**(existing if isinstance(existing, dict) else {}), **changes}
 
 
+def _edit_research(action: str, payload: Mapping[str, Any], cfg: dict[str, Any]) -> None:
+    if action == "reset_research":
+        _check_fields(payload, set())
+        cfg.pop("research", None)
+        return
+
+    bool_fields = ("inject_directive", "inject_context", "auto_index_on_closeout", "preserve_race_losers")
+    context_limits = {"max_context_topics": 50, "max_context_chars": 8000}
+    _check_fields(payload, {"default_dir", "privacy_check", *bool_fields, *context_limits})
+    if not payload:
+        raise ValueError("set_research requires at least one field")
+
+    changes: dict[str, Any] = {}
+    if "default_dir" in payload:
+        directory = contracts.normalize_research_root_dir(_text(payload, "default_dir"))
+        if not directory:
+            raise ValueError("default_dir must be a safe repository-relative research directory")
+        changes["default_dir"] = directory
+    for key in bool_fields:
+        if key in payload:
+            value = payload[key]
+            if not isinstance(value, bool):
+                raise ValueError(f"{key} must be true or false")
+            changes[key] = value
+    for key, limit in context_limits.items():
+        if key in payload:
+            value = payload[key]
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= limit:
+                raise ValueError(f"{key} must be an integer between 0 and {limit}")
+            changes[key] = value
+    if "privacy_check" in payload:
+        mode = _text(payload, "privacy_check").lower()
+        if mode not in contracts.RESEARCH_PRIVACY_MODES:
+            raise ValueError("privacy_check must be block, warn, or off")
+        changes["privacy_check"] = mode
+
+    existing = cfg.get("research")
+    cfg["research"] = {**(existing if isinstance(existing, dict) else {}), **changes}
+
+
 def _stored_execution_profile_name(cfg: Mapping[str, Any]) -> str:
     raw = cfg.get("execution_profile", cfg.get("profile", contracts.DEFAULT_EXECUTION_PROFILE))
     if isinstance(raw, dict):
@@ -1569,6 +1610,8 @@ def apply_config_mutation(
                 _edit_sound(action, payload, cfg)
             elif action in {"set_delivery", "reset_delivery"}:
                 _edit_delivery(action, payload, cfg)
+            elif action in {"set_research", "reset_research"}:
+                _edit_research(action, payload, cfg)
             elif action in {"set_execution_profile", "reset_execution_profile"}:
                 _edit_execution_profile(action, payload, cfg)
             elif action == "set_compute_pool":
@@ -1952,6 +1995,31 @@ function soundSettings(){
       box(submit,button('试听',()=>mutate('test_sound',{sound:sound.value,custom_file:custom.value})),
         button('恢复默认',()=>mutate('reset_sound',{})))));
 }
+function researchSettings(){
+  const settings=state.research;
+  if(!settings)return null;
+  const directory=input(settings.default_dir,{required:true});
+  const directive=checkbox(settings.inject_directive),context=checkbox(settings.inject_context);
+  const topics=input(settings.max_context_topics,{type:'number',min:'0',max:'50',step:'1',required:true});
+  const chars=input(settings.max_context_chars,{type:'number',min:'0',max:'8000',step:'1',required:true});
+  const autoIndex=checkbox(settings.auto_index_on_closeout),preserve=checkbox(settings.preserve_race_losers);
+  const privacy=select(settings.privacy_check,[['block','阻止（block）'],['warn','警告（warn）'],['off','关闭（off）']]);
+  const f=el('form'),submit=el('button','保存','primary');submit.type='submit';
+  f.onsubmit=e=>{e.preventDefault();
+    const values={default_dir:directory.value.trim(),inject_directive:directive.checked,inject_context:context.checked,
+      max_context_topics:topics.valueAsNumber,max_context_chars:chars.valueAsNumber,
+      auto_index_on_closeout:autoIndex.checked,privacy_check:privacy.value,preserve_race_losers:preserve.checked};
+    const changes=Object.fromEntries(Object.entries(values).filter(([key,value])=>value!==settings[key]));
+    if(Object.keys(changes).length)mutate('set_research',changes);
+  };
+  return append(el('article'),el('h3','项目研究沉淀'),
+    el('small','这些默认设置适用于本机。研究目录相对于项目仓库根目录。'),
+    append(f,append(el('div',null,'fields'),
+      field('默认研究目录',directory),field('注入研究沉淀指引',directive),field('注入已有研究上下文',context),
+      field('上下文主题数上限',topics),field('上下文字符数上限',chars),
+      field('收尾时自动更新索引',autoIndex),field('收录研究材料时的隐私检查',privacy),field('保留未获选的赛马研究',preserve)),
+      box(submit,button('恢复默认',()=>mutate('reset_research')))));
+}
 function deliverySettings(){
   const d=state.delivery||{};
   const modeLabels={manual:'manual（只计划）',judge:'judge（高阶裁判）',strict:'strict（双裁判）'};
@@ -2101,7 +2169,7 @@ function render(){
     const controls=box(el('h2','编码代理'),button('刷新模型目录',()=>mutate('refresh_catalog')),
       button(creating?'取消新增':'新增执行器',()=>{creating=!creating;render()},'primary'));
     append(grid,...(state.executors||[]).map(executor));
-    content.replaceChildren(...[banner,unregistered,adapt,controls,executionProfile(),workerView(),deliverySettings(),computePool(),sreWebhook(),soundSettings(),creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
+    content.replaceChildren(...[banner,unregistered,adapt,controls,executionProfile(),workerView(),deliverySettings(),researchSettings(),computePool(),sreWebhook(),soundSettings(),creating?append(el('article'),executorForm()):null,grid].filter(Boolean));
   }else if(tab===1){
     append(grid,...(state.slots||[]).map(slotForm),creating?slotForm({},(state.slots||[]).length):null);
     const restored=deletedBuiltins();

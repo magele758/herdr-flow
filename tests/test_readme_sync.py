@@ -140,6 +140,163 @@ class ReadmeSyncTests(unittest.TestCase):
                     multi_agent.group(),
                 )
 
+    def test_research_and_formal_verification_documented_in_both_readmes(self):
+        set_research_parser = self._cli_choices(
+            self._cli_choices(cli.build_parser())["config"]
+        )["set-research"]
+        implemented_flags = sorted(
+            opt
+            for action in set_research_parser._actions
+            for opt in action.option_strings
+            if opt.startswith("--") and opt != "--help"
+        )
+        self.assertTrue(implemented_flags, "Expected CLI flags on hflow config set-research")
+        for filename, reference, env_summary, context_marker, research_dir_prohibition, paren_re in (
+            (
+                "README.md",
+                "## Reference",
+                "Environment variables",
+                "frontmatter/metadata",
+                "foreign `--repo` and `--research-dir` rejected exit `3`",
+                r"`set-research`\s*\(([^)]+)\)",
+            ),
+            (
+                "README.zh-CN.md",
+                "## 参考手册",
+                "环境变量",
+                "frontmatter/元数据",
+                "跨仓 `--repo` 与 `--research-dir` 返回退出码 `3`",
+                r"`set-research`（([^）]+)）",
+            ),
+        ):
+            with self.subTest(readme=filename):
+                ref_section = self._section(filename, reference)
+                self._assert_documented(
+                    f"{filename} {reference}",
+                    ("`hflow research`", research_dir_prohibition),
+                    ref_section,
+                )
+                flag_match = re.search(paren_re, ref_section)
+                self.assertIsNotNone(flag_match, f"{filename} is missing set-research flag list")
+                documented_flags = re.findall(r"`(--[a-z][a-z0-9-]*)`", flag_match.group(1))
+                self.assertCountEqual(
+                    documented_flags,
+                    implemented_flags,
+                    f"{filename} set-research flags must match parser exactly",
+                )
+                research_rows = re.findall(
+                    r"^\|[^|\n]*\|\s*`hflow research`\s*\|([^|\n]+)\|$",
+                    ref_section,
+                    re.MULTILINE,
+                )
+                self.assertEqual(len(research_rows), 1, f"{filename} needs one Reference row for hflow research")
+                research_cell = research_rows[0]
+                research_subparsers = self._cli_choices(self._cli_choices(cli.build_parser())["research"])
+                shared_flags = {"--repo", "--research-dir", "--json"}
+                shared_clause_re = (
+                    r"coordinator supports\s+([^)]+)\)"
+                    if filename == "README.md"
+                    else r"主控支持([^）]+)）"
+                )
+                shared_match = re.search(shared_clause_re, research_cell)
+                self.assertIsNotNone(shared_match, f"{filename} is missing hflow research shared flags clause")
+                documented_shared = re.findall(r"`(--[a-z][a-z0-9-]*)`", shared_match.group(1))
+                self.assertCountEqual(
+                    documented_shared,
+                    sorted(shared_flags),
+                    f"{filename} hflow research shared flags must match {sorted(shared_flags)}",
+                )
+                sub_pattern = (
+                    r"`([a-z][a-z-]*(?:\s+<[^>]+>)?)`\s*\(([^)]+)\)"
+                    if filename == "README.md"
+                    else r"`([a-z][a-z-]*(?:\s+<[^>]+>)?)`（([^）]+)）"
+                )
+                sub_matches = re.findall(sub_pattern, research_cell)
+                sub_headers = [header for header, _ in sub_matches]
+                sub_names = [header.split()[0] for header in sub_headers]
+                self.assertEqual(
+                    len(sub_names),
+                    len(set(sub_names)),
+                    f"{filename} hflow research must not repeat subcommands: {sub_names}",
+                )
+                self.assertCountEqual(
+                    sub_names,
+                    list(research_subparsers.keys()),
+                    f"{filename} hflow research subcommands must match parser exactly",
+                )
+                sub_header_by_name = {header.split()[0]: header for header in sub_headers}
+                sub_blocks = {header.split()[0]: body for header, body in sub_matches}
+                all_expected_flags = sorted({
+                    opt
+                    for subp in research_subparsers.values()
+                    for action in subp._actions
+                    for opt in action.option_strings
+                    if opt.startswith("--") and opt != "--help"
+                })
+                all_documented_row_flags = sorted(set(re.findall(r"`(--[a-z][a-z0-9-]*)`", research_cell)))
+                self.assertCountEqual(
+                    all_documented_row_flags,
+                    all_expected_flags,
+                    f"{filename} hflow research full-row flags must match parser exactly",
+                )
+                for sub_name, sub_parser in research_subparsers.items():
+                    expected_positionals = [
+                        f"<{action.dest}>"
+                        for action in sub_parser._actions
+                        if not action.option_strings and action.dest != "help"
+                    ]
+                    expected_header = " ".join([sub_name, *expected_positionals])
+                    self.assertEqual(
+                        sub_header_by_name[sub_name],
+                        expected_header,
+                        f"{filename} hflow research {sub_name} positional args must match parser",
+                    )
+                    expected_sub_flags = sorted({
+                        opt
+                        for action in sub_parser._actions
+                        for opt in action.option_strings
+                        if opt.startswith("--") and opt != "--help"
+                    })
+                    self.assertTrue(
+                        shared_flags.issubset(expected_sub_flags),
+                        f"Parser for hflow research {sub_name} must actually support all shared flags {sorted(shared_flags)}",
+                    )
+                    documented_specific = re.findall(r"`(--[a-z][a-z0-9-]*)`", sub_blocks[sub_name])
+                    self.assertCountEqual(
+                        sorted(set(documented_specific) | shared_flags),
+                        expected_sub_flags,
+                        f"{filename} hflow research {sub_name} full flag set must match parser exactly",
+                    )
+                    self.assertCountEqual(
+                        documented_specific,
+                        sorted(set(expected_sub_flags) - shared_flags),
+                        f"{filename} hflow research {sub_name} specific flags must match parser exactly",
+                    )
+                promote_topic_action = next(
+                    (a for a in research_subparsers["promote"]._actions if "--topic" in a.option_strings),
+                    None,
+                )
+                self.assertIsNotNone(promote_topic_action)
+                self.assertTrue(
+                    bool(promote_topic_action.required),
+                    "hflow research promote --topic must be required in parser",
+                )
+                req_topic_token = "required `--topic`" if filename == "README.md" else "必填 `--topic`"
+                self.assertIn(req_topic_token, sub_blocks["promote"])
+                self._assert_documented(
+                    filename, ("`research.topic_slug`", "`topicSlug`"), self.readmes[filename],
+                )
+                env_section = self._details(filename, env_summary)
+                for variable in (contracts.ENV_HFLOW_RESEARCH_DIR, contracts.ENV_HFLOW_RESEARCH_CONTEXT):
+                    self.assertRegex(
+                        env_section, rf"(?m)^\| `{variable}` \|", f"{filename} is missing the {variable} row",
+                    )
+                ctx_row = re.search(rf"(?m)^\| `{contracts.ENV_HFLOW_RESEARCH_CONTEXT}` \|[^\n]+", env_section)
+                self.assertIsNotNone(ctx_row)
+                self.assertIn(context_marker, ctx_row.group())
+                self.assertNotIn("INDEX.md", ctx_row.group())
+                self._assert_documented(filename, ("`make test-formal`",), self.readmes[filename])
+
     def test_decompose_local_ceiling_and_parallel_defaults(self):
         balanced_default = contracts.DEFAULT_MAX_CONCURRENT_JOBS
         turbo_default = contracts.TURBO_DEFAULT_MAX_CONCURRENT_JOBS

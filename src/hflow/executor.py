@@ -11,6 +11,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -35,6 +36,10 @@ from .resources import ResourceManager
 _REAL_TIME_SLEEP = time.sleep
 _REAL_POPEN = subprocess.Popen
 _FAST_ABORT_CLOSE_WORKERS = 8
+
+
+class _PromotedWorktreeProtectedError(RuntimeError):
+    """Raised when a worktree holds a ledger-recorded promoted research destination."""
 
 
 def _wait_or_sleep(stop_event: threading.Event | None, seconds: float) -> bool:
@@ -1323,7 +1328,159 @@ class HerdrFleetWorkerExecutor:
         )
         if inbox_directive:
             lines.append(inbox_directive)
-        return "\n\n".join(lines)
+        prompt = "\n\n".join(lines)
+        research_directive = self._research_persistence_directive(
+            prompt,
+            runner=task.runner,
+            role=self._effective_prompt_role(task),
+            readonly=task.readonly,
+            allowed_paths=task.paths,
+            work_dir=task.work_dir,
+        )
+        if research_directive:
+            prompt = f"{prompt}\n\n{research_directive}" if prompt else research_directive
+        return prompt
+
+    def _research_policy_root(self, repo_path: str, *, strict_config: bool = False):
+        from . import research
+
+        return research.resolve_research_root(
+            repo_path,
+            spec_policy=getattr(self.spec, "research", None),
+            strict_config=strict_config,
+        )
+
+    def _research_persistence_directive(
+        self,
+        prompt: str,
+        *,
+        runner: str,
+        role: str,
+        readonly: bool,
+        allowed_paths: Sequence[str] | None,
+        work_dir: str,
+        is_v1: bool = False,
+    ) -> str:
+        try:
+            from . import research
+        except ImportError:
+            return ""
+        if research.WORKER_RESEARCH_PERSISTENCE_HEADER in (prompt or ""):
+            return ""
+        repo_path = work_dir or str(getattr(self.spec, "repo_path", "") or "")
+        if not repo_path:
+            return ""
+        try:
+            resolution = self._research_policy_root(repo_path)
+        except Exception:
+            return ""
+        if not bool(resolution.effective_policy.get("inject_directive", True)):
+            return ""
+        raw_slug = str(resolution.effective_policy.get("topic_slug") or "").strip()
+        try:
+            topic_slug = research.validate_topic_slug_hint(raw_slug) if raw_slug else ""
+        except research.ResearchError:
+            topic_slug = ""
+        topic_dir = f"{resolution.relative_dir}/{topic_slug}/" if topic_slug else ""
+        try:
+            return research.build_worker_research_persistence_directive(
+                research_dir=resolution.relative_dir,
+                runner=runner,
+                role=role,
+                readonly=readonly,
+                allowed_paths=tuple(allowed_paths or ()),
+                topic_dir=topic_dir,
+                is_v1=is_v1,
+            )
+        except Exception:
+            return ""
+
+    def _preserve_race_losers_enabled(self) -> bool:
+        try:
+            repo = str(Path(self.spec.repo_path).expanduser().resolve())
+            resolution = self._research_policy_root(repo)
+            return bool(resolution.effective_policy.get("preserve_race_losers", True))
+        except Exception:
+            return True
+
+    def _salvage_allows_worktree_removal(self, result: Any) -> bool:
+        return isinstance(result, dict) and bool(result.get("ok")) and bool(result.get("complete", True))
+
+    def _warn_incomplete_research_salvage(self, path: str, result: Any) -> str:
+        detail = ""
+        if isinstance(result, dict):
+            errors = result.get("errors") or []
+            if errors:
+                detail = f": {errors[0]}"
+        warning = (
+            f"research salvage incomplete for worktree {path}; keeping worktree intact{detail}"
+        )
+        print(f"[hflow] warning: {warning}", file=sys.stderr)
+        return warning
+
+    def _salvage_worktree_research(self, path: str) -> dict[str, Any]:
+        skipped = {"ok": True, "complete": True, "salvaged": False}
+        if not path or not self._preserve_race_losers_enabled():
+            return skipped
+        run_id = str(self.spec.run_id or "").strip()
+        if not run_id:
+            return skipped
+        try:
+            resolved = str(Path(path).expanduser().resolve())
+            repo = str(Path(self.spec.repo_path).expanduser().resolve())
+        except OSError as exc:
+            return {"ok": False, "complete": False, "salvaged": False, "errors": [str(exc)]}
+        if resolved == repo or not Path(resolved).is_dir():
+            return skipped
+        try:
+            from . import research
+        except ImportError as exc:
+            return {"ok": False, "complete": False, "salvaged": False, "errors": [str(exc)]}
+        task_id = str(self.spec.task_id or "") or "task"
+        attempt_id = ""
+        base_sha = ""
+        with self._lock:
+            meta = self._worktree_meta.get(path) or self._worktree_meta.get(resolved)
+        if meta:
+            base_sha = str(meta[2] or "")
+        try:
+            for attempt in self.ledger.list_attempts(run_id):
+                work_dir = str(attempt.get("work_dir") or "")
+                if not work_dir:
+                    continue
+                try:
+                    if str(Path(work_dir).expanduser().resolve()) == resolved:
+                        attempt_id = str(attempt.get("attempt_id") or "")
+                        task_id = str(attempt.get("task_id") or task_id)
+                        break
+                except OSError:
+                    continue
+        except Exception:
+            pass
+        try:
+            resolution = self._research_policy_root(resolved, strict_config=True)
+            research_dir = resolution.relative_dir
+        except Exception as exc:
+            return {"ok": False, "complete": False, "salvaged": False, "errors": [str(exc)]}
+        try:
+            result = research.salvage_worktree_research(
+                resolved,
+                ledger=self.ledger,
+                memory=self.memory,
+                run_id=run_id,
+                task_id=task_id,
+                attempt_id=attempt_id or "salvage",
+                research_dir=research_dir,
+                base_sha=base_sha,
+            )
+        except Exception as exc:
+            return {"ok": False, "complete": False, "salvaged": False, "errors": [str(exc)]}
+        if not isinstance(result, dict):
+            return {"ok": False, "complete": False, "salvaged": False, "errors": ["salvage returned no result"]}
+        outcome = dict(result)
+        outcome.setdefault("ok", True)
+        outcome.setdefault("complete", True)
+        return outcome
 
     def _record_pre_spawn_family(
         self,
@@ -1436,10 +1593,21 @@ class HerdrFleetWorkerExecutor:
                 except Exception:
                     pass
 
+        inject_research_directive = True
+        try:
+            work_dir = str(handle.get("work_dir") or getattr(task, "work_dir", "") or "")
+            if work_dir:
+                resolution = self._research_policy_root(work_dir)
+                inject_research_directive = bool(
+                    resolution.effective_policy.get("inject_directive", True)
+                )
+        except Exception:
+            inject_research_directive = True
         handle.update(v1_driver.launch_hc_worker(
             handle, new_id("batch"), batch_dir, prompt, ready, isolation,
             extra_env=extra_env, inject_multi_agent=False, profile=profile,
             stop_event=self._abort_event, on_terminal_created=_on_terminal_created,
+            inject_research_directive=inject_research_directive,
         ))
         resolved_view = contracts.resolve_worker_view(self.view)
         with self._lock:
@@ -2670,6 +2838,17 @@ class HerdrFleetWorkerExecutor:
             )
             if inbox_directive:
                 audit_inbox_block = f"\n{inbox_directive}\n"
+            audit_research_block = ""
+            research_directive = self._research_persistence_directive(
+                "",
+                runner=runner,
+                role="auditor",
+                readonly=True,
+                allowed_paths=(),
+                work_dir=audit_dir or repo,
+            )
+            if research_directive:
+                audit_research_block = f"\n{research_directive}\n"
             # A shard-scoped audit must never see the parent run's repo-wide title/description
             # or the sibling shard list; only the shard contract below is authoritative.
             if scope:
@@ -2742,7 +2921,7 @@ class HerdrFleetWorkerExecutor:
                 "Note: Automated test verification already ran and passed outside this read-only audit sandbox; "
                 "do not fail solely because the read-only sandbox blocks temporary-directory writes.\n"
                 f"{incremental_block}"
-                f"{audit_multi_agent}{audit_inbox_block}"
+                f"{audit_multi_agent}{audit_inbox_block}{audit_research_block}"
                 "Evaluate strictly across four quality dimensions:\n"
                 "- Correctness (正确性: meets requirements and contracts without bugs).\n"
                 "- Code & architecture cleanliness (代码与架构整洁度: clean, maintainable, idiomatic).\n"
@@ -2967,21 +3146,25 @@ class HerdrFleetWorkerExecutor:
         return out or "", err or ""
 
     def _remove_worktree(self, path: str, repo: str) -> None:
+        from . import prune as _prune_mod
+
         with self._lock:
             if path not in self._worktrees:
                 return
-            saved_repo = self._worktrees.pop(path)
-            saved_meta = self._worktree_meta.pop(path, None)
-        try:
+        with _prune_mod.guarded_worktree_remove_lock(path, ledger=self.ledger) as (
+            allowed_rm,
+            block_reason,
+        ):
+            if not allowed_rm:
+                raise _PromotedWorktreeProtectedError(
+                    f"Preserved worktree {path}: {block_reason}"
+                )
             registered = _git_output(repo, "worktree", "list", "--porcelain", "-z").split("\0")
             if f"worktree {path}" in registered:
                 _git_output(repo, "worktree", "remove", "--force", "--", path)
-        except BaseException:
             with self._lock:
-                self._worktrees.setdefault(path, saved_repo)
-                if saved_meta is not None:
-                    self._worktree_meta.setdefault(path, saved_meta)
-            raise
+                self._worktrees.pop(path, None)
+                self._worktree_meta.pop(path, None)
 
     def _is_unmodified_worktree(self, path: str, base_sha: str) -> bool:
         if not base_sha or not Path(path).is_dir():
@@ -2990,7 +3173,28 @@ class HerdrFleetWorkerExecutor:
         if head.returncode != 0 or head.stdout.strip() != base_sha:
             return False
         status = _git(path, "status", "--porcelain")
-        return status.returncode == 0 and not status.stdout.strip()
+        if status.returncode != 0 or status.stdout.strip():
+            return False
+        try:
+            from . import research
+
+            resolution = self._research_policy_root(path, strict_config=True)
+            discovered = research.discover_worktree_research(
+                path, research_dir=resolution.relative_dir, base_sha=base_sha,
+            )
+        except Exception:
+            return False
+        if discovered.get("has_research") or discovered.get("has_uncommitted_research") or discovered.get("ignored"):
+            return False
+        research_root = Path(path) / resolution.relative_dir
+        try:
+            if research_root.is_dir() and not research_root.is_symlink():
+                for _dirpath, _dirnames, filenames in os.walk(research_root, followlinks=False):
+                    if filenames:
+                        return False
+        except OSError:
+            return False
+        return True
 
     def _prune_empty_worktree(self, path: str) -> None:
         with self._lock:
@@ -3000,7 +3204,10 @@ class HerdrFleetWorkerExecutor:
         repo, branch, base_sha = meta
         if not self._is_unmodified_worktree(path, base_sha):
             return
-        self._remove_worktree(path, repo)
+        try:
+            self._remove_worktree(path, repo)
+        except (_PromotedWorktreeProtectedError, OSError):
+            return
         if branch and branch.startswith(("hf-", "opc/")):
             _git(repo, "branch", "-D", "--", branch)
 
@@ -3322,16 +3529,33 @@ class HerdrFleetWorkerExecutor:
         return {"ok": not errors, "errors": errors}
 
     def _fast_abort_prune_worktrees(self) -> list[str]:
-        """Prune empty/clean ancestor checkouts. Keep dirty trees and unique commits."""
-        from . import worktree_gc
+        """Prune empty/clean ancestor checkouts. Keep dirty trees, unique commits, and promoted destinations."""
+        from . import prune as _prune_mod, worktree_gc
 
         errors: list[str] = []
         with self._lock:
             meta_items = list(self._worktree_meta.items())
+        if not meta_items:
+            return errors
+        try:
+            prot_paths, _ = _prune_mod._collect_protected_research_from_ledger_or_default(
+                self.ledger, raise_on_error=True,
+            )
+        except OSError as exc:
+            errors.append(f"fast-abort research protection check failed: {exc}")
+            return errors
+        active_paths = tuple(str(p) for p in prot_paths)
+        remove_guard = worktree_gc._make_stop_remove_guard(self.ledger, errors)
         target = str(getattr(self.spec, "target_branch", "") or "main")
         run_id = str(self.spec.run_id or "")
         removed: list[str] = []
+        run_payload = {"spec": self.spec.to_dict()}
         for path, (repo, branch, base) in meta_items:
+            try:
+                self._research_policy_root(path, strict_config=True)
+            except Exception:
+                # Fail closed: preserve checkout if repo research config is invalid/unreadable.
+                continue
             plans = worktree_gc.plan_run_git_gc(
                 repo,
                 [{"work_dir": path, "branch": branch, "host": "local"}],
@@ -3339,8 +3563,10 @@ class HerdrFleetWorkerExecutor:
                 target_branch=target,
                 base_sha=str(base or ""),
                 discard_unmerged=False,
+                active_paths=active_paths,
+                run=run_payload,
             )
-            report = worktree_gc.apply_run_git_gc(plans)
+            report = worktree_gc.apply_run_git_gc(plans, remove_guard=remove_guard)
             errors.extend(report.errors)
             removed_set = set(report.removed_worktrees)
             if path in removed_set or str(Path(path)) in removed_set:
@@ -3352,9 +3578,17 @@ class HerdrFleetWorkerExecutor:
                     self._worktree_meta.pop(path, None)
         return errors
 
-    def cleanup(self, *, fast_abort: bool = False) -> dict:
+    def cleanup(self, *, fast_abort: bool = False, skip_worktrees: Sequence[str] = ()) -> dict:
         worker_cleanup = self.cleanup_workers(prune_empty_worktrees=False, fast_abort=fast_abort)
         errors = list(worker_cleanup.get("errors") or [])
+        preserved_worktrees: list[str] = []
+        skip_resolved: set[str] = set()
+        for raw_skip in skip_worktrees or ():
+            if raw_skip:
+                try:
+                    skip_resolved.add(str(Path(str(raw_skip)).expanduser().resolve()))
+                except OSError:
+                    skip_resolved.add(str(raw_skip))
         if fast_abort:
             errors.extend(self._fast_abort_prune_worktrees())
         else:
@@ -3362,8 +3596,22 @@ class HerdrFleetWorkerExecutor:
                 worktrees = list(self._worktrees.items())
             for path, repo in worktrees:
                 try:
+                    resolved_path = str(Path(path).expanduser().resolve())
+                except OSError:
+                    resolved_path = str(path)
+                if resolved_path in skip_resolved:
+                    continue
+                try:
+                    salvage = self._salvage_worktree_research(path)
+                    if not self._salvage_allows_worktree_removal(salvage):
+                        preserved_worktrees.append(resolved_path)
+                        errors.append(self._warn_incomplete_research_salvage(path, salvage))
+                        continue
                     self._remove_worktree(path, repo)
+                except _PromotedWorktreeProtectedError:
+                    preserved_worktrees.append(resolved_path)
                 except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    preserved_worktrees.append(resolved_path)
                     errors.append(str(exc))
         errors.extend(self._cleanup_temp_dirs())
-        return {"ok": not errors, "errors": errors}
+        return {"ok": not errors, "errors": errors, "preserved_worktrees": preserved_worktrees}

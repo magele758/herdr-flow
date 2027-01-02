@@ -1,6 +1,7 @@
 """CLI contract and production executor tests using temporary local state."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 import json
@@ -13,16 +14,18 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from hflow import cli, ledger as ledger_mod, model_stack, selftest
+from hflow import cli, ledger as ledger_mod, model_stack, research, selftest
 from hflow.shadow_sandbox import ShadowProbeResult
 from hflow.contracts import (
     AuditVerdict, CloseoutResult, ComputeNodeStatus, ComputeRunResult, CONTROL_PLANE_COMMANDS, DeliveryResult,
     ExecutionSpec, EXIT_COMPAT_ERROR, EXIT_CONFLICT, EXIT_FAILED, EXIT_FORBIDDEN, EXIT_INVALID_INPUT, EXIT_OK,
-    EXIT_TIMEOUT, FleetNode, HFLOW_VERSION, MAX_QUOTA_FAILOVERS, SHORTCUT_MODES, VerifyResult, WorkerIdentity,
+    EXIT_TIMEOUT, FleetNode, HFLOW_VERSION, MAX_QUOTA_FAILOVERS, ResearchPolicy, SHORTCUT_MODES, VerifyResult, WorkerIdentity,
+    WORKER_BLOCKED_SUBCOMMANDS,
 )
 from hflow.executor import HerdrFleetWorkerExecutor
-from hflow.formations import WorkerTask
+from hflow.formations import FormationOrchestrator, WorkerTask, _Attempt
 from hflow.ledger import Ledger
+from hflow.memory import SharedMemory
 
 
 class CliTests(unittest.TestCase):
@@ -69,13 +72,55 @@ class CliTests(unittest.TestCase):
         path.write_text(json.dumps(data), encoding="utf-8")
         return str(path)
 
+    def _research_run(self):
+        git_env = patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        git_env.start()
+        self.addCleanup(git_env.stop)
+        policy = ResearchPolicy.from_dict({"rootDir": "notes/research"})
+        spec = replace(self.spec, repo_path=str(self.workspace.resolve()), run_id="research-run",
+                       profile="balanced", research=policy)
+        self._git_in_workspace("init", "-q", "--template=")
+        (self.workspace / ".gitignore").write_text(f"/{policy.root_dir}/*.md\n", encoding="utf-8")
+        self._git_in_workspace("add", ".gitignore")
+        self._git_in_workspace("commit", "-qm", "Track ignore rules")
+        base = self._git_in_workspace("rev-parse", "HEAD")
+        self.ledger.create_run(spec, run_id=spec.run_id, base_sha=base)
+        return HerdrFleetWorkerExecutor(spec, ledger=self.ledger), base
+
+    def _git_in_workspace(self, *args):
+        return subprocess.run(
+            ["git", "-C", str(self.workspace), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+             "-c", "commit.gpgSign=false", *args], capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+    def _research_worktree(self, executor, base, label):
+        spec = executor.spec
+        with patch.object(tempfile, "tempdir", str(self.root)):
+            worktree = executor.create_worktree(
+                spec.repo_path, label, source_dir=spec.repo_path, base_sha=base,
+            )
+        self.ledger.register_attempt(
+            spec.run_id, spec.task_id, label, runner="codex", work_dir=worktree, branch=label,
+        )
+        path = Path(worktree)
+        (path / spec.research.root_dir).mkdir(parents=True)
+        return path
+
     def test_worker_blocks_all_control_commands_before_parsing_or_side_effects(self):
+        literal_blocked_subcommands = [
+            ("board", "apply"),
+            ("verdict", "compare"),
+            ("research", "init"),
+            ("research", "index"),
+            ("research", "promote"),
+        ]
+        self.assertEqual(set(literal_blocked_subcommands), set(WORKER_BLOCKED_SUBCOMMANDS))
         extra = [
             ("wait", "--batch", "legacy"), ("wait",), ("wait", "--run", "run-1"),
             ("wait", "--for", "mention", "--batch", "legacy"),
-            ("board", "apply"), ("verdict", "compare"),
         ]
-        for args in [(command,) for command in sorted(CONTROL_PLANE_COMMANDS)] + extra:
+        commands = [(command,) for command in sorted(CONTROL_PLANE_COMMANDS)]
+        for args in commands + literal_blocked_subcommands + extra:
             with self.subTest(args=args), patch.object(cli.v1_driver, "setup_env") as setup, \
                     patch.object(cli.os, "chdir") as chdir, patch.object(cli, "Ledger") as ledger:
                 code, out, err = self.call("-C", "missing-directory", *args, worker=True)
@@ -85,6 +130,20 @@ class CliTests(unittest.TestCase):
                 setup.assert_not_called()
                 chdir.assert_not_called()
                 ledger.assert_not_called()
+
+    def test_worker_blocks_research_mutations_with_flags_before_action(self):
+        for flags, action in (
+            (("--repo", "list"), "init"),
+            (("--research-dir=docs/research",), "index"),
+            (("--json",), "promote"),
+        ):
+            with self.subTest(flags=flags, action=action), patch.object(cli, "build_parser") as parser:
+                code, out, err = self.call("research", *flags, action, worker=True)
+                self.assertEqual(code, EXIT_FORBIDDEN)
+                self.assertEqual(out, "")
+                self.assertIn("HFLOW_WORKER=1", err)
+                self.assertIn(f"`research {action}`", err)
+                parser.assert_not_called()
 
     def test_retro_command_wiring(self):
         self.assertIn("retro", CONTROL_PLANE_COMMANDS)
@@ -703,6 +762,186 @@ class CliTests(unittest.TestCase):
             self.assertEqual(options["target_branch"], "main")
             self.assertTrue(spec.closeout_policy.auto_push)
             self.assertEqual(spec.closeout_policy.mode, "open_pr")
+
+    def test_executor_detects_ignored_research_at_spec_only_root(self):
+        executor, base = self._research_run()
+        worktree = self._research_worktree(executor, base, "ignored-research")
+        self.assertTrue(executor._is_unmodified_worktree(str(worktree), base))
+
+        note = worktree / executor.spec.research.root_dir / "note.md"
+        note.write_text("Research notes\n", encoding="utf-8")
+        status = subprocess.run(
+            ["git", "-C", str(worktree), "status", "--porcelain"], capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(status.stdout, "")
+        self.assertFalse(executor._is_unmodified_worktree(str(worktree), base))
+
+    def test_executor_cleanup_preserves_partial_and_failed_research_worktrees(self):
+        executor, base = self._research_run()
+        spec = executor.spec
+        partial = self._research_worktree(executor, base, "partial-salvage")
+        failed = self._research_worktree(executor, base, "failed-salvage")
+        (partial / spec.research.root_dir / "note.md").write_bytes(b"small note\n")
+        for worktree in (partial, failed):
+            (worktree / spec.research.root_dir / "large.md").write_bytes(b"a" * 64)
+
+        with patch.object(research, "MAX_RESEARCH_FILE_BYTES", 32), redirect_stderr(StringIO()):
+            result = executor.cleanup()
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(result["errors"]), 2)
+        registered = self._git_in_workspace("worktree", "list", "--porcelain")
+        for worktree in (partial, failed):
+            self.assertIn(f"worktree {worktree}", registered)
+            self.assertEqual((worktree / spec.research.root_dir / "large.md").read_bytes(), b"a" * 64)
+        events = self.ledger.list_events(spec.run_id, event_types=["research.salvaged"])
+        self.assertEqual(len(events), 1)
+        self.assertFalse(events[0].payload["complete"])
+        self.assertEqual(events[0].payload["files"], [f"{spec.research.root_dir}/note.md"])
+
+    def test_race_cleanup_disables_pruning_after_incomplete_research_salvage(self):
+        executor, base = self._research_run()
+        spec = replace(executor.spec, runners=["codex", "claude"])
+        orch = FormationOrchestrator(spec, executor, ledger=self.ledger, no_viz=True)
+        orch.run_id, orch.base_sha = spec.run_id, base
+        attempts = []
+        worktrees = []
+        for index, runner in enumerate(spec.runners, 1):
+            label = f"candidate-{index}"
+            worktree = self._research_worktree(executor, base, label)
+            worktrees.append((str(worktree), label))
+            note = worktree / spec.research.root_dir / "large.md"
+            note.write_bytes(b"a" * 64)
+            if index == 1:
+                note.with_name("note.md").write_bytes(b"small note\n")
+            task = WorkerTask(label, runner, str(worktree), branch=label, base_sha=base,
+                              task_id=spec.task_id, attempt_id=label, run_id=spec.run_id)
+            attempts.append(_Attempt(task, handle={"work_dir": str(worktree)}, error="worker failed"))
+
+        stderr = StringIO()
+        with (
+            patch.object(orch, "_worktree", side_effect=worktrees),
+            patch.object(orch, "_prepare", side_effect=attempts),
+            patch.object(orch, "_run_worker_with_failover", side_effect=lambda attempt, **_: attempt),
+            patch.object(executor, "cleanup_worker", wraps=executor.cleanup_worker) as cleanup,
+            patch.object(research, "MAX_RESEARCH_FILE_BYTES", 32),
+            redirect_stderr(stderr),
+        ):
+            result = orch._run_race(spec.runners, [])
+
+        self.assertEqual(result["outcome"], "no_best")
+        self.assertEqual([call.kwargs for call in cleanup.call_args_list], [{"prune_empty_worktree": False}] * 2)
+        self.assertEqual(stderr.getvalue().count("keeping worktree intact"), 2)
+        registered = self._git_in_workspace("worktree", "list", "--porcelain")
+        for path, _ in worktrees:
+            self.assertIn(f"worktree {path}", registered)
+            self.assertEqual((Path(path) / spec.research.root_dir / "large.md").read_bytes(), b"a" * 64)
+
+    def test_decompose_preserves_repair_worktree_when_research_salvage_is_incomplete(self):
+        executor, base = self._research_run()
+        spec = replace(executor.spec, profile="turbo", runners=["codex", "claude"])
+        spec = replace(spec, qa_policy=replace(spec.qa_policy, enable_auto_escalation=True))
+        orch = FormationOrchestrator(spec, executor, ledger=self.ledger, memory=executor.memory, no_viz=True)
+        orch.run_id, orch.base_sha = spec.run_id, base
+        protected = self._research_worktree(executor, base, "partial-repair")
+        empty = self._research_worktree(executor, base, "empty-repair")
+        note = protected / spec.research.root_dir / "large.md"
+        note.write_bytes(b"a" * 64)
+        note.with_name("note.md").write_bytes(b"small note\n")
+        task = WorkerTask(spec.task_id, "codex", spec.repo_path, task_id=spec.task_id, base_sha=base)
+        failed = _Attempt(task, error="initial shard failed")
+        retry_error = "retry worker could not start"
+        integration = (spec.repo_path, None)
+
+        stderr = StringIO()
+        with (
+            patch.object(orch, "_turbo_cfg", return_value={"speculative_repair": True}),
+            patch.object(orch, "_compute_wave_budget", return_value=2),
+            patch.object(orch, "_worktree", side_effect=[integration, integration,
+                         (str(protected), "partial-repair"), (str(empty), "empty-repair")]),
+            patch.object(orch, "_prepare", side_effect=[failed, RuntimeError(retry_error), RuntimeError(retry_error)]),
+            patch.object(orch, "_run_worker_with_failover", return_value=failed),
+            patch.object(research, "MAX_RESEARCH_FILE_BYTES", 32),
+            redirect_stderr(stderr),
+        ):
+            result = orch._run_decompose(spec.runners, [])
+
+        self.assertEqual(result["failed_tasks"], {spec.task_id: retry_error})
+        self.assertIn("keeping worktree intact", stderr.getvalue())
+        self.assertIn(f"worktree {protected}", self._git_in_workspace("worktree", "list", "--porcelain"))
+        self.assertEqual(note.read_bytes(), b"a" * 64)
+        self.assertFalse(empty.exists())
+
+    def test_cli_cleanup_preserves_worktree_when_published_salvage_is_incomplete(self):
+        executor, base = self._research_run()
+        spec = executor.spec
+        for entry_count in (0, 1):
+            with self.subTest(entry_count=entry_count):
+                label = f"published-{entry_count}"
+                worktree = self._research_worktree(executor, base, label)
+                files = [worktree / spec.research.root_dir / name for name in ("first.md", "second.md")]
+                for note in files:
+                    note.write_bytes(b"research notes\n")
+                notes = []
+                cleanup = cli._build_run_cleanup_fn(
+                    [self.ledger.get_attempt(label)], repo_path=spec.repo_path, main_work_dir=spec.repo_path,
+                    ledger=self.ledger, run=self.ledger.get_run(spec.run_id), research_policy=spec.research, notes=notes,
+                )
+
+                # Fewer artifact entries are acknowledged than the verified input paths.
+                entries = [Mock(uri="fixture/first.md")][:entry_count]
+                manifest = Mock(manifest_id=f"manifest-{label}", entries=entries)
+                with patch.object(SharedMemory, "publish_artifact", return_value=manifest) as publish:
+                    result = cleanup()
+
+                publish.assert_called_once()
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["errors"], notes)
+                self.assertEqual(result["research_notes"], notes)
+                self.assertEqual(len(notes), 1)
+                self.assertIn("已保留工作树", notes[0])
+                self.assertIn(f"Published {entry_count} artifact entry(ies) for 2 verified file(s)", notes[0])
+                for note in files:
+                    self.assertEqual(note.read_bytes(), b"research notes\n")
+                self.assertIn(f"worktree {worktree}", self._git_in_workspace("worktree", "list", "--porcelain"))
+
+    def test_local_herdr_worker_research_directive_is_file_scoped_and_respects_opt_out(self):
+        executor, _ = self._research_run()
+        spec = executor.spec
+        research_dir = spec.research.root_dir
+        allowed = f"{research_dir}/topic/report.md"
+        task = WorkerTask("notes", "codex", spec.repo_path, paths=[allowed], run_id=spec.run_id,
+                          task_id=spec.task_id, attempt_id="local-research")
+        header = research.WORKER_RESEARCH_PERSISTENCE_HEADER
+
+        for inject in (True, False):
+            with self.subTest(inject=inject):
+                policy = ResearchPolicy.from_dict({"rootDir": research_dir, "injectDirective": inject})
+                local = HerdrFleetWorkerExecutor(replace(spec, research=policy), ledger=self.ledger)
+                with (
+                    patch.dict(os.environ, {"HC_TERMINAL_ID": "caller"}),
+                    patch.object(tempfile, "tempdir", str(self.root)),
+                    patch.object(cli.v1_driver, "hc_bin", return_value="hc"),
+                    patch.object(cli.v1_driver, "run_cmd",
+                                 return_value=subprocess.CompletedProcess([], 0, '{"address":"worker"}', "")),
+                    patch.object(cli.v1_driver, "hc_get", return_value={"turn": 0}),
+                    patch.object(cli.v1_driver, "_interactive_runner_command", return_value=["fixture-runner"]) as launch,
+                    patch.object(cli.v1_driver, "settle_startup_trust_and_prompt"),
+                    patch.object(cli.v1_driver, "place_worker_windows"),
+                    patch.object(cli.v1_driver, "close_worker_window_and_terminal", return_value=True),
+                ):
+                    handle = local.spawn_worker(task)
+                    combined_prompt = launch.call_args.args[1]
+                    self.assertEqual(handle["tid"], "worker")
+                    self.assertTrue(local.cleanup()["ok"])
+
+                self.assertIn(f"Allowed paths: {allowed}", combined_prompt)
+                self.assertEqual(combined_prompt.count(header), int(inject))
+                if inject:
+                    directive = combined_prompt.split(header, 1)[1]
+                    self.assertIn(f"精确指定的研究文件路径：`{allowed}`", directive)
+                    self.assertIn(f"严禁在 `{research_dir}/` 下的其它路径新建或修改文件", directive)
+                    self.assertNotIn(f"{research_dir}/<YYYY-MM-DD>-<slug>/", directive)
 
     def test_prune_dry_run_apply_json_and_worker_forbidden(self):
         home = self.root / "prune-home"

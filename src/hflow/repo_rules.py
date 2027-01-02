@@ -26,8 +26,9 @@ except ImportError:  # Python 3.10
     tomllib = None
 
 from .contracts import (
-    DELIVERY_AUTONOMY_MODES, DELIVERY_SHIP_MODES, DELIVERY_TARGETS, UI_VERIFY_BLOCK_ON, UI_VERIFY_MODES,
-    UI_VERIFY_ON_FAIL, DeliveryPolicy, ExecutionSpec, UiVerifyPolicy, hflow_home,
+    DELIVERY_AUTONOMY_MODES, DELIVERY_SHIP_MODES, DELIVERY_TARGETS, RESEARCH_PRIVACY_MODES,
+    UI_VERIFY_BLOCK_ON, UI_VERIFY_MODES, UI_VERIFY_ON_FAIL, DeliveryPolicy, ExecutionSpec,
+    ResearchPolicy, UiVerifyPolicy, hflow_home, normalize_research_root_dir,
 )
 
 VALID_RULE_STAGES: tuple[str, ...] = ("briefing", "verify", "qa", "closeout", "release")
@@ -90,6 +91,7 @@ class RulePack:
     delivery: dict[str, Any] = field(default_factory=dict)
     timeout_secs: int | None = None
     produce_timeout_secs: int | None = None
+    research: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -473,6 +475,82 @@ def _parse_pack_delivery(raw: dict[str, Any]) -> dict[str, Any]:
     return DeliveryPolicy.from_dict(data).to_dict()
 
 
+_RESEARCH_BOOL_FIELDS = (
+    "inject_directive", "inject_context", "auto_index_on_closeout", "preserve_race_losers",
+)
+_RESEARCH_STR_FIELDS = ("root_dir", "topic_slug", "privacy_check", "source_pack")
+_RESEARCH_FIELDS = frozenset((
+    "max_context_topics", "max_context_chars", "_explicit_fields",
+    *_RESEARCH_BOOL_FIELDS, *_RESEARCH_STR_FIELDS, "default_dir",
+))
+_RESEARCH_KEYS = ("research", "researchPolicy", "research_policy")
+
+
+def _research_int(data: dict[str, Any], key: str, low: int, high: int) -> None:
+    if key not in data or data[key] is None:
+        return
+    value = data[key]
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ValueError(f"research.{key} must be an integer in [{low}, {high}]")
+
+
+def _parse_pack_research(raw: dict[str, Any]) -> dict[str, Any]:
+    data = next((raw[key] for key in _RESEARCH_KEYS if raw.get(key) is not None), None)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("research must be an object")
+    if not data:
+        return {}
+    data = {_snake_key(str(key)): value for key, value in data.items()}
+    unknown = data.keys() - _RESEARCH_FIELDS
+    if unknown:
+        raise ValueError(f"Unknown research fields: {', '.join(sorted(unknown))}")
+    data.pop("_explicit_fields", None)
+    data.pop("source_pack", None)
+    if "default_dir" in data and "root_dir" not in data:
+        data["root_dir"] = data.pop("default_dir")
+    else:
+        data.pop("default_dir", None)
+
+    if "root_dir" in data:
+        raw_root = data["root_dir"]
+        if raw_root is None or (isinstance(raw_root, str) and not raw_root.strip()):
+            data.pop("root_dir")
+        elif not isinstance(raw_root, str):
+            raise ValueError("research.root_dir must be a relative path string")
+        else:
+            normalized = normalize_research_root_dir(raw_root)
+            if not normalized:
+                raise ValueError("research.root_dir must be a safe relative path")
+            data["root_dir"] = normalized
+    if "topic_slug" in data:
+        if data["topic_slug"] is None or (isinstance(data["topic_slug"], str) and not data["topic_slug"].strip()):
+            data.pop("topic_slug")
+        elif not isinstance(data["topic_slug"], str):
+            raise ValueError("research.topic_slug must be a string")
+    if "privacy_check" in data:
+        value = data["privacy_check"]
+        if value is None or (isinstance(value, str) and not value.strip()):
+            data.pop("privacy_check")
+        elif not isinstance(value, str) or value.strip().lower() not in RESEARCH_PRIVACY_MODES:
+            raise ValueError(f"research.privacy_check must be one of: {', '.join(RESEARCH_PRIVACY_MODES)}")
+        else:
+            data["privacy_check"] = value.strip().lower()
+    for key in _RESEARCH_BOOL_FIELDS:
+        if key in data and data[key] is None:
+            data.pop(key)
+        elif key in data and not isinstance(data[key], bool):
+            raise ValueError(f"research.{key} must be a boolean")
+    for key in ("max_context_topics", "max_context_chars"):
+        if key in data and data[key] is None:
+            data.pop(key)
+    _research_int(data, "max_context_topics", 0, 50)
+    _research_int(data, "max_context_chars", 0, 8000)
+    parsed = ResearchPolicy.from_dict(data)
+    return {} if parsed.is_default() else parsed.to_dict()
+
+
 def _parse_rule_timeout_field(data: dict[str, Any], key: str) -> int | None:
     if key not in data:
         return None
@@ -573,6 +651,7 @@ def _load_rule_pack(root: Path, config: Path, pack_id: str, *, directory_pack: b
         extra_verify_commands=_strings(raw, "extra_verify_commands"), min_risk_tier=min_risk_tier,
         stages=stages, check_script=str(scripts[0]) if scripts else "",
         ui_verify=_parse_pack_ui_verify(raw), delivery=_parse_pack_delivery(raw),
+        research=_parse_pack_research(raw),
         timeout_secs=_parse_rule_timeout_field(raw, "timeout_secs"),
         produce_timeout_secs=_parse_rule_timeout_field(raw, "produce_timeout_secs"),
     )
@@ -676,10 +755,11 @@ def enrich_execution_spec(
                 ui_verify = UiVerifyPolicy.from_dict(pack.ui_verify)
                 break
     delivery = _merge_delivery(spec.delivery, matched)
+    research = _merge_research(spec.research, matched)
     return replace(
         spec, verify_command=spec.verify_command if spec.verify_command.strip() else _default_verify(matched),
         criteria=list(dict.fromkeys([*spec.criteria, *additions])), qa_policy=policy,
-        ui_verify=ui_verify, delivery=delivery,
+        ui_verify=ui_verify, delivery=delivery, research=research,
         target_branch=spec.target_branch or delivery.target_branch or spec.target_branch,
     ), matched
 
@@ -704,6 +784,44 @@ def _merge_delivery(current: DeliveryPolicy, matched: list[RulePack]) -> Deliver
         setattr(merged, name, getattr(current, name))
     merged.source_pack = pack.pack_id
     merged._explicit_fields = tuple(sorted(set(merged.explicit_fields()) | explicit))
+    return merged
+
+
+def _merge_research(current: ResearchPolicy, matched: list[RulePack]) -> ResearchPolicy:
+    """Use matched packs' research defaults as base; keep `_explicit_fields` strictly to spec-explicit keys."""
+    research_packs = [item for item in matched if item.research]
+    if not research_packs:
+        return current
+    primary_pack = research_packs[0]
+    base: dict[str, Any] = {}
+    # matched is sorted highest-priority first; overlay reversed so higher-priority packs win.
+    for pack in reversed(research_packs):
+        for key, val in pack.research.items():
+            if key in ("_explicit_fields", "source_pack"):
+                continue
+            if val is None or val == "":
+                continue
+            base[key] = val
+    base["source_pack"] = primary_pack.pack_id
+    base["_explicit_fields"] = []
+    merged = ResearchPolicy.from_dict(base)
+
+    explicit = set(current.explicit_fields())
+    if not current.source_pack:
+        default = ResearchPolicy()
+        for name in default.to_dict():
+            if name in ("_explicit_fields", "source_pack"):
+                continue
+            if getattr(current, name) != getattr(default, name):
+                explicit.add(name)
+    explicit.discard("source_pack")
+    explicit.discard("_explicit_fields")
+
+    for name in explicit:
+        if hasattr(merged, name):
+            setattr(merged, name, getattr(current, name))
+    merged.source_pack = primary_pack.pack_id
+    merged._explicit_fields = tuple(sorted(explicit))
     return merged
 
 

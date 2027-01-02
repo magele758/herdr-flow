@@ -37,6 +37,7 @@ DOC_PATHS = ("skill/SKILL.md", "rules/AGENTS.md")
 WORKER_FORMS = {
     "mention", "note add", "note next", "wait --for ...", "artifact add",
     "artifact list", "verdict submit", "verdict show", "board show", "status",
+    "research list", "research show",
 }
 
 
@@ -84,9 +85,16 @@ class SkillRulesTests(unittest.TestCase):
                 self.assertEqual(self.policy_entries(doc, "禁用控制面"), CONTROL_PLANE_COMMANDS)
                 self.assertEqual(
                     self.policy_entries(doc, "禁用数据面子操作", suffix="；"),
-                    {"board apply", "verdict compare"},
+                    {"board apply", "verdict compare", "research init", "research index", "research promote"},
                 )
                 self.assertIn(f"退出码为 `{EXIT_FORBIDDEN}`", doc)
+
+    def test_project_research_persistence_is_documented(self):
+        for path, doc in self.docs.items():
+            with self.subTest(path=path):
+                self.assertIn("[项目内研究文档沉淀规范]", doc)
+                self.assertIn("`docs/research`", doc)
+                self.assertIn("`HFLOW_RESEARCH_CONTEXT`", doc)
 
     def test_worker_identity_and_no_blanket_ban(self):
         for path, doc in self.docs.items():

@@ -31,8 +31,10 @@ terminal. Ownership is re-read from SQLite immediately before ``hc rm``.
 
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -41,9 +43,10 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import time
-from typing import Any, Callable, Iterable, NamedTuple
+from typing import Any, Callable, Iterable, Iterator, NamedTuple, Sequence
 
 from .contracts import (
     DEFAULT_DELIVERY_STALE_JUDGING_SECS,
@@ -95,7 +98,362 @@ PROTECTED_JSON_NAMES: frozenset[str] = frozenset({
 })
 # Manual closeout still needs the recorded worktree. Protect that status
 # alongside runs that are actively executing.
-ACTIVE_RUN_STATUSES: frozenset[str] = frozenset({"running", "paused", "awaiting_closeout"})
+ACTIVE_RUN_STATUSES: frozenset[str] = frozenset({"planned", "running", "paused", "awaiting_closeout", "blocked"})
+
+_RESEARCH_MANIFEST_MAX_BYTES = 4 * 1024 * 1024
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+# None marks a known manifest whose ownership could not be decoded.
+_ManifestEntries = dict[str, tuple[str, str]]
+_ManifestIndex = dict[str, _ManifestEntries | None]
+
+
+def _read_json_nofollow(path: Path, *, max_bytes: int = _RESEARCH_MANIFEST_MAX_BYTES) -> dict[str, Any] | None:
+    """Read a regular JSON file without following a symlink, bounded in size."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(path, flags)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+            return None
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            raw = stream.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                return None
+            data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return data if isinstance(data, dict) else None
+
+
+def _manifest_entries(data: Any, run_id: str, manifest_id: str) -> _ManifestEntries | None:
+    """Decode both ledger and sidecar entries. Never let a duplicate hide a research entry."""
+    if not isinstance(data, dict) or data.get("run_id", run_id) != run_id:
+        return None
+    if data.get("manifest_id", manifest_id) != manifest_id:
+        return None
+    rows = data.get("entries")
+    if not isinstance(rows, list) or not rows:
+        return None
+    entries: _ManifestEntries = {}
+    for entry in rows:
+        if not isinstance(entry, dict):
+            return None
+        uri, kind, sha = entry.get("uri"), entry.get("kind"), entry.get("sha256")
+        if not isinstance(uri, str) or not uri.strip() or "\x00" in uri:
+            return None
+        if not isinstance(kind, str) or not kind.strip() or kind != kind.strip():
+            return None
+        if not isinstance(sha, str) or not _SHA256.fullmatch(sha):
+            return None
+        name = Path(uri).name
+        if not name or name in entries:
+            return None
+        entries[name] = (kind, sha)
+    return entries
+
+
+def _research_manifest_entries(
+    artifact_dir: Path, run_id: str, manifests: _ManifestIndex,
+) -> _ManifestEntries | None:
+    """None protects the bundle; an empty mapping is ordinary loose UI media."""
+    manifest_id = artifact_dir.name
+    path = artifact_dir.parent / f"{manifest_id}.json"
+    sidecar = _manifest_entries(_read_json_nofollow(path), run_id, manifest_id)
+    if manifest_id in manifests:
+        recorded = manifests[manifest_id]
+        # A broken sidecar can be recovered from SQLite, but a conflicting
+        # sidecar or an undecodable ledger row cannot authorize deletion.
+        if sidecar is not None and sidecar != recorded:
+            return None
+        return recorded
+    if sidecar is not None:
+        return sidecar
+    # Generated artifact IDs are always ledger-backed. A missing, malformed,
+    # or unreadable sidecar therefore protects the whole bundle. Older test/UI
+    # bundles without a manifest remain ordinary media when no ledger record
+    # can associate them with research.
+    if manifest_id.startswith("artifact-"):
+        return None
+    return {}
+
+
+_PromotionTarget = tuple[str, str, str]  # (repo_root, dest_rel, sha256)
+_ShaDestinations = dict[str, list[tuple[str, str]]]  # sha256 -> [(repo_root, dest_rel), ...]
+
+
+def _parse_promotion_payload_strict(
+    payload: Any,
+    fallback_repo: str = "",
+) -> tuple[list[_PromotionTarget], bool]:
+    """Validate and parse a ``research.promoted`` payload strictly.
+
+    Returns ``(targets, is_valid)``. Digest-only, truncated, empty, or structurally
+    malformed payloads return ``([], False)`` so strict destructive guards fail closed
+    instead of mistaking damaged promotion evidence for an empty protection set.
+    """
+    if not isinstance(payload, dict) or payload.get("truncated"):
+        return [], False
+    values = payload.get("sha256s")
+    if (
+        not isinstance(values, list)
+        or not values
+        or not all(isinstance(v, str) and _SHA256.fullmatch(v) for v in values)
+    ):
+        return [], False
+    files = payload.get("promoted_files")
+    if not isinstance(files, list) or len(files) != len(values):
+        return [], False
+    norm_files: list[str] = []
+    for f in files:
+        if not isinstance(f, str) or not f.strip():
+            return [], False
+        rel = f.replace("\\", "/").strip("/")
+        parts = [p for p in rel.split("/") if p]
+        if not parts or any(p in (".", "..") or "\x00" in p for p in parts):
+            return [], False
+        norm_files.append("/".join(parts))
+    if len({nf.casefold() for nf in norm_files}) != len(norm_files):
+        return [], False
+    raw_repo = payload.get("repo_root")
+    if not isinstance(raw_repo, str) or not raw_repo.strip():
+        raw_repo = fallback_repo if isinstance(fallback_repo, str) else ""
+    if not raw_repo.strip():
+        return [], False
+    return [(raw_repo, nf, sha) for nf, sha in zip(norm_files, values)], True
+
+
+def _decode_promotion_event_row(
+    row_run_id: str,
+    raw_env: Any,
+    *,
+    fallback_repo: str = "",
+) -> tuple[list[_PromotionTarget], bool]:
+    """Decode and strictly validate one ``events`` row of type ``research.promoted``.
+
+    Shared by both snapshot (``_read_only_ledger``) and live (``_collect_protected_research_destinations``)
+    readers so both agree identically on malformed JSON, mismatched ``type`` or ``run_id``,
+    and truncated/malformed promotion payloads.
+    """
+    try:
+        event = json.loads(raw_env)
+    except (TypeError, ValueError, RecursionError):
+        return [], False
+    if not isinstance(event, dict):
+        return [], False
+    if event.get("type") != "research.promoted":
+        return [], False
+    env_run_id = event.get("run_id")
+    if not isinstance(env_run_id, str) or env_run_id != row_run_id:
+        return [], False
+    return _parse_promotion_payload_strict(event.get("payload"), fallback_repo=fallback_repo)
+
+
+def _parse_promotion_payload(
+    payload: Any,
+    fallback_repo: str = "",
+) -> list[_PromotionTarget]:
+    """Parse ``research.promoted`` payload into live destination records.
+
+    Digest-only records without concrete destinations are rejected fail-closed so
+    prune never authorizes deletion without verifying a live copy on disk.
+    """
+    targets, _valid = _parse_promotion_payload_strict(payload, fallback_repo=fallback_repo)
+    return targets
+
+
+def _promotion_digests(payload: Any) -> list[str]:
+    """Only the producer's surviving SHA list backed by concrete destinations is valid."""
+    return [sha for _repo, _dest, sha in _parse_promotion_payload(payload, fallback_repo="__any__")]
+
+
+def _matches_promoted_destination(
+    repo_root: str,
+    dest_rel: str,
+    expected_sha: str,
+    *,
+    source_dev_ino: tuple[int, int] | None = None,
+) -> bool:
+    """Verify the promoted destination file still exists inside ``repo_root`` with ``expected_sha``.
+
+    When ``source_dev_ino`` is supplied, requires the surviving destination to be a distinct inode
+    from the source artifact so pruning can never unlink the only surviving copy.
+    """
+    raw_repo = str(repo_root or "")
+    norm_dest = str(dest_rel or "").replace("\\", "/").strip("/")
+    if not raw_repo.strip() or not norm_dest:
+        return False
+    parts = [p for p in norm_dest.split("/") if p]
+    if not parts or any(p in (".", "..") or "\x00" in p for p in parts):
+        return False
+    repo_path = Path(raw_repo).expanduser()
+    try:
+        if repo_path.is_symlink() or not repo_path.is_dir():
+            return False
+        repo_resolved = repo_path.resolve()
+    except OSError:
+        return False
+    try:
+        from . import research as research_mod
+        fd, _ = research_mod.open_regular_contained_nofollow(repo_resolved, tuple(parts))
+    except Exception:
+        return False
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            st_open = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st_open.st_mode):
+                return False
+            if source_dev_ino is not None and (st_open.st_dev, st_open.st_ino) == source_dev_ino:
+                return False
+            digest = hashlib.sha256()
+            while chunk := stream.read(256 * 1024):
+                digest.update(chunk)
+            if digest.hexdigest() != expected_sha:
+                return False
+            # Re-verify both the open fd and live path (including ctime) after hashing so neither
+            # a concurrent atomic replace nor an in-place edit preserving size/mtime can authorize
+            # deleting the last surviving copy.
+            st_after_open = os.fstat(stream.fileno())
+            if (
+                st_after_open.st_dev != st_open.st_dev
+                or st_after_open.st_ino != st_open.st_ino
+                or st_after_open.st_size != st_open.st_size
+                or st_after_open.st_mtime_ns != st_open.st_mtime_ns
+                or st_after_open.st_ctime_ns != st_open.st_ctime_ns
+            ):
+                return False
+            try:
+                live_fd, st_live = research_mod.open_regular_contained_nofollow(repo_resolved, tuple(parts))
+            except Exception:
+                return False
+            try:
+                if source_dev_ino is not None and (st_live.st_dev, st_live.st_ino) == source_dev_ino:
+                    return False
+                if (
+                    st_live.st_dev != st_open.st_dev
+                    or st_live.st_ino != st_open.st_ino
+                    or st_live.st_size != st_open.st_size
+                    or st_live.st_mtime_ns != st_open.st_mtime_ns
+                    or st_live.st_ctime_ns != st_open.st_ctime_ns
+                ):
+                    return False
+            finally:
+                os.close(live_fd)
+            return True
+    except OSError:
+        return False
+
+
+def _record_promoted_targets(
+    bucket: _ShaDestinations,
+    targets: list[_PromotionTarget],
+) -> None:
+    for repo_root, dest_rel, sha in targets:
+        dest_list = bucket.setdefault(sha, [])
+        pair = (repo_root, dest_rel)
+        if pair not in dest_list:
+            dest_list.append(pair)
+
+
+def _verified_promoted_targets(targets_by_sha: _ShaDestinations) -> _ShaDestinations:
+    """Return only digests currently backed by a surviving, matching regular file on disk."""
+    verified: _ShaDestinations = {}
+    for sha, dests in targets_by_sha.items():
+        live = [
+            (repo_root, dest_rel)
+            for repo_root, dest_rel in dests
+            if _matches_promoted_destination(repo_root, dest_rel, sha)
+        ]
+        if live:
+            verified[sha] = live
+    return verified
+
+
+def _research_kinds() -> frozenset[str]:
+    try:
+        from .research import RESEARCH_ARTIFACT_KINDS
+    except ImportError:
+        return frozenset()
+    return frozenset(str(kind) for kind in RESEARCH_ARTIFACT_KINDS)
+
+
+def _verify_and_unlink_research_media(
+    path: Path,
+    expected_sha: str,
+    dests: Sequence[tuple[str, str]],
+    *,
+    require_dest: bool,
+) -> None:
+    """Verify source digest, distinct surviving destination, and live source identity before unlinking."""
+    parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        src_fd = os.open(
+            path.name,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=parent_fd,
+        )
+        try:
+            src_st = os.fstat(src_fd)
+            if not stat.S_ISREG(src_st.st_mode):
+                raise OSError("research media is not a regular file")
+            src_sig = (src_st.st_dev, src_st.st_ino, src_st.st_size, src_st.st_mtime_ns, src_st.st_ctime_ns)
+            digest = hashlib.sha256()
+            while True:
+                chunk = os.read(src_fd, 256 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+            if digest.hexdigest() != expected_sha:
+                raise OSError("research media changed since planning")
+
+            def _assert_source_unchanged() -> None:
+                cur_fd_st = os.fstat(src_fd)
+                cur_name_st = os.lstat(path.name, dir_fd=parent_fd)
+                fd_sig = (
+                    cur_fd_st.st_dev, cur_fd_st.st_ino, cur_fd_st.st_size,
+                    cur_fd_st.st_mtime_ns, cur_fd_st.st_ctime_ns,
+                )
+                name_sig = (
+                    cur_name_st.st_dev, cur_name_st.st_ino, cur_name_st.st_size,
+                    cur_name_st.st_mtime_ns, cur_name_st.st_ctime_ns,
+                )
+                if fd_sig != src_sig or name_sig != src_sig:
+                    raise OSError("research media changed during verification")
+
+            _assert_source_unchanged()
+            if require_dest:
+                src_dev_ino = (src_st.st_dev, src_st.st_ino)
+                if not any(
+                    _matches_promoted_destination(r, d, expected_sha, source_dev_ino=src_dev_ino)
+                    for r, d in dests
+                ):
+                    raise OSError("promoted research destination no longer matches digest")
+                # Re-verify the source file was NOT replaced or edited while hashing the destination.
+                _assert_source_unchanged()
+            os.unlink(path.name, dir_fd=parent_fd)
+        finally:
+            os.close(src_fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _matches_research_digest(path: Path, expected: str) -> bool:
+    """A promoted manifest digest must still identify the actual file."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            digest = hashlib.sha256()
+            while chunk := stream.read(256 * 1024):
+                digest.update(chunk)
+            return digest.hexdigest() == expected
+    except OSError:
+        return False
 
 
 @dataclass
@@ -123,6 +481,7 @@ class PrunePolicy:
     awaiting_closeout_max_age_days: float = 14.0
     evolve_queue_keep_last: int = 200
     evolve_queue_max_age_days: float = 30.0
+    include_research_artifacts: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -163,6 +522,7 @@ class PruneReport:
     reaped_delivery_ids: list[str] = field(default_factory=list)
     # Dead-coordinator runs moved to ``cancelled`` on apply. Empty on dry-run.
     reconciled_runs: list[str] = field(default_factory=list)
+    unpromoted_research: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -174,6 +534,8 @@ class _Media(NamedTuple):
     mtime: float
     run_id: str
     artifact_dir: Path
+    research_kind: str = ""
+    research_sha256: str = ""
 
 
 def _nonnegative(value: float) -> float:
@@ -251,9 +613,69 @@ def _build_protected_index(protected: list[Path]) -> tuple[set[Path], set[Path]]
     return exact, ancestors
 
 
-def _overlaps_indexed(path: Path, exact: set[Path], ancestors: set[Path]) -> bool:
-    if path.is_symlink() or not exact:
+def _collect_protected_inodes(
+    protected: list[Path],
+) -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
+    """Collect ``(st_dev, st_ino)`` for protected paths and their non-broad existing ancestors."""
+    broad = _broad_temp_roots()
+    exact_inodes: set[tuple[int, int]] = set()
+    ancestor_inodes: set[tuple[int, int]] = set()
+    for item in protected:
+        if not _protected_path(item, broad=broad):
+            continue
+        for key in _overlap_keys(item):
+            try:
+                st = os.lstat(key)
+                if not stat.S_ISLNK(st.st_mode):
+                    exact_inodes.add((st.st_dev, st.st_ino))
+                    ancestor_inodes.add((st.st_dev, st.st_ino))
+            except OSError:
+                pass
+            cur = key.parent
+            while _protected_path(cur, broad=broad):
+                try:
+                    cst = os.lstat(cur)
+                    if not stat.S_ISLNK(cst.st_mode):
+                        ancestor_inodes.add((cst.st_dev, cst.st_ino))
+                except OSError:
+                    pass
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
+    return exact_inodes, ancestor_inodes
+
+
+def _overlaps_indexed(
+    path: Path,
+    exact: set[Path],
+    ancestors: set[Path],
+    *,
+    exact_inodes: set[tuple[int, int]] | None = None,
+    ancestor_inodes: set[tuple[int, int]] | None = None,
+) -> bool:
+    if path.is_symlink() or (not exact and not exact_inodes and not ancestor_inodes):
         return False
+    if ancestor_inodes or exact_inodes:
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISLNK(st.st_mode):
+                if ancestor_inodes and (st.st_dev, st.st_ino) in ancestor_inodes:
+                    return True
+        except OSError:
+            pass
+        if exact_inodes:
+            broad = _broad_temp_roots()
+            cur = path.parent
+            while _protected_path(cur, broad=broad):
+                try:
+                    cst = os.lstat(cur)
+                    if not stat.S_ISLNK(cst.st_mode) and (cst.st_dev, cst.st_ino) in exact_inodes:
+                        return True
+                except OSError:
+                    pass
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
     for current in _overlap_keys(path):
         if current in ancestors:
             return True
@@ -273,7 +695,7 @@ def _identity(path: Path) -> Path:
 
 
 def _overlap_keys(path: Path) -> list[Path]:
-    """Absolute path plus its resolved path, so a symlink active root still protects the target."""
+    """Absolute, resolved, and (on macOS/Windows) case-folded paths so aliases still protect targets."""
     keys: list[Path] = []
     try:
         absolute = path.expanduser().absolute()
@@ -286,6 +708,11 @@ def _overlap_keys(path: Path) -> list[Path]:
         resolved = absolute
     if resolved not in keys:
         keys.append(resolved)
+    if sys.platform in ("darwin", "win32"):
+        for base_k in list(keys):
+            folded = Path(*(part.casefold() for part in base_k.parts)) if base_k.parts else base_k
+            if folded not in keys:
+                keys.append(folded)
     return keys
 
 
@@ -1773,6 +2200,7 @@ def cleanup_orphaned_tmp(
     max_age_hours: float = 24.0,
     dry_run: bool = True,
     active_paths: set[str] | None = None,
+    delete_guard: Callable[[Path], Any] | None = None,
 ) -> dict[str, Any]:
     """Delete aged direct children of the temp roots that use an hflow prefix.
 
@@ -1790,6 +2218,7 @@ def cleanup_orphaned_tmp(
     scan_dirs = _default_tmp_dirs() if tmp_dirs is None else _dedupe_dirs(list(tmp_dirs))
     protected = [Path(path) for path in (active_paths or ()) if str(path).strip()]
     protected_exact, protected_ancestors = _build_protected_index(protected)
+    protected_exact_inodes, protected_ancestor_inodes = _collect_protected_inodes(protected)
     removed: list[str] = []
     skipped: list[dict[str, str]] = []
     errors: list[str] = []
@@ -1824,7 +2253,13 @@ def cleanup_orphaned_tmp(
             if not child.is_dir() and not child.is_file():
                 skipped.append({"path": str(child), "reason": "unsupported"})
                 continue
-            if _overlaps_indexed(child, protected_exact, protected_ancestors):
+            if _overlaps_indexed(
+                child,
+                protected_exact,
+                protected_ancestors,
+                exact_inodes=protected_exact_inodes,
+                ancestor_inodes=protected_ancestor_inodes,
+            ):
                 reason = "active"
                 if not _is_probe_or_pub(child.name) and child.is_dir() and _contains_git_worktree(child):
                     reason = "active_worktree"
@@ -1856,9 +2291,16 @@ def cleanup_orphaned_tmp(
                 )
                 if not dry_run:
                     try:
-                        _delete_ephemeral_tree(child)
-                        if child.exists():
-                            raise OSError("path still exists")
+                        guard_cm = delete_guard(child) if callable(delete_guard) else nullcontext(None)
+                        with guard_cm as refusal:
+                            if refusal is not None:
+                                if refusal != "active_research":
+                                    errors.append(f"delete blocked ({refusal}): {child}")
+                                skipped.append({"path": str(child), "reason": "active"})
+                                continue
+                            _delete_ephemeral_tree(child)
+                            if child.exists():
+                                raise OSError("path still exists")
                     except OSError as exc:
                         errors.append(f"delete failed: {child}: {exc}")
                         skipped.append({"path": str(child), "reason": "delete"})
@@ -1900,12 +2342,19 @@ def cleanup_orphaned_tmp(
             )
             if not dry_run:
                 try:
-                    if child.is_file():
-                        child.unlink()
-                    else:
-                        _delete_tree(child)
-                    if child.exists():
-                        raise OSError("path still exists")
+                    guard_cm = delete_guard(child) if callable(delete_guard) else nullcontext(None)
+                    with guard_cm as refusal:
+                        if refusal is not None:
+                            if refusal != "active_research":
+                                errors.append(f"delete blocked ({refusal}): {child}")
+                            skipped.append({"path": str(child), "reason": "active"})
+                            continue
+                        if child.is_file():
+                            child.unlink()
+                        else:
+                            _delete_tree(child)
+                        if child.exists():
+                            raise OSError("path still exists")
                 except OSError as exc:
                     errors.append(f"delete failed: {child}: {exc}")
                     skipped.append({"path": str(child), "reason": "delete"})
@@ -1930,7 +2379,7 @@ def cleanup_orphaned_tmp(
 
 def _default_db_path() -> Path:
     """Ledger location, including ``HFLOW_LEDGER_DB`` when it overrides the home default."""
-    raw = os.environ.get(ENV_HFLOW_LEDGER_DB, "").strip()
+    raw = os.environ.get(ENV_HFLOW_LEDGER_DB)
     if raw:
         return Path(raw).expanduser().resolve()
     return hflow_home() / "ledger.db"
@@ -1974,6 +2423,49 @@ def _resolve_layout(policy: PrunePolicy) -> tuple[list[Path], list[Path]]:
     return runs_dirs, db_paths
 
 
+class _SymlinkLedgerError(OSError):
+    """Raised when a ledger database or WAL/SHM sidecar is a symlink."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(f"skip symlink: {path}")
+        self.symlink_path = path
+
+
+def _read_head_tail(path: Path, head_len: int, tail_len: int = 0) -> tuple[bytes, bytes]:
+    with open(path, "rb") as fh:
+        head = fh.read(head_len)
+        tail = b""
+        if tail_len > 0:
+            fh.seek(0, os.SEEK_END)
+            end = fh.tell()
+            if end > 0:
+                fh.seek(max(0, end - tail_len))
+                tail = fh.read(tail_len)
+    return head, tail
+
+
+def _db_sidecar_sig(
+    db_path: Path,
+) -> tuple[tuple[int, int, int, int, int, bytes, bytes] | None, ...]:
+    """Capture a read-only quiescent fingerprint across ``db``, ``-wal``, and ``-shm``."""
+    specs = (("", 100, 0), ("-wal", 32, 32), ("-shm", 136, 0))
+    entries: list[tuple[int, int, int, int, int, bytes, bytes] | None] = []
+    for suffix, head_len, tail_len in specs:
+        p = Path(str(db_path) + suffix)
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            entries.append(None)
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise _SymlinkLedgerError(p)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"ledger open failed: {p}: not a file")
+        head, tail = _read_head_tail(p, head_len, tail_len)
+        entries.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, head, tail))
+    return tuple(entries)
+
+
 class _LedgerView:
     """In-memory run index loaded from a read-only SQLite snapshot.
 
@@ -1986,10 +2478,18 @@ class _LedgerView:
         runs: list[dict[str, Any]],
         attempts: dict[str, list[dict[str, Any]]],
         sources: tuple[str, ...] = (),
+        manifests: dict[str, _ManifestIndex] | None = None,
+        promoted_targets: dict[str, _ShaDestinations] | None = None,
+        source_sigs: dict[str, Any] | None = None,
+        corrupt_promotions: int = 0,
     ) -> None:
         self._runs = runs
         self._attempts = attempts
+        self._manifests = manifests or {}
+        self._promoted_targets = promoted_targets or {}
         self.sources = sources
+        self._source_sigs: dict[str, Any] = dict(source_sigs or {})
+        self._corrupt_promotions: int = max(0, int(corrupt_promotions))
 
     def list_runs(self, limit: int | None = None, **_kwargs: Any) -> list[dict[str, Any]]:
         if limit is None:
@@ -1999,12 +2499,27 @@ class _LedgerView:
     def list_attempts(self, run_id: str, **_kwargs: Any) -> list[dict[str, Any]]:
         return list(self._attempts.get(run_id, []))
 
-    def reload_from_disk(self) -> tuple[list[str], bool]:
+    def reload_from_disk(self, *, if_changed: bool = False) -> tuple[list[str], bool]:
         """Replace this snapshot with a new read of ``sources``. Does not write."""
         if not self.sources:
             return [], False
+        if if_changed and self._source_sigs:
+            unchanged = True
+            for raw in self.sources:
+                try:
+                    cur_sig = _db_sidecar_sig(Path(raw))
+                except _SymlinkLedgerError as exc:
+                    return [str(exc)], True
+                except OSError as exc:
+                    return [f"ledger open failed: {raw}: {exc}"], True
+                if cur_sig != self._source_sigs.get(raw):
+                    unchanged = False
+                    break
+            if unchanged:
+                return [], False
         loaded: list[_LedgerView] = []
         errors: list[str] = []
+        new_sigs: dict[str, Any] = {}
         for raw in self.sources:
             view, open_errors, blocked = _read_only_ledger(Path(raw))
             errors.extend(open_errors)
@@ -2012,41 +2527,103 @@ class _LedgerView:
                 return errors, True
             if isinstance(view, _LedgerView):
                 loaded.append(view)
+                new_sigs.update(view._source_sigs)
+            else:
+                new_sigs[raw] = (None, None, None)
         if not loaded:
             self._runs = []
             self._attempts = {}
+            self._manifests = {}
+            self._promoted_targets = {}
+            self._source_sigs = new_sigs
+            self._corrupt_promotions = 0
             return errors, False
         merged = loaded[0] if len(loaded) == 1 else _combine_ledger_views(loaded)
-        self._runs = list(merged._runs)
-        self._attempts = {key: list(value) for key, value in merged._attempts.items()}
+        self._runs = merged._runs
+        self._attempts = merged._attempts
+        self._manifests = merged._manifests
+        self._promoted_targets = merged._promoted_targets
+        self._source_sigs = new_sigs
+        self._corrupt_promotions = merged._corrupt_promotions
         return errors, False
 
 
 def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
-    """Load run and attempt rows without creating files or changing journal mode.
+    """Load runs, attempts and research evidence without touching the source database.
 
-    A missing database is not an error. A present database that cannot be
-    read blocks deletion so active runs cannot be guessed.
+    Verifies that ``ledger.db``, ``-wal``, and ``-shm`` remain quiescent across the copy
+    so a concurrent WAL checkpoint can never produce a torn or stale snapshot. A missing
+    database is not an error; a present database that cannot be stably read blocks deletion.
     """
-    if db_path.is_symlink():
-        return None, [f"skip symlink: {db_path}"], True
-    if not db_path.exists():
+    try:
+        initial_sig = _db_sidecar_sig(db_path)
+    except _SymlinkLedgerError as exc:
+        return None, [str(exc)], True
+    except OSError as exc:
+        return None, [f"ledger open failed: {db_path}: {exc}"], True
+    if initial_sig[0] is None:
         return None, [], False
-    if not db_path.is_file():
-        return None, [f"ledger open failed: {db_path}: not a file"], True
-    # Copy db plus any WAL sidecars into a private temp dir. Opening that copy
-    # cannot create runs directories, switch journal mode, or write the original.
+    # Copy db plus any WAL sidecars into a private temp dir with pre/post quiescent
+    # verification so opening cannot touch the original AND checkpoints cannot tear the copy.
     scratch = Path(tempfile.mkdtemp(prefix="hflow-prune-ledger-"))
     connection: sqlite3.Connection | None = None
+    stable_sig: Any = None
     try:
         target = scratch / "ledger.db"
-        shutil.copyfile(db_path, target)
-        for suffix in ("-wal", "-shm"):
-            extra = Path(str(db_path) + suffix)
-            if extra.is_symlink():
-                return None, [f"skip symlink: {extra}"], True
-            if extra.is_file():
-                shutil.copyfile(extra, scratch / f"ledger.db{suffix}")
+        specs = (("", 100, 0), ("-wal", 32, 32), ("-shm", 136, 0))
+        for attempt in range(8):
+            try:
+                sig_before = _db_sidecar_sig(db_path)
+            except _SymlinkLedgerError as exc:
+                return None, [str(exc)], True
+            if sig_before[0] is None:
+                return None, [], False
+            for suffix, _hl, _tl in specs:
+                dst = scratch / f"ledger.db{suffix}"
+                if dst.exists():
+                    dst.unlink()
+            for idx, (suffix, _hl, _tl) in enumerate(specs):
+                if sig_before[idx] is None:
+                    continue
+                src = Path(str(db_path) + suffix)
+                if src.is_symlink():
+                    return None, [f"skip symlink: {src}"], True
+                try:
+                    shutil.copyfile(src, scratch / f"ledger.db{suffix}")
+                except FileNotFoundError:
+                    # Disappeared mid-copy (e.g. checkpoint removed -wal/-shm) -> retry
+                    break
+            try:
+                sig_after = _db_sidecar_sig(db_path)
+            except _SymlinkLedgerError as exc:
+                return None, [str(exc)], True
+            if sig_after[0] is None:
+                return None, [], False
+            if sig_before == sig_after:
+                copy_matches = True
+                for idx, (suffix, head_len, tail_len) in enumerate(specs):
+                    expected = sig_after[idx]
+                    dst = scratch / f"ledger.db{suffix}"
+                    if expected is None:
+                        if dst.exists():
+                            copy_matches = False
+                            break
+                    else:
+                        try:
+                            dst_st = os.lstat(dst)
+                            d_head, d_tail = _read_head_tail(dst, head_len, tail_len)
+                        except OSError:
+                            copy_matches = False
+                            break
+                        if dst_st.st_size != expected[2] or d_head != expected[5] or d_tail != expected[6]:
+                            copy_matches = False
+                            break
+                if copy_matches:
+                    stable_sig = sig_after
+                    break
+            time.sleep(0.005 * (attempt + 1))
+        if stable_sig is None:
+            return None, [f"ledger snapshot unstable during concurrent checkpoint: {db_path}"], True
         uri = f"{target.resolve().as_uri()}?mode=ro"
         connection = sqlite3.connect(uri, uri=True, timeout=5)
         connection.row_factory = sqlite3.Row
@@ -2055,7 +2632,7 @@ def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
             for row in connection.execute("PRAGMA table_info(runs)").fetchall()
         }
         run_wanted = ["run_id", "status", "summary"]
-        for extra_col in ("repo_path", "base_sha", "target_ref", "updated_at"):
+        for extra_col in ("repo_path", "base_sha", "target_ref", "updated_at", "spec", "spec_json"):
             if extra_col in run_cols:
                 run_wanted.append(extra_col)
         run_rows = connection.execute(
@@ -2080,6 +2657,10 @@ def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
             for extra_col in ("repo_path", "base_sha", "target_ref", "updated_at"):
                 if extra_col in run_cols:
                     record[extra_col] = str(row[extra_col] or "")
+            for key in ("spec", "spec_json"):
+                if key in run_cols and row[key]:
+                    record["spec"] = _summary_dict(row[key])
+                    break
             runs.append(record)
         attempts: dict[str, list[dict[str, Any]]] = {}
         for row in attempt_rows:
@@ -2089,13 +2670,49 @@ def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
                 if extra_col in att_cols:
                     rec[extra_col] = str(row[extra_col] or "")
             attempts.setdefault(run_id, []).append(rec)
+        manifests: dict[str, _ManifestIndex] = {}
+        promoted_targets: dict[str, _ShaDestinations] = {}
+        run_repo_by_id = {
+            str(r.get("run_id") or ""): str(r.get("repo_path") or "")
+            for r in runs if r.get("run_id")
+        }
+        table_names = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "manifests" in table_names:
+            for run_id, manifest_id, raw in connection.execute("SELECT run_id, manifest_id, data FROM manifests"):
+                run_id, manifest_id = str(run_id or ""), str(manifest_id or "")
+                try:
+                    data = json.loads(raw)
+                except (TypeError, ValueError, RecursionError):
+                    data = None
+                manifests.setdefault(run_id, {})[manifest_id] = _manifest_entries(data, run_id, manifest_id)
+        corrupt_promotions = 0
+        if "events" in table_names:
+            for run_id, raw in connection.execute(
+                "SELECT run_id, envelope FROM events WHERE type='research.promoted'"
+            ):
+                run_id = str(run_id or "")
+                targets, valid = _decode_promotion_event_row(
+                    run_id, raw, fallback_repo=run_repo_by_id.get(run_id, ""),
+                )
+                if not valid:
+                    corrupt_promotions += 1
+                    continue
+                if targets:
+                    _record_promoted_targets(promoted_targets.setdefault(run_id, {}), targets)
     except (OSError, sqlite3.Error) as exc:
         return None, [f"ledger open failed: {db_path}: {exc}"], True
     finally:
         if connection is not None:
             connection.close()
         shutil.rmtree(scratch, ignore_errors=True)
-    return _LedgerView(runs, attempts), [], False
+    return _LedgerView(
+        runs,
+        attempts,
+        manifests=manifests,
+        promoted_targets=promoted_targets,
+        source_sigs={_path_key(db_path): stable_sig},
+        corrupt_promotions=corrupt_promotions,
+    ), [], False
 
 
 def _open_ledger(db_path: Path, ledger: Any) -> tuple[Any, list[str], bool]:
@@ -2110,8 +2727,21 @@ def _combine_ledger_views(views: list[_LedgerView]) -> _LedgerView:
     runs: list[dict[str, Any]] = []
     index_by_id: dict[str, int] = {}
     attempts: dict[str, list[dict[str, Any]]] = {}
+    manifests: dict[str, _ManifestIndex] = {}
+    promoted_targets: dict[str, _ShaDestinations] = {}
     extra_work_dirs: dict[str, list[str]] = {}
     for view in views:
+        for run_id, index in view._manifests.items():
+            combined = manifests.setdefault(run_id, {})
+            for manifest_id, entries in index.items():
+                combined[manifest_id] = entries if combined.get(manifest_id, entries) == entries else None
+        for run_id, sha_map in view._promoted_targets.items():
+            dest_bucket = promoted_targets.setdefault(run_id, {})
+            for sha, pairs in sha_map.items():
+                dest_list = dest_bucket.setdefault(sha, [])
+                for pair in pairs:
+                    if pair not in dest_list:
+                        dest_list.append(pair)
         for run in view.list_runs():
             run_id = str(run.get("run_id") or "").strip()
             if not run_id:
@@ -2140,7 +2770,13 @@ def _combine_ledger_views(views: list[_LedgerView]) -> _LedgerView:
         run_id = str(run.get("run_id") or "").strip()
         if run_id in extra_work_dirs:
             run["_merged_work_dirs"] = list(extra_work_dirs[run_id])
-    return _LedgerView(runs, attempts)
+    return _LedgerView(
+        runs,
+        attempts,
+        manifests=manifests,
+        promoted_targets=promoted_targets,
+        corrupt_promotions=sum(getattr(view, "_corrupt_promotions", 0) for view in views),
+    )
 
 
 def _open_ledgers(db_paths: list[Path], ledger: Any) -> tuple[Any, list[str], bool]:
@@ -2161,15 +2797,19 @@ def _open_ledgers(db_paths: list[Path], ledger: Any) -> tuple[Any, list[str], bo
         if isinstance(view, _LedgerView):
             loaded.append((db_path, view))
     sources = tuple(_path_key(path) for path in db_paths)
+    source_sigs: dict[str, Any] = {src: (None, None, None) for src in sources}
+    for _path, view in loaded:
+        source_sigs.update(view._source_sigs)
     if not loaded:
         if not sources:
             return None, errors, False
-        return _LedgerView([], {}, sources=sources), errors, False
+        return _LedgerView([], {}, sources=sources, source_sigs=source_sigs), errors, False
     if len(loaded) == 1:
         chosen = loaded[0][1]
     else:
         chosen = _combine_ledger_views([view for _path, view in loaded])
     chosen.sources = sources
+    chosen._source_sigs = source_sigs
     return chosen, errors, False
 
 
@@ -2324,7 +2964,54 @@ def _iter_child_dirs(root: Path, errors: list[str]) -> list[Path]:
     return found
 
 
-def _scan_media(run_dir: Path, run_id: str, *, keep_verdicts: bool, errors: list[str]) -> list[_Media]:
+def _research_run_state(ledger: Any, run_id: str) -> tuple[_ShaDestinations, _ManifestIndex | None, int]:
+    if isinstance(ledger, _LedgerView):
+        verified = _verified_promoted_targets(ledger._promoted_targets.get(run_id, {}))
+        manifests = ledger._manifests.get(run_id, {})
+    else:
+        targets_by_sha: _ShaDestinations = {}
+        manifests = {}
+        run_repo = ""
+        try:
+            run_rec = ledger.get_run(run_id) if hasattr(ledger, "get_run") else None
+            if isinstance(run_rec, dict):
+                run_repo = str(run_rec.get("repo_path") or "")
+        except Exception:
+            run_repo = ""
+        try:
+            for event in ledger.list_events(run_id, event_types=["research.promoted"], limit=-1):
+                if event.type == "research.promoted" and event.run_id == run_id:
+                    ev_targets = _parse_promotion_payload(event.payload, fallback_repo=run_repo)
+                    if ev_targets:
+                        _record_promoted_targets(targets_by_sha, ev_targets)
+        except Exception:
+            targets_by_sha.clear()
+        verified = _verified_promoted_targets(targets_by_sha)
+        try:
+            for manifest in ledger.list_manifests(run_id):
+                mid = manifest.manifest_id
+                manifests[mid] = _manifest_entries(manifest.to_dict(), run_id, mid)
+        except Exception:
+            # Unavailable ownership is not an empty manifest table.
+            return verified, None, 0
+    unpromoted = sum(
+        1 for entries in manifests.values() if entries is not None
+        for kind, sha in entries.values() if kind in _research_kinds() and sha not in verified
+    )
+    return verified, manifests, unpromoted
+
+
+def _scan_media(
+    run_dir: Path,
+    run_id: str,
+    *,
+    keep_verdicts: bool,
+    errors: list[str],
+    promoted_sha256s: set[str] | None = None,
+    promoted_targets: _ShaDestinations | None = None,
+    manifests: _ManifestIndex | None = None,
+    include_research_artifacts: bool = False,
+) -> list[_Media]:
     artifacts = run_dir / "artifacts"
     if artifacts.is_symlink():
         errors.append(f"skip symlink: {artifacts}")
@@ -2345,14 +3032,49 @@ def _scan_media(run_dir: Path, run_id: str, *, keep_verdicts: bool, errors: list
             continue
         # Published bundles store media directly in the artifact directory.
         # The prune contract also names artifacts/<id>/files/ and UI keyframes may live in frames/.
-        found.extend(_media_in(artifact, run_id, artifact, keep_verdicts=keep_verdicts, errors=errors))
+        research_entries = {}
+        if not include_research_artifacts:
+            # Without a ledger snapshot, only a valid sidecar can classify
+            # research; malformed sidecars are fail-closed for generated IDs.
+            research_entries = _research_manifest_entries(artifact, run_id, manifests or {})
+            if research_entries is None:
+                continue
+        found.extend(_media_in(
+            artifact, run_id, artifact, keep_verdicts=keep_verdicts, errors=errors,
+            research_entries=research_entries,
+        ))
         for sub_name in ("files", "frames"):
             sub_dir = artifact / sub_name
             if sub_dir.is_symlink():
                 errors.append(f"skip symlink: {sub_dir}")
                 continue
             if sub_dir.is_dir():
-                found.extend(_media_in(sub_dir, run_id, artifact, keep_verdicts=keep_verdicts, errors=errors))
+                found.extend(_media_in(
+                    sub_dir, run_id, artifact, keep_verdicts=keep_verdicts, errors=errors,
+                    research_entries=research_entries,
+                ))
+    if not include_research_artifacts:
+        promoted = promoted_sha256s or set()
+        targets_map = promoted_targets or {}
+
+        def _has_distinct_promoted_copy(item: _Media) -> bool:
+            if item.research_kind not in _research_kinds():
+                return True
+            if item.research_sha256 not in promoted or not _matches_research_digest(item.path, item.research_sha256):
+                return False
+            if not targets_map:
+                return True
+            try:
+                src_st = os.lstat(item.path)
+            except OSError:
+                return False
+            src_dev_ino = (src_st.st_dev, src_st.st_ino)
+            return any(
+                _matches_promoted_destination(r, d, item.research_sha256, source_dev_ino=src_dev_ino)
+                for r, d in targets_map.get(item.research_sha256, ())
+            )
+
+        found = [item for item in found if _has_distinct_promoted_copy(item)]
     return found
 
 
@@ -2363,6 +3085,7 @@ def _media_in(
     *,
     keep_verdicts: bool,
     errors: list[str],
+    research_entries: dict[str, tuple[str, str]] | None = None,
 ) -> list[_Media]:
     found: list[_Media] = []
     try:
@@ -2386,7 +3109,11 @@ def _media_in(
         except OSError as exc:
             errors.append(f"stat failed: {child}: {exc}")
             continue
-        found.append(_Media(child, stat.st_size, stat.st_mtime, run_id, artifact_dir))
+        if research_entries and child.name not in research_entries:
+            # A file omitted from a published bundle's manifest has unknown ownership.
+            continue
+        kind, sha256 = research_entries[child.name] if research_entries else ("", "")
+        found.append(_Media(child, stat.st_size, stat.st_mtime, run_id, artifact_dir, kind, sha256))
     return found
 
 
@@ -2873,9 +3600,345 @@ def _scan_evolve(
     return chosen
 
 
+def _collect_protected_research_destinations(
+    opened: Any,
+    extra_targets_by_run: dict[str, _ShaDestinations],
+    *,
+    raise_on_error: bool = False,
+) -> tuple[set[Path], set[tuple[int, int]]]:
+    """Collect ALL recorded promoted research destination paths & live inodes across ALL runs.
+
+    Intentionally includes destinations even if their SHA-256 later changed (user edited the
+    promoted copy) and even for runs whose ``run_dir`` is absent on disk (including active runs),
+    so prune, stop, and closeout can never delete a promoted research destination. When
+    ``raise_on_error=True``, raises ``OSError`` on SQLite/ledger read errors or corrupt
+    ``research.promoted`` envelopes so destructive callers fail closed instead of treating a
+    failed read as an empty protection set.
+    """
+    protected_paths: set[Path] = set()
+    protected_inodes: set[tuple[int, int]] = set()
+    raw_pairs: set[tuple[str, str]] = set()
+    malformed_envelopes = 0
+
+    for targets_map in extra_targets_by_run.values():
+        for dests in targets_map.values():
+            for raw_repo, raw_dest in dests:
+                pair = (str(raw_repo or ""), str(raw_dest or "").replace("\\", "/").strip("/"))
+                if pair[0].strip() and pair[1]:
+                    raw_pairs.add(pair)
+
+    if isinstance(opened, _LedgerView):
+        for targets_map in opened._promoted_targets.values():
+            for dests in targets_map.values():
+                for raw_repo, raw_dest in dests:
+                    pair = (str(raw_repo or ""), str(raw_dest or "").replace("\\", "/").strip("/"))
+                    if pair[0].strip() and pair[1]:
+                        raw_pairs.add(pair)
+    elif opened is not None:
+        all_run_ids: list[str] = list(extra_targets_by_run.keys())
+        seen_rids: set[str] = set(all_run_ids)
+        run_repo_by_id: dict[str, str] = {}
+        if hasattr(opened, "list_runs"):
+            try:
+                try:
+                    runs = opened.list_runs(limit=1_000_000)
+                except TypeError:
+                    runs = opened.list_runs()
+            except Exception as exc:
+                if raise_on_error:
+                    raise OSError(f"failed reading runs for research protection: {exc}") from exc
+                runs = []
+            for row in runs or ():
+                if not isinstance(row, dict):
+                    continue
+                rid = str(row.get("run_id") or "").strip()
+                if not rid:
+                    continue
+                repo_p = str(row.get("repo_path") or "")
+                if repo_p.strip():
+                    run_repo_by_id[rid] = repo_p
+                if rid not in seen_rids:
+                    seen_rids.add(rid)
+                    all_run_ids.append(rid)
+        if hasattr(opened, "_all"):
+            # Query SQLite directly and decode each promotion envelope independently so one
+            # malformed row can never hide valid research.promoted events for the same run.
+            try:
+                rows = opened._all(
+                    "SELECT run_id, envelope FROM events WHERE type = 'research.promoted'",
+                    (),
+                )
+            except Exception as exc:
+                if raise_on_error:
+                    raise OSError(f"failed reading promoted research events: {exc}") from exc
+                rows = []
+            for row in rows or ():
+                try:
+                    rid = str(row["run_id"] or "")
+                    raw_env = row["envelope"]
+                except (KeyError, IndexError, TypeError):
+                    malformed_envelopes += 1
+                    continue
+                fallback_repo = run_repo_by_id.get(rid, "")
+                if not fallback_repo.strip() and hasattr(opened, "get_run"):
+                    try:
+                        rec = opened.get_run(rid)
+                        if isinstance(rec, dict):
+                            fallback_repo = str(rec.get("repo_path") or "")
+                    except Exception as exc:
+                        if raise_on_error:
+                            raise OSError(f"failed reading run metadata for {rid}: {exc}") from exc
+                        fallback_repo = ""
+                targets, valid = _decode_promotion_event_row(rid, raw_env, fallback_repo=fallback_repo)
+                if not valid:
+                    malformed_envelopes += 1
+                    continue
+                for raw_repo, raw_dest, _sha in targets:
+                    pair = (str(raw_repo or ""), str(raw_dest or "").replace("\\", "/").strip("/"))
+                    if pair[0].strip() and pair[1]:
+                        raw_pairs.add(pair)
+        elif hasattr(opened, "list_events"):
+            for rid in all_run_ids:
+                fallback_repo = run_repo_by_id.get(rid, "")
+                if not fallback_repo.strip() and hasattr(opened, "get_run"):
+                    try:
+                        rec = opened.get_run(rid)
+                        if isinstance(rec, dict):
+                            fallback_repo = str(rec.get("repo_path") or "")
+                    except Exception as exc:
+                        if raise_on_error:
+                            raise OSError(f"failed reading run metadata for {rid}: {exc}") from exc
+                        fallback_repo = ""
+                try:
+                    try:
+                        evts = opened.list_events(rid, event_types=["research.promoted"], limit=-1)
+                    except TypeError:
+                        evts = opened.list_events(rid, event_types=["research.promoted"])
+                except Exception as exc:
+                    if raise_on_error:
+                        raise OSError(f"failed reading promoted research events for {rid}: {exc}") from exc
+                    continue
+                for event in evts or ():
+                    ev_type = getattr(event, "type", None)
+                    ev_rid = getattr(event, "run_id", None)
+                    if ev_type != "research.promoted" or (rid and ev_rid is not None and str(ev_rid) != rid):
+                        malformed_envelopes += 1
+                        continue
+                    targets, valid = _parse_promotion_payload_strict(
+                        getattr(event, "payload", None), fallback_repo=fallback_repo,
+                    )
+                    if not valid:
+                        malformed_envelopes += 1
+                        continue
+                    for raw_repo, raw_dest, _sha in targets:
+                        pair = (str(raw_repo or ""), str(raw_dest or "").replace("\\", "/").strip("/"))
+                        if pair[0].strip() and pair[1]:
+                            raw_pairs.add(pair)
+    malformed_envelopes += int(getattr(opened, "_corrupt_promotions", 0) or 0)
+    if malformed_envelopes > 0 and raise_on_error:
+        raise OSError(
+            f"corrupt research.promoted event envelope ({malformed_envelopes} unreadable row(s))"
+        )
+
+    try:
+        from . import research as research_mod
+    except Exception:
+        research_mod = None
+
+    broad = _broad_temp_roots()
+    for raw_repo, raw_dest in raw_pairs:
+        parts = [p for p in raw_dest.split("/") if p]
+        if not parts or any(p in (".", "..") or "\x00" in p for p in parts):
+            continue
+        repo_path = Path(raw_repo).expanduser()
+        try:
+            if repo_path.is_symlink() or not repo_path.is_dir():
+                continue
+            repo_resolved = repo_path.resolve()
+        except OSError:
+            continue
+        dest_path = repo_resolved.joinpath(*parts)
+        dest_resolved: Path | None = None
+        try:
+            cand_resolved = dest_path.resolve(strict=False)
+            if cand_resolved.is_relative_to(repo_resolved):
+                dest_resolved = cand_resolved
+                protected_paths.add(cand_resolved)
+        except OSError:
+            pass
+        if research_mod is not None:
+            try:
+                fd, st_info = research_mod.open_regular_contained_nofollow(repo_resolved, tuple(parts))
+                try:
+                    protected_inodes.add((st_info.st_dev, st_info.st_ino))
+                finally:
+                    os.close(fd)
+            except Exception:
+                pass
+        # Record every non-broad existing ancestor directory inode so recursive prune on
+        # case-insensitive APFS (or mount aliases) cannot delete an ancestor under another spelling.
+        if dest_resolved is not None:
+            cur = dest_resolved.parent
+            while _protected_path(cur, broad=broad):
+                try:
+                    cst = os.lstat(cur)
+                    if not stat.S_ISLNK(cst.st_mode):
+                        protected_inodes.add((cst.st_dev, cst.st_ino))
+                except OSError:
+                    pass
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
+    return protected_paths, protected_inodes
+
+
+def _collect_protected_research_from_ledger_or_default(
+    ledger: Any = None,
+    *,
+    db_paths: Sequence[Path] | None = None,
+    raise_on_error: bool = True,
+) -> tuple[set[Path], set[tuple[int, int]]]:
+    """Collect protected promoted destinations from ``ledger``, or default on-disk DB when ``ledger is None``."""
+    if ledger is not None:
+        return _collect_protected_research_destinations(ledger, {}, raise_on_error=raise_on_error)
+    targets = [Path(p) for p in db_paths] if db_paths is not None else [_default_db_path()]
+    protected_paths: set[Path] = set()
+    protected_inodes: set[tuple[int, int]] = set()
+    for db_p in targets:
+        view, open_errs, blocked = _read_only_ledger(db_p)
+        if blocked:
+            if raise_on_error:
+                raise OSError("; ".join(open_errs) or f"ledger snapshot blocked: {db_p}")
+            continue
+        if view is not None:
+            paths, inodes = _collect_protected_research_destinations(view, {}, raise_on_error=raise_on_error)
+            protected_paths.update(paths)
+            protected_inodes.update(inodes)
+    return protected_paths, protected_inodes
+
+
+@contextmanager
+def guarded_worktree_remove_lock(
+    worktree: Path | str,
+    *,
+    ledger: Any = None,
+    db_paths: Sequence[Path] | None = None,
+) -> Iterator[tuple[bool, str]]:
+    """Hold ``ledger_io_lock(LOCK_EX)`` across live promoted-research check and worktree removal.
+
+    Works for both ledger-backed callers (run-scoped closeout, formation cleanup, stop) and
+    standalone callers where ``ledger is None`` (falling back to ``_default_db_path()`` via
+    read-only quiescent snapshot). Raises ``OSError`` fail-closed on lock/SQLite/corrupt-row errors.
+    """
+    from . import ledger as ledger_mod, worktree_gc
+
+    if db_paths is not None:
+        lock_paths = [Path(p) for p in db_paths]
+    elif ledger is not None:
+        raw_db = getattr(ledger, "db_path", None)
+        lock_paths = [Path(raw_db)] if raw_db is not None else []
+    else:
+        lock_paths = [_default_db_path()]
+
+    lock_cm = ledger_mod.ledger_io_lock(lock_paths, exclusive=True) if lock_paths else nullcontext()
+    with lock_cm:
+        prot_paths, _ = _collect_protected_research_from_ledger_or_default(
+            ledger, db_paths=lock_paths if ledger is None else None, raise_on_error=True,
+        )
+        wt_path = Path(worktree)
+        if any(worktree_gc._overlaps(wt_path, p) for p in prot_paths):
+            yield False, "contains ledger-recorded promoted research destination"
+            return
+        yield True, ""
+
+
+def _overlaps_protected_research(
+    target: Path,
+    protected_paths: set[Path] | None,
+    protected_inodes: set[tuple[int, int]] | None,
+) -> bool:
+    """Return True if ``target`` is a protected research file OR an ancestor directory containing one."""
+    if not protected_paths and not protected_inodes:
+        return False
+    if protected_inodes:
+        try:
+            st = os.lstat(target)
+            if not stat.S_ISLNK(st.st_mode) and (st.st_dev, st.st_ino) in protected_inodes:
+                return True
+        except OSError:
+            pass
+    if protected_paths:
+        try:
+            resolved = target.expanduser().resolve(strict=False)
+        except OSError:
+            resolved = target
+        res_folded = (
+            tuple(p.casefold() for p in resolved.parts)
+            if sys.platform in ("darwin", "win32")
+            else ()
+        )
+        for prot in protected_paths:
+            if prot == resolved or prot.is_relative_to(resolved):
+                return True
+            if res_folded:
+                prot_folded = tuple(p.casefold() for p in prot.parts)
+                if len(res_folded) <= len(prot_folded) and prot_folded[: len(res_folded)] == res_folded:
+                    return True
+    return False
+
+
+def _make_research_delete_guard(
+    lock_db_paths: Sequence[Path],
+    opened: Any,
+    errors: list[str],
+) -> Callable[[Path], Any]:
+    """Build a per-target context manager holding ``LOCK_EX`` over live reload + overlap check + delete."""
+    from . import ledger as ledger_mod
+
+    @contextmanager
+    def _guard(target_path: Path) -> Iterator[str | None]:
+        try:
+            lock_cm = ledger_mod.ledger_io_lock(lock_db_paths, exclusive=True)
+            lock_cm.__enter__()
+        except OSError as exc:
+            errors.append(f"ledger lock failed before delete ({target_path}): {exc}")
+            yield "lock_failed"
+            return
+        try:
+            if isinstance(opened, _LedgerView):
+                reload_errs, blocked = opened.reload_from_disk(if_changed=True)
+                errors.extend(reload_errs)
+                if blocked:
+                    yield "reload_blocked"
+                    return
+            try:
+                live_paths, live_inodes = _collect_protected_research_destinations(
+                    opened, {}, raise_on_error=True,
+                )
+            except OSError as exc:
+                errors.append(f"live research protection check failed ({target_path}): {exc}")
+                yield "reload_blocked"
+                return
+            if (live_paths or live_inodes) and _overlaps_protected_research(
+                target_path, live_paths, live_inodes,
+            ):
+                yield "active_research"
+                return
+            yield None
+        finally:
+            lock_cm.__exit__(None, None, None)
+
+    return _guard
+
+
 def _apply_run_items(
     items: list[PruneItem], *, evolve_homes: tuple[Path, ...] = (),
     policy: PrunePolicy | None = None,
+    research_digests: dict[str, str] | None = None,
+    research_destinations: dict[str, list[tuple[str, str]]] | None = None,
+    protected_dest_paths: set[Path] | None = None,
+    protected_dest_inodes: set[tuple[int, int]] | None = None,
+    delete_guard: Callable[[Path], Any] | None = None,
 ) -> tuple[int, int, list[str]]:
     deleted = 0
     reclaimed = 0
@@ -2905,24 +3968,52 @@ def _apply_run_items(
                     active = _active_backup_ids(home, errors)
                     if active is None or path.name in active or time.time() - stats[0] <= _BACKUP_MAX_AGE_SECS:
                         continue
-                _delete_tree(path)
-                if path.exists():
-                    raise OSError("directory still exists")
+                if (
+                    not (policy is not None and policy.include_research_artifacts)
+                    and _overlaps_protected_research(path, protected_dest_paths, protected_dest_inodes)
+                ):
+                    raise OSError(f"refused deleting {item.kind} containing promoted research destination")
+                guard_cm = delete_guard(path) if callable(delete_guard) else nullcontext(None)
+                with guard_cm as refusal:
+                    if refusal is not None:
+                        raise OSError(f"refused deleting {item.kind} containing promoted research destination ({refusal})")
+                    _delete_tree(path)
+                    if path.exists():
+                        raise OSError("directory still exists")
                 if backup:
                     from . import evolve_loop
 
-                    try:
-                        evolve_loop.mark_backup_pruned(home, path.name)
-                    except Exception as exc:
-                        errors.append(f"backup history update failed: {path}: {exc}")
+                    queue_path = evolve_loop.evolve_dir(home) / evolve_loop.EVOLVE_QUEUE_FILENAME
+                    if not (
+                        not (policy is not None and policy.include_research_artifacts)
+                        and _overlaps_protected_research(
+                            queue_path, protected_dest_paths, protected_dest_inodes,
+                        )
+                    ):
+                        q_guard = delete_guard(queue_path) if callable(delete_guard) else nullcontext(None)
+                        with q_guard as q_refusal:
+                            if q_refusal is None:
+                                try:
+                                    evolve_loop.mark_backup_pruned(home, path.name)
+                                except Exception as exc:
+                                    errors.append(f"backup history update failed: {path}: {exc}")
             elif item.kind == "evolve_queue":
                 home = path.parent.parent
                 if home not in evolve_homes:
                     raise OSError("refused path outside configured homes")
-                if not _apply_evolve_queue_item(
-                    home, item, policy=policy or PrunePolicy(), errors=errors,
+                if (
+                    not (policy is not None and policy.include_research_artifacts)
+                    and _overlaps_protected_research(path, protected_dest_paths, protected_dest_inodes)
                 ):
-                    continue
+                    raise OSError("refused modifying evolve_queue overlapping promoted research destination")
+                guard_cm = delete_guard(path) if callable(delete_guard) else nullcontext(None)
+                with guard_cm as refusal:
+                    if refusal is not None:
+                        raise OSError(f"refused modifying evolve_queue overlapping promoted research destination ({refusal})")
+                    if not _apply_evolve_queue_item(
+                        home, item, policy=policy or PrunePolicy(), errors=errors,
+                    ):
+                        continue
             elif path.is_symlink():
                 errors.append(f"skip symlink: {path}")
                 continue
@@ -2941,15 +4032,43 @@ def _apply_run_items(
                 if _has_live_pid_lock(path):
                     errors.append(f"skip active ui-verify: {path}")
                     continue
-                _delete_tree(path)
-                if path.exists():
-                    raise OSError("directory still exists")
+                if (
+                    not (policy is not None and policy.include_research_artifacts)
+                    and _overlaps_protected_research(path, protected_dest_paths, protected_dest_inodes)
+                ):
+                    raise OSError("refused deleting directory containing promoted research destination")
+                guard_cm = delete_guard(path) if callable(delete_guard) else nullcontext(None)
+                with guard_cm as refusal:
+                    if refusal is not None:
+                        raise OSError(f"refused deleting directory containing promoted research destination ({refusal})")
+                    _delete_tree(path)
+                    if path.exists():
+                        raise OSError("directory still exists")
             elif item.kind == "media":
                 if path.suffix.lower() not in MEDIA_SUFFIXES or path.name.lower() in PROTECTED_JSON_NAMES:
                     raise OSError("refused non-media path")
                 if not path.is_file():
                     raise OSError("media file missing")
-                path.unlink()
+                if (
+                    not (policy is not None and policy.include_research_artifacts)
+                    and _overlaps_protected_research(path, protected_dest_paths, protected_dest_inodes)
+                ):
+                    raise OSError("refused deleting live promoted research destination")
+                guard_cm = delete_guard(path) if callable(delete_guard) else nullcontext(None)
+                with guard_cm as refusal:
+                    if refusal is not None:
+                        raise OSError(f"refused deleting live promoted research destination ({refusal})")
+                    if research_digests and item.path in research_digests:
+                        expected_sha = research_digests[item.path]
+                        dests = (research_destinations or {}).get(item.path) or []
+                        _verify_and_unlink_research_media(
+                            path,
+                            expected_sha,
+                            dests,
+                            require_dest=not (policy is not None and policy.include_research_artifacts),
+                        )
+                    else:
+                        path.unlink()
                 note_dir = _note_dir(path)
                 notes.setdefault(note_dir, []).append(path.name)
             elif item.kind in ("rule_evidence", "rule_evidence_scratch"):
@@ -2961,14 +4080,23 @@ def _apply_run_items(
                     cur = cur.parent
                 if cur.name != "rule-evidence" or cur.is_symlink():
                     raise OSError("refused path outside rule-evidence")
-                if not path.exists():
-                    continue
-                if path.is_file():
-                    path.unlink()
-                else:
-                    _delete_ephemeral_tree(path)
-                if path.exists():
-                    raise OSError("directory still exists")
+                if (
+                    not (policy is not None and policy.include_research_artifacts)
+                    and _overlaps_protected_research(path, protected_dest_paths, protected_dest_inodes)
+                ):
+                    raise OSError("refused deleting rule evidence containing promoted research destination")
+                guard_cm = delete_guard(path) if callable(delete_guard) else nullcontext(None)
+                with guard_cm as refusal:
+                    if refusal is not None:
+                        raise OSError(f"refused deleting rule evidence containing promoted research destination ({refusal})")
+                    if not path.exists():
+                        continue
+                    if path.is_file():
+                        path.unlink()
+                    else:
+                        _delete_ephemeral_tree(path)
+                    if path.exists():
+                        raise OSError("directory still exists")
             else:
                 continue
         except OSError as exc:
@@ -2977,10 +4105,22 @@ def _apply_run_items(
         deleted += 1
         reclaimed += max(0, int(item.size_bytes))
     for directory, names in notes.items():
-        try:
-            _write_pruned_note(directory, names)
-        except OSError as exc:
-            errors.append(f"pruned.json update failed: {directory}: {exc}")
+        pruned_note_path = directory / "pruned.json"
+        if (
+            not (policy is not None and policy.include_research_artifacts)
+            and _overlaps_protected_research(
+                pruned_note_path, protected_dest_paths, protected_dest_inodes,
+            )
+        ):
+            continue
+        p_guard = delete_guard(pruned_note_path) if callable(delete_guard) else nullcontext(None)
+        with p_guard as p_refusal:
+            if p_refusal is not None:
+                continue
+            try:
+                _write_pruned_note(directory, names)
+            except OSError as exc:
+                errors.append(f"pruned.json update failed: {directory}: {exc}")
     return deleted, reclaimed, errors
 
 
@@ -3238,8 +4378,8 @@ def _gc_path(value: str) -> str:
     ledger stored ``/var``. Resolving a non-symlink path lets ``plan_run_git_gc``
     match that registration. A symlink leaf stays unresolved so it remains unsafe.
     """
-    text = str(value or "").strip()
-    if not text:
+    text = str(value or "")
+    if not text.strip():
         return ""
     path = Path(text).expanduser()
     if path.is_symlink():
@@ -3282,9 +4422,9 @@ def _repo_git_snapshot(repo_path: str) -> tuple[set[str], set[str]] | None:
     main_roots = {repo_path, _gc_path(repo_path)}
     for line in (wt_res.stdout or "").splitlines():
         if line.startswith("worktree "):
-            raw = line[len("worktree "):].strip()
-            norm = _gc_path(raw) if raw else ""
-            if raw and raw not in main_roots and norm not in main_roots:
+            raw = line[len("worktree "):]
+            norm = _gc_path(raw) if raw.strip() else ""
+            if raw.strip() and raw not in main_roots and norm not in main_roots:
                 registered.add(raw)
                 registered.add(norm)
         elif line.startswith("branch refs/heads/"):
@@ -3387,6 +4527,7 @@ def _discover_untracked_tmp_worktrees(
     scan_dirs = _default_tmp_dirs() if tmp_dirs is None else _dedupe_dirs(list(tmp_dirs))
     protected_paths = [Path(p) for p in protected if str(p).strip()]
     protected_exact, protected_ancestors = _build_protected_index(protected_paths)
+    protected_exact_inodes, protected_ancestor_inodes = _collect_protected_inodes(protected_paths)
     by_repo: dict[str, list[tuple[str, str]]] = {}
     seen_children: set[Path] = set()
     seen_wt: set[str] = set(known_worktree_paths)
@@ -3408,7 +4549,13 @@ def _discover_untracked_tmp_worktrees(
             if ident in seen_children:
                 continue
             seen_children.add(ident)
-            if _overlaps_indexed(child, protected_exact, protected_ancestors):
+            if _overlaps_indexed(
+                child,
+                protected_exact,
+                protected_ancestors,
+                exact_inodes=protected_exact_inodes,
+                ancestor_inodes=protected_ancestor_inodes,
+            ):
                 continue
             candidates = [child]
             nested = child / "worktree"
@@ -3418,7 +4565,13 @@ def _discover_untracked_tmp_worktrees(
                 gc_wt = _gc_path(str(wt_path))
                 if gc_wt in seen_wt:
                     continue
-                if _overlaps_indexed(wt_path, protected_exact, protected_ancestors):
+                if _overlaps_indexed(
+                    wt_path,
+                    protected_exact,
+                    protected_ancestors,
+                    exact_inodes=protected_exact_inodes,
+                    ancestor_inodes=protected_ancestor_inodes,
+                ):
                     continue
                 repo = _parse_linked_worktree_repo(wt_path)
                 if repo is None:
@@ -3444,6 +4597,8 @@ def _plan_inactive_git_gc(
     tmp_dirs: list[Path] | None = None,
     tmp_max_age_hours: float = 24.0,
     now: float | None = None,
+    protected_dest_paths: set[Path] | None = None,
+    protected_dest_inodes: set[tuple[int, int]] | None = None,
 ) -> tuple[list[PruneItem], list[Any], list[str]]:
     """Plan safe git worktree removal for inactive, dead-coordinator, and untracked tmp worktrees.
 
@@ -3465,13 +4620,13 @@ def _plan_inactive_git_gc(
     active_paths = {_gc_path(path) for path in protected if str(path).strip()}
     known_worktree_paths: set[str] = set(active_paths)
     repo_snapshots: dict[str, tuple[set[str], set[str]] | None] = {}
-    candidates: list[tuple[str, str, list[dict[str, Any]], str, str, list[tuple[str, str]] | None]] = []
+    candidates: list[tuple[dict[str, Any] | None, str, list[dict[str, Any]], str, str, list[tuple[str, str]] | None]] = []
     for run in runs:
         run_id = str(run.get("run_id") or "").strip()
         if not run_id or run_id in active_ids:
             continue
-        repo = str(run.get("repo_path") or "").strip()
-        if not repo:
+        repo = str(run.get("repo_path") or "")
+        if not repo.strip():
             continue
         gc_repo = _gc_path(repo)
         if gc_repo not in repo_snapshots:
@@ -3515,7 +4670,7 @@ def _plan_inactive_git_gc(
         if not has_candidate:
             continue
         candidates.append((
-            run_id, gc_repo, attempts, _run_target_branch(run), str(run.get("base_sha") or ""), extra or None,
+            run, gc_repo, attempts, _run_target_branch(run), str(run.get("base_sha") or ""), extra or None,
         ))
 
     untracked_by_repo = _discover_untracked_tmp_worktrees(
@@ -3534,13 +4689,14 @@ def _plan_inactive_git_gc(
             seen_repo.add(gc_repo)
             repos.append(gc_repo)
         candidates.append((
-            "", gc_repo, [], _repo_head_branch(gc_repo), "", untracked_entries,
+            None, gc_repo, [], _repo_head_branch(gc_repo), "", untracked_entries,
         ))
 
     def _plan_one(
-        entry: tuple[str, str, list[dict[str, Any]], str, str, list[tuple[str, str]] | None],
+        entry: tuple[dict[str, Any] | None, str, list[dict[str, Any]], str, str, list[tuple[str, str]] | None],
     ) -> tuple[str, list[Any]]:
-        run_id, gc_repo, attempts, target_branch, base_sha, extra = entry
+        run, gc_repo, attempts, target_branch, base_sha, extra = entry
+        run_id = str(run["run_id"]).strip() if run else ""
         try:
             return run_id, worktree_gc.plan_run_git_gc(
                 gc_repo,
@@ -3551,6 +4707,7 @@ def _plan_inactive_git_gc(
                 discard_unmerged=False,
                 active_paths=active_paths,
                 extra_worktrees=extra,
+                run=run,
             )
         except OSError:
             return run_id, []
@@ -3566,6 +4723,10 @@ def _plan_inactive_git_gc(
         for plan in run_plans:
             if plan.action not in ("remove", "prune_stale"):
                 continue
+            if (protected_dest_paths or protected_dest_inodes) and _overlaps_protected_research(
+                Path(plan.worktree_path), protected_dest_paths, protected_dest_inodes,
+            ):
+                continue
             items.append(PruneItem(
                 kind="git_worktree",
                 path=str(plan.worktree_path),
@@ -3578,13 +4739,64 @@ def _plan_inactive_git_gc(
     return items, plans, repos
 
 
-def _apply_git_gc(plans: list[Any], repos: list[str], errors: list[str]) -> int:
-    """Remove planned worktrees, delete merged branches, and prune stale registrations."""
-    from . import worktree_gc
+def _apply_git_gc(
+    plans: list[Any],
+    repos: list[str],
+    errors: list[str],
+    *,
+    opened: Any = None,
+    include_research_artifacts: bool = False,
+    db_paths: Sequence[Path] = (),
+) -> int:
+    """Remove planned worktrees, delete merged branches, and prune stale registrations.
+
+    Re-reads live promoted research destinations from the ledger under ``ledger_io_lock(LOCK_EX)``
+    immediately before and across each ``git worktree remove`` so no concurrent promotion can
+    commit between the final check and worktree removal.
+    """
+    from . import ledger as ledger_mod, worktree_gc
 
     removed: set[str] = set()
     if plans:
-        report = worktree_gc.apply_run_git_gc(plans)
+        extra_active_fn = None
+        remove_guard = None
+        if not include_research_artifacts and opened is not None:
+            def _live_protected_research_paths() -> tuple[str, ...] | None:
+                if isinstance(opened, _LedgerView):
+                    reload_errs, blocked = opened.reload_from_disk(if_changed=True)
+                    errors.extend(reload_errs)
+                    if blocked:
+                        return None
+                try:
+                    live_paths, _live_inodes = _collect_protected_research_destinations(
+                        opened, {}, raise_on_error=True,
+                    )
+                except OSError as exc:
+                    errors.append(f"live research protection check failed: {exc}")
+                    return None
+                return tuple(str(p) for p in live_paths)
+
+            @contextmanager
+            def _guarded_worktree_remove(_wt_path: Path) -> Iterator[tuple[str, ...] | None]:
+                try:
+                    lock_cm = ledger_mod.ledger_io_lock(db_paths, exclusive=True)
+                    lock_cm.__enter__()
+                except OSError as exc:
+                    errors.append(f"ledger lock failed before worktree removal: {exc}")
+                    yield None
+                    return
+                try:
+                    yield _live_protected_research_paths()
+                finally:
+                    lock_cm.__exit__(None, None, None)
+
+            extra_active_fn = _live_protected_research_paths
+            remove_guard = _guarded_worktree_remove
+        report = worktree_gc.apply_run_git_gc(
+            plans,
+            extra_active_paths_fn=extra_active_fn,
+            remove_guard=remove_guard,
+        )
         errors.extend(str(item) for item in report.errors)
         removed.update(str(path) for path in report.removed_worktrees)
         removed.update(str(path) for path in report.pruned_registrations)
@@ -3707,6 +4919,8 @@ def _collect(
     active_set = set(active_ids)
     items: list[PruneItem] = []
     media: list[_Media] = []
+    unpromoted_research: list[dict[str, Any]] = []
+    research_targets_by_run: dict[str, _ShaDestinations] = {}
     for runs_dir in runs_dirs:
         if runs_dir.is_symlink():
             errors.append(f"skip symlink: {runs_dir}")
@@ -3721,6 +4935,9 @@ def _collect(
                     active_set.add(run_id)
                     active_ids.append(run_id)
             if run_id in active_set:
+                active_targets, _, _ = _research_run_state(opened, run_id)
+                if active_targets:
+                    research_targets_by_run[run_id] = active_targets
                 continue
             if policy.include_scratch:
                 if scratch.is_symlink():
@@ -3742,26 +4959,68 @@ def _collect(
                             ))
                         except OSError as exc:
                             errors.append(f"stat failed: {scratch}: {exc}")
+            promoted_targets_map, manifests, unpromoted_count = _research_run_state(opened, run_id)
+            research_targets_by_run[run_id] = promoted_targets_map
+            if unpromoted_count:
+                unpromoted_research.append({
+                    "run_id": run_id,
+                    "count": unpromoted_count,
+                    "hint": f"hflow research promote --from-run {run_id} --topic <slug>",
+                })
             if policy.include_media:
                 media.extend(_scan_media(
                     run_dir, run_id, keep_verdicts=policy.keep_verdicts, errors=errors,
+                    promoted_sha256s=set(promoted_targets_map.keys()),
+                    promoted_targets=promoted_targets_map,
+                    manifests=manifests,
+                    include_research_artifacts=policy.include_research_artifacts,
                 ))
+    if policy.include_research_artifacts:
+        protected_dest_paths: set[Path] = set()
+        protected_dest_inodes: set[tuple[int, int]] = set()
+    else:
+        protected_dest_paths, protected_dest_inodes = _collect_protected_research_destinations(
+            opened, research_targets_by_run,
+        )
+    if protected_dest_paths or protected_dest_inodes:
+        items = [
+            it for it in items
+            if it.kind != "ui_scratch"
+            or not _overlaps_protected_research(Path(it.path), protected_dest_paths, protected_dest_inodes)
+        ]
     if policy.include_media:
+        if protected_dest_paths or protected_dest_inodes:
+            media = [
+                m_item for m_item in media
+                if not _overlaps_protected_research(m_item.path, protected_dest_paths, protected_dest_inodes)
+            ]
         items.extend(_select_media(media, policy, now))
 
     if policy.include_rule_evidence:
         evidence_roots = _dedupe_dirs([db_path.parent / "rule-evidence" for db_path in db_paths])
-        items.extend(_scan_rule_evidence(
+        ev_items = _scan_rule_evidence(
             evidence_roots,
             active_set=active_set,
             policy=policy,
             now=now,
             errors=errors,
-        ))
+        )
+        if protected_dest_paths or protected_dest_inodes:
+            ev_items = [
+                it for it in ev_items
+                if not _overlaps_protected_research(Path(it.path), protected_dest_paths, protected_dest_inodes)
+            ]
+        items.extend(ev_items)
 
     evolve_homes = tuple(dict.fromkeys(db.parent for db in db_paths)) if policy.include_evolve else ()
     for home in evolve_homes:
-        items.extend(_scan_evolve(home, policy=policy, now=now, errors=errors))
+        evolve_items = _scan_evolve(home, policy=policy, now=now, errors=errors)
+        if protected_dest_paths or protected_dest_inodes:
+            evolve_items = [
+                it for it in evolve_items
+                if not _overlaps_protected_research(Path(it.path), protected_dest_paths, protected_dest_inodes)
+            ]
+        items.extend(evolve_items)
 
     protected: set[str] = set()
     for db_path in db_paths:
@@ -3778,6 +5037,21 @@ def _collect(
     for work in worktrees:
         if _protected_path(work):
             protected.add(str(work))
+    for prot_research in protected_dest_paths:
+        if _protected_path(prot_research):
+            protected.add(str(prot_research))
+
+    lock_db_paths: list[Path] = list(db_paths)
+    injected_db = getattr(ledger, "db_path", None)
+    if injected_db is not None:
+        injected_p = Path(injected_db)
+        if injected_p not in lock_db_paths:
+            lock_db_paths.append(injected_p)
+    live_delete_guard = (
+        _make_research_delete_guard(lock_db_paths, opened, errors)
+        if (apply and not policy.include_research_artifacts and opened is not None)
+        else None
+    )
 
     git_plans: list[Any] = []
     git_repos: list[str] = []
@@ -3787,6 +5061,7 @@ def _collect(
             max_age_hours=policy.tmp_max_age_hours,
             dry_run=not apply,
             active_paths=protected,
+            delete_guard=live_delete_guard,
         )
         errors.extend(str(item) for item in tmp_result.get("errors") or [])
         for raw in tmp_result.get("items") or []:
@@ -3807,6 +5082,8 @@ def _collect(
             tmp_dirs=policy.tmp_dirs,
             tmp_max_age_hours=policy.tmp_max_age_hours,
             now=now,
+            protected_dest_paths=protected_dest_paths,
+            protected_dest_inodes=protected_dest_inodes,
         )
         items.extend(git_items)
 
@@ -3877,6 +5154,18 @@ def _collect(
     if apply:
         deleted, reclaimed, apply_errors = _apply_run_items(
             items, evolve_homes=evolve_homes, policy=policy,
+            research_digests={
+                str(item.path): item.research_sha256 for item in media
+                if item.research_kind in _research_kinds()
+            },
+            research_destinations={
+                str(item.path): list(research_targets_by_run.get(item.run_id, {}).get(item.research_sha256, ()))
+                for item in media
+                if item.research_kind in _research_kinds()
+            },
+            protected_dest_paths=protected_dest_paths,
+            protected_dest_inodes=protected_dest_inodes,
+            delete_guard=live_delete_guard,
         )
         errors.extend(apply_errors)
         tmp_items = [item for item in items if item.kind == "tmp"]
@@ -3926,7 +5215,14 @@ def _collect(
             plan for plan in git_plans
             if not (getattr(plan, "run_id", "") and getattr(plan, "run_id", "") in failed_terminal_runs)
         ]
-        deleted += _apply_git_gc(safe_git_plans, git_repos, errors)
+        deleted += _apply_git_gc(
+            safe_git_plans,
+            git_repos,
+            errors,
+            opened=opened,
+            include_research_artifacts=bool(policy.include_research_artifacts),
+            db_paths=lock_db_paths,
+        )
         finished_items = [item for item in items if item.kind == "finished_terminal"]
         if finished_items:
             remover = rm_terminal_fn or _default_rm_terminal
@@ -4004,6 +5300,7 @@ def _collect(
         stale_deliveries=stale_deliveries,
         reaped_delivery_ids=reaped_delivery_ids,
         reconciled_runs=reconciled_runs,
+        unpromoted_research=unpromoted_research,
     )
 
 
@@ -4116,6 +5413,11 @@ def format_prune_report(report: PruneReport) -> str:
             lines.append("reaped deliveries: " + ", ".join(report.reaped_delivery_ids))
     if report.skipped_active_runs:
         lines.append("skipped active runs: " + ", ".join(report.skipped_active_runs))
+    for advisory in report.unpromoted_research:
+        lines.append(
+            f"unpromoted_research: {advisory.get('run_id', '')} ({advisory.get('count', 0)}); "
+            f"hint: {advisory.get('hint', '')}"
+        )
     if report.reconciled_runs:
         lines.append("reconciled dead runs: " + ", ".join(report.reconciled_runs))
     if report.errors:

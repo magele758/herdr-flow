@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import redirect_stdout
+from dataclasses import fields
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -12,16 +16,20 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from hflow import cli, delivery, repo_rules
+from hflow import cli, delivery, qa_closeout, repo_rules, research
 from hflow.contracts import (
     AuditVerdict,
+    CloseoutPolicy,
     CloseoutResult,
     DeliveryPolicy,
     DeliveryResult,
     DeliveryVerdict,
     EventEmitter,
     ExecutionSpec,
+    EXIT_FAILED,
+    EXIT_OK,
     QaPolicy,
+    ResearchPolicy,
     UiVerifyGateResult,
     UiVerifyPolicy,
     VerifyResult,
@@ -924,7 +932,270 @@ class FormattingAndInboxTests(unittest.TestCase):
         self.assertIn("validation_error", err_res["error"])
 
 
+class ResearchDeliveryTests(unittest.TestCase):
+    research_dir = "notes/research"
+    index_path = f"{research_dir}/INDEX.md"
+    topic_id = "2027-01-01-routing-notes"
+    topic_title = "Routing notes"
+    topic_path = f"{research_dir}/{topic_id}/SUMMARY.md"
+    index_prose = "# Research\n\nMaintainer introduction.\n"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        env = {key: value for key, value in os.environ.items() if not key.startswith(("HFLOW_", "HC_", "GIT_"))}
+        env.update(HFLOW_HOME=str(root / "home"), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        env_patch = mock.patch.dict(os.environ, env, clear=True)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        self.repo = root / "repo"
+        _init_git_repo(self.repo)
+        _git(self.repo, "config", "core.hooksPath", os.devnull)
+        self.policy = ResearchPolicy.from_dict({"rootDir": self.research_dir, "autoIndexOnCloseout": True})
+        index = self.repo / self.index_path
+        index.parent.mkdir(parents=True)
+        index.write_text(self.index_prose, encoding="utf-8")
+        research.sync_index(self.repo, spec_policy=self.policy)
+        self.base_index = index.read_text(encoding="utf-8")
+        _git(self.repo, "add", "--", self.index_path)
+        _git(self.repo, "commit", "-m", "Add research index")
+        self.base_sha = _git(self.repo, "rev-parse", "HEAD")
+        self.work = root / "worker"
+        self.branch = "hf-research"
+        _git(self.repo, "worktree", "add", "-b", self.branch, str(self.work), "main")
+
+    def _spec(self, delivery_target: str = "local_commit") -> ExecutionSpec:
+        return _make_spec(
+            self.repo, paths=[self.topic_path], target_branch="main", research=self.policy,
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=False),
+            delivery=DeliveryPolicy.from_dict({
+                "autonomy": "judge", "target": delivery_target, "notify_inbox": False,
+            }),
+        )
+
+    def _write_topic(self) -> None:
+        path = self.work / self.topic_path
+        path.parent.mkdir(parents=True)
+        frontmatter = research.render_frontmatter({
+            "topic_id": self.topic_id,
+            "title": self.topic_title,
+            "date": "2027-01-01",
+            "status": "active",
+            "summary": "Record the routing decision.",
+        })
+        path.write_text(frontmatter + "\n# Routing notes\n", encoding="utf-8")
+
+    def _write_dirty_index_and_topic(self) -> tuple[str, str]:
+        index = self.work / self.index_path
+        staged = self.base_index + "\nStaged maintainer edit.\n"
+        working = staged + "\nUnstaged maintainer edit.\n"
+        index.write_text(staged, encoding="utf-8")
+        _git(self.work, "add", "--", self.index_path)
+        index.write_text(working, encoding="utf-8")
+        self._write_topic()
+        return staged, working
+
+    def _assert_index_untouched(self, staged: str, working: str) -> None:
+        self.assertEqual(_git(self.work, "show", f"HEAD:{self.index_path}"), self.base_index.rstrip())
+        self.assertEqual(_git(self.work, "show", f":{self.index_path}"), staged.rstrip())
+        self.assertEqual((self.work / self.index_path).read_text(encoding="utf-8"), working)
+
+    def _closeout(self) -> CloseoutResult:
+        spec = self._spec()
+        return qa_closeout.run_closeout(
+            spec, repo_path=str(self.repo), work_dir=str(self.work), work_branch=self.branch,
+            allowed_paths=spec.paths,
+        )
+
+    def _deliver(self, *, target: str = "local_commit", isolation: str = "clean") -> DeliveryResult:
+        return delivery.deliver_run(
+            self._spec(target), repo_path=str(self.repo), work_dir=str(self.work), work_branch=self.branch,
+            available_runners=["claude"], invoke_judge_fn=lambda *_: _ship_json(dirty_tree_isolation=isolation),
+        )
+
+    def test_scoped_closeout_rejects_preexisting_dirty_index(self) -> None:
+        staged, working = self._write_dirty_index_and_topic()
+        status = _git(self.work, "status", "--porcelain=v1", "-z")
+
+        result = self._closeout()
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.status, "failed")
+        self.assertIn(f"Uncommitted changes outside allowed_paths: {self.index_path!r}", result.summary)
+        self.assertIsNone(result.commit_sha)
+        self.assertEqual(_git(self.repo, "rev-parse", "main", self.branch).splitlines(), [self.base_sha] * 2)
+        self.assertEqual(_git(self.work, "status", "--porcelain=v1", "-z"), status)
+        self._assert_index_untouched(staged, working)
+
+    def test_selective_delivery_closeout_rejects_preexisting_dirty_index(self) -> None:
+        staged, working = self._write_dirty_index_and_topic()
+        status = _git(self.work, "status", "--porcelain=v1", "-z")
+
+        for target in ("local_merge", "push_branch"):
+            with self.subTest(target=target):
+                result = self._deliver(target=target, isolation="safe_selective")
+
+                self.assertFalse(result.ok)
+                self.assertEqual(result.status, "failed")
+                self.assertEqual(result.target, target)
+                self.assertIn(f"Uncommitted changes outside allowed_paths: {self.index_path!r}", result.summary)
+                self.assertEqual(result.verdict["dirty_tree_isolation"], "safe_selective")
+                self.assertEqual(result.closeout["status"], "failed")
+                self.assertEqual(_git(self.repo, "rev-parse", "main", self.branch).splitlines(), [self.base_sha] * 2)
+                self.assertEqual(_git(self.work, "status", "--porcelain=v1", "-z"), status)
+                self._assert_index_untouched(staged, working)
+
+    def test_selective_delivery_commit_leaves_preexisting_dirty_index_untouched(self) -> None:
+        staged, working = self._write_dirty_index_and_topic()
+
+        result = self._deliver(isolation="safe_selective")
+
+        self.assertTrue(result.ok, result.summary)
+        self.assertEqual(result.status, "delivered")
+        self.assertEqual(result.verdict["dirty_tree_isolation"], "safe_selective")
+        self.assertEqual(_git(self.work, "diff", "--name-only", self.base_sha, result.commit_sha), self.topic_path)
+        self.assertEqual(_git(self.work, "status", "--porcelain=v1"), f"MM {self.index_path}")
+        self._assert_index_untouched(staged, working)
+
+    def _assert_auto_index_after_committed_topic(
+        self, advance: Callable[[], CloseoutResult | DeliveryResult], final_status: str,
+    ) -> str:
+        self._write_topic()
+        _git(self.work, "add", "--", self.topic_path)
+        _git(self.work, "commit", "-m", "Add routing research")
+        topic_sha = _git(self.work, "rev-parse", "HEAD")
+        self.assertEqual(_git(self.work, "diff", "--name-only", self.base_sha, topic_sha), self.topic_path)
+        self.assertEqual(_git(self.work, "status", "--porcelain=v1"), "")
+        self.assertEqual(_git(self.repo, "rev-parse", "main"), self.base_sha)
+        self.assertEqual((self.work / self.index_path).read_text(encoding="utf-8"), self.base_index)
+
+        result = advance()
+
+        self.assertTrue(result.ok, result.summary)
+        self.assertEqual(result.status, final_status)
+        commit_sha = result.commit_sha or ""
+        self.assertTrue(commit_sha)
+        self.assertEqual(_git(self.work, "diff", "--name-only", topic_sha, commit_sha), self.index_path)
+        index = _git(self.work, "show", f"{commit_sha}:{self.index_path}")
+        self.assertTrue(index.startswith(self.index_prose))
+        self.assertIn(self.topic_title, index)
+        self.assertIn(f"{self.topic_id}/SUMMARY.md", index)
+        self.assertEqual(_git(self.work, "status", "--porcelain=v1"), "")
+        return commit_sha
+
+    def test_committed_research_triggers_auto_index_in_clean_closeout(self) -> None:
+        commit_sha = self._assert_auto_index_after_committed_topic(self._closeout, "merged")
+        self.assertEqual(_git(self.repo, "rev-parse", "main"), commit_sha)
+
+    def test_committed_research_triggers_auto_index_in_clean_delivery(self) -> None:
+        commit_sha = self._assert_auto_index_after_committed_topic(self._deliver, "delivered")
+        self.assertEqual(_git(self.work, "rev-parse", "HEAD"), commit_sha)
+
+
 class DeliveryEngineTests(unittest.TestCase):
+    def test_delivery_result_serializes_notes_and_cmd_deliver_prints_them(self) -> None:
+        self.assertIn("notes", {entry.name for entry in fields(DeliveryResult)})
+        empty = DeliveryResult(delivery_id="dlv-empty")
+        self.assertEqual(empty.notes, [])
+        self.assertNotIn("notes", empty.to_dict())
+        notes = ["Research index: review the topic metadata", "Unpromoted research artifact: finding.md"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = cli.build_parser().parse_args(["deliver", "--repo", tmp, "--plan", "--no-inbox"])
+            for status, exit_code in (("plan_ready", EXIT_OK), ("failed", EXIT_FAILED)):
+                with self.subTest(status=status):
+                    result = DeliveryResult(delivery_id="dlv-notes", ok=exit_code == EXIT_OK, status=status, notes=notes)
+                    self.assertEqual(result.to_dict()["notes"], notes)
+                    output = StringIO()
+                    with (
+                        mock.patch.object(cli, "Ledger"),
+                        mock.patch.object(cli, "_closeout_ui_gate", return_value=UiVerifyGateResult(state="off")),
+                        mock.patch.object(delivery, "deliver_run", return_value=result),
+                        redirect_stdout(output),
+                    ):
+                        self.assertEqual(cli.cmd_deliver(args), exit_code)
+                    self.assertEqual(output.getvalue().splitlines()[-len(notes):], [f"  note: {note}" for note in notes])
+
+    def test_scoped_delivery_index_excludes_gitignored_and_excluded_dirty_research(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_git_repo(repo)
+            (repo / ".gitignore").write_text("/docs/research/2027-01-01-ignored/\n", encoding="utf-8")
+            subprocess.run(["git", "add", ".gitignore"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "Add gitignore"], cwd=repo, check=True)
+            base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            allowed_doc = repo / "docs/research/2027-01-01-allowed/SUMMARY.md"
+            allowed_doc.parent.mkdir(parents=True, exist_ok=True)
+            allowed_doc.write_text(
+                "---\ntopic_id: 2027-01-01-allowed\ntitle: Allowed Study\ndate: 2027-01-01\nstatus: active\n---\n# Allowed Study\n",
+                encoding="utf-8",
+            )
+            ignored_doc = repo / "docs/research/2027-01-01-ignored/SUMMARY.md"
+            ignored_doc.parent.mkdir(parents=True, exist_ok=True)
+            ignored_doc.write_text(
+                "---\ntopic_id: 2027-01-01-ignored\ntitle: Secret Ignored Study\ndate: 2027-01-01\nstatus: active\n---\n# Secret Ignored\n",
+                encoding="utf-8",
+            )
+
+            ledger = Ledger(db_path=Path(tmp) / "ledger.db")
+            spec = _make_spec(repo, paths=["docs/research/2027-01-01-allowed/**"])
+            ledger.create_run(spec, run_id="run-scoped-dlv", base_sha=base_sha, target_ref="main")
+            engine = delivery.DeliveryEngine(ledger=ledger)
+            result = DeliveryResult(delivery_id="dlv-scoped", run_id="run-scoped-dlv", branch="main", target_branch="main")
+
+            # (a) Excluded dirty research skips auto-index cleanly
+            excluded_doc = repo / "docs/research/2027-01-01-excluded/SUMMARY.md"
+            excluded_doc.parent.mkdir(parents=True, exist_ok=True)
+            excluded_doc.write_text("# Excluded Dirty Secret\n", encoding="utf-8")
+            ok, err = engine._commit_worktree(spec, str(repo), result, selective=True)
+            self.assertTrue(ok, err)
+            self.assertFalse((repo / "docs/research/INDEX.md").exists())
+            self.assertTrue(any("excluded uncommitted changes" in n for n in result.notes))
+
+            # (b) Removing excluded dirty file lets committed target-tip research sync INDEX.md while excluding Git-ignored topic
+            import shutil
+            shutil.rmtree(excluded_doc.parent)
+            result2 = DeliveryResult(delivery_id="dlv-tip", run_id="run-scoped-dlv", branch="main", target_branch="main")
+            ok2, err2 = engine._commit_worktree(spec, str(repo), result2, selective=True)
+            self.assertTrue(ok2, err2)
+            index_text = (repo / "docs/research/INDEX.md").read_text(encoding="utf-8")
+            self.assertIn("Allowed Study", index_text)
+            self.assertNotIn("Secret Ignored Study", index_text)
+
+            # (c) Component-scoped glob does NOT allow * to cross directory boundaries
+            self.assertTrue(delivery._path_in_allowed("docs/research/topic/SUMMARY.md", ["docs/research/*/SUMMARY.md"]))
+            self.assertFalse(delivery._path_in_allowed("docs/research/topic/sub/SUMMARY.md", ["docs/research/*/SUMMARY.md"]))
+
+            # (d) Feature branch pointing at target tip still falls back to run.base_sha for committed research auto-index
+            subprocess.run(["git", "checkout", "-qb", "hf-deliver-tip"], cwd=repo, check=True)
+            (repo / "docs/research/INDEX.md").unlink()
+            subprocess.run(["git", "add", "-A", "docs/research/INDEX.md"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "Remove index before PR"], cwd=repo, check=True)
+            subprocess.run(["git", "branch", "-f", "main", "HEAD"], cwd=repo, check=True)
+            result3 = DeliveryResult(delivery_id="dlv-pr-tip", run_id="run-scoped-dlv", branch="hf-deliver-tip", target_branch="main")
+            ok3, err3 = engine._commit_worktree(spec, str(repo), result3, selective=True)
+            self.assertTrue(ok3, err3)
+            self.assertTrue((repo / "docs/research/INDEX.md").is_file())
+            self.assertIn("Allowed Study", (repo / "docs/research/INDEX.md").read_text(encoding="utf-8"))
+
+            # (e) Plan-only delivery passes ledger & base_sha to run_closeout so unpromoted artifacts appear in plan
+            from hflow.memory import SharedMemory
+            art_src = ledger.run_dir("run-scoped-dlv") / "plan-finding.md"
+            art_src.parent.mkdir(parents=True, exist_ok=True)
+            art_src.write_text("# Unpromoted finding\n", encoding="utf-8")
+            manifest = SharedMemory(ledger).publish_artifact(
+                "run-scoped-dlv", spec.task_id, "att-plan", base_sha=base_sha, subject_sha=base_sha,
+                files=[("report", art_src)],
+            )
+            plan_res = engine.deliver(
+                spec, repo_path=str(repo), work_dir=str(repo), work_branch="hf-deliver-tip",
+                target_branch="main", run_id="run-scoped-dlv", plan_only=True,
+            )
+            self.assertTrue(plan_res.ok)
+            self.assertTrue(any(manifest.entries[0].uri in n for n in plan_res.notes))
+
     def test_judge_timeout_uses_config_env_rule_pack_and_explicit_spec_precedence(self) -> None:
         cases = (
             ("default", None, "", None, None, 300),
@@ -4488,6 +4759,77 @@ class DeliveryQaVerdictReuseTests(unittest.TestCase):
                     delivery._gate_strictly_passed(gate_name, payload),
                     f"Expected _gate_strictly_passed({gate_name!r}, {payload!r}) to be False",
                 )
+
+    def test_posix_backslash_hflow_filename_not_ignored_and_cr_lf_preserved(self) -> None:
+        # P0 #4: POSIX filename '.hflow\\notes.txt' must not be excluded as '.hflow/' in
+        # porcelain parsing, Release Judge diff context, or QA-verdict reuse checks.
+        bs_name = ".hflow\\notes.txt"
+        self.assertEqual(
+            delivery._parse_porcelain_v1(f"?? {bs_name}\0"),
+            {bs_name: "??"},
+        )
+        self.assertEqual(
+            delivery._parse_porcelain_v1('?? ".hflow\\\\notes.txt"\n'),
+            {bs_name: "??"},
+        )
+        self.assertEqual(delivery._parse_porcelain_v1("?? .hflow/internal.json\0"), {})
+
+        if os.sep == "/":
+            with tempfile.TemporaryDirectory() as tmp:
+                ctx = self._setup_clean_run(
+                    tmp,
+                    target="local_commit",
+                    attempts=[{"runner": "codex", "role": "worker", "model_family": "openai"}],
+                )
+                (ctx["work"] / bs_name).write_text("unreviewed backslash file\n", encoding="utf-8")
+
+                # Release Judge diff context must report the untracked POSIX backslash file.
+                _diff_stat, _excerpt, _full_diff, dirty_files = delivery._collect_diff_context(
+                    str(ctx["work"]), "main",
+                )
+                self.assertIn(bs_name, dirty_files)
+
+                # QA-verdict reuse must fail closed when '.hflow\\notes.txt' is dirty and invoke Release Judge.
+                emitter = EventEmitter()
+                judge_fn = mock.Mock(side_effect=lambda *_: _ship_json(confidence=0.95))
+                gates = {
+                    "verify": {"passed": True, "status": "pass"},
+                    "qa": {"passed": True},
+                    "ui_verify": {"state": "off", "blocked": False},
+                }
+                with mock.patch.dict(os.environ, self._isolated_env(ctx["home"])):
+                    res = delivery.deliver_run(
+                        ctx["spec"],
+                        repo_path=str(ctx["repo"]),
+                        work_dir=str(ctx["work"]),
+                        work_branch="hf-feat",
+                        target_branch="main",
+                        subject_sha=ctx["subject_sha"],
+                        gates=gates,
+                        primary_runner="codex",
+                        available_runners=["codex", "claude", "agy"],
+                        run_id=ctx["run_id"],
+                        ledger=ctx["ledger"],
+                        emitter=emitter,
+                        invoke_judge_fn=judge_fn,
+                    )
+                self.assertTrue(res.ok, res.summary)
+                self.assertEqual(judge_fn.call_count, 1)
+                judged = [ev for ev in emitter.history if ev["event"] == "delivery.judged"]
+                self.assertEqual(len(judged), 1)
+                self.assertFalse(bool(judged[0].get("reused_qa_verdict")))
+
+        # P1 #10: _call_run_cmd must preserve distinct CR and LF bytes without universal newlines.
+        import sys
+
+        proc = delivery._call_run_cmd(
+            None,
+            [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'?? a\\rb\\x00?? a\\nb\\x00')"],
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0)
+        parsed = delivery._parse_porcelain_v1(proc.stdout)
+        self.assertEqual(parsed, {"a\rb": "??", "a\nb": "??"})
 
 
 if __name__ == "__main__":

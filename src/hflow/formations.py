@@ -1889,6 +1889,77 @@ class FormationOrchestrator:
             return False
         return True
 
+    def _preserve_race_losers_enabled(self) -> bool:
+        try:
+            from . import research
+
+            resolution = research.resolve_research_root(
+                self.repo,
+                spec_policy=getattr(self.spec, "research", None),
+                strict_config=False,
+            )
+            return bool(resolution.effective_policy.get("preserve_race_losers", True))
+        except Exception:
+            return True
+
+    def _salvage_allows_worktree_removal(self, result: Any) -> bool:
+        return isinstance(result, dict) and bool(result.get("ok")) and bool(result.get("complete", True))
+
+    def _warn_incomplete_research_salvage(self, path: str, result: Any) -> None:
+        detail = ""
+        if isinstance(result, dict):
+            errors = result.get("errors") or []
+            if errors:
+                detail = f": {errors[0]}"
+        print(
+            f"[hflow] warning: research salvage incomplete for worktree {path}; keeping worktree intact{detail}",
+            file=sys.stderr,
+        )
+
+    def _salvage_losing_worktree_research(self, attempt: _Attempt | None = None, *, work_dir: str = "") -> dict[str, Any]:
+        skipped = {"ok": True, "complete": True, "salvaged": False}
+        if not self._preserve_race_losers_enabled():
+            return skipped
+        path = work_dir or (attempt.task.work_dir if attempt is not None else "")
+        if not path:
+            return skipped
+        try:
+            resolved = str(Path(path).expanduser().resolve())
+            repo = str(Path(self.repo).expanduser().resolve())
+        except OSError as exc:
+            return {"ok": False, "complete": False, "salvaged": False, "errors": [str(exc)]}
+        if resolved == repo or not Path(resolved).is_dir():
+            return skipped
+        run_id = str(self.run_id or getattr(self.spec, "run_id", "") or "").strip()
+        if not run_id or self.ledger is None:
+            return skipped
+        try:
+            from . import research
+
+            resolution = research.resolve_research_root(
+                resolved,
+                spec_policy=getattr(self.spec, "research", None),
+                strict_config=True,
+            )
+            result = research.salvage_worktree_research(
+                resolved,
+                ledger=self.ledger,
+                memory=self.memory,
+                run_id=run_id,
+                task_id=(attempt.task.task_id if attempt is not None else self.spec.task_id) or "task",
+                attempt_id=(attempt.task.attempt_id if attempt is not None else "") or "salvage",
+                research_dir=resolution.relative_dir,
+                base_sha=(attempt.task.base_sha if attempt is not None else "") or self.base_sha,
+            )
+        except Exception as exc:
+            return {"ok": False, "complete": False, "salvaged": False, "errors": [str(exc)]}
+        if not isinstance(result, dict):
+            return {"ok": False, "complete": False, "salvaged": False, "errors": ["salvage returned no result"]}
+        outcome = dict(result)
+        outcome.setdefault("ok", True)
+        outcome.setdefault("complete", True)
+        return outcome
+
     def _cleanup_attempt_worker(self, attempt: _Attempt, *, prune_empty_worktree: bool = False) -> bool:
         if self._abort_signum is not None and self._is_herdr_executor():
             # The coordinator owns the fast sweep, including handles already being closed.
@@ -1983,12 +2054,22 @@ class FormationOrchestrator:
 
         def gc() -> None:
             try:
-                plans = worktree_gc.plan_run_git_gc(
-                    self.repo, self.ledger.list_attempts(self.run_id), run_id=self.run_id,
-                    target_branch=self.spec.target_branch or "HEAD", base_sha=self.base_sha,
-                    discard_unmerged=False,
+                attempts = self.ledger.list_attempts(self.run_id)
+                raw_run = self.ledger.get_run(self.run_id)
+                run_row = dict(raw_run) if isinstance(raw_run, dict) else {}
+                run_row.update({
+                    "run_id": self.run_id,
+                    "repo_path": self.repo,
+                    "base_sha": self.base_sha,
+                    "target_ref": self.spec.target_branch or "HEAD",
+                    "spec": self.spec.to_dict(),
+                })
+                plans = worktree_gc._stop_git_plans(
+                    self.ledger, run_row, attempts, discard_unmerged=False,
                 )
-                worktree_gc.apply_run_git_gc(plans)
+                gc_errors: list[str] = []
+                remove_guard = worktree_gc._make_stop_remove_guard(self.ledger, gc_errors)
+                worktree_gc.apply_run_git_gc(plans, remove_guard=remove_guard)
             except Exception:
                 pass
 
@@ -2238,11 +2319,27 @@ class FormationOrchestrator:
                 constraints = list(dict.fromkeys([*constraints, *lessons]))
             except Exception:
                 pass  # lessons are advisory and must never block a briefing
+        design_doc = str(getattr(self.spec, "design_doc_path", None) or "").strip()
+        if design_doc and design_doc not in objective:
+            objective = f"{objective}\n\n设计文档: `{design_doc}`".strip()
+        research_context = ""
+        try:
+            from . import research
+
+            research_context = research.format_briefing_research_context(
+                work_dir or self.repo,
+                role=role,
+                runner=runner,
+                spec_policy=getattr(self.spec, "research", None),
+            )
+        except Exception:
+            research_context = ""
         briefing = Briefing(
             self.run_id, task_id, attempt_id, role, mode, base_sha, branch or self.spec.target_branch or "HEAD",
             objective, allowed_paths=paths, verify_commands=verify_commands, acceptance_criteria=criteria,
             dependency_refs=refs, next_checkpoint_ref=checkpoint.checkpoint_id if checkpoint else "",
             replay_after=self.ledger.latest_seq(self.run_id), constraints=constraints,
+            research_context=research_context,
         )
         path, event = self.comms.publish_briefing(briefing)
         self.ledger.register_attempt(
@@ -4441,6 +4538,19 @@ class FormationOrchestrator:
             and self.spec.closeout_policy.mode == "manual"
             and resolved_delivery.get("autonomy") in ("judge", "strict")
         )
+        raw_cleanup = getattr(self.executor, "cleanup", None)
+        if callable(raw_cleanup):
+            cleanup_params = inspect.signature(raw_cleanup).parameters
+            if "skip_worktrees" in cleanup_params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in cleanup_params.values()
+            ):
+                def cleanup_terminals_cb(primary_wt_getter=lambda: active.task.work_dir):
+                    return raw_cleanup(skip_worktrees=[primary_wt_getter()])
+            else:
+                cleanup_terminals_cb = raw_cleanup
+        else:
+            cleanup_terminals_cb = None
+
         if not use_delivery:
             closeout_kwargs: dict[str, Any] = {
                 "repo_path": self.repo,
@@ -4448,19 +4558,22 @@ class FormationOrchestrator:
                 "work_branch": active.task.branch,
                 "apply": apply,
                 "emitter": self._run_events,
+                "allowed_paths": qa_spec.paths or self.spec.paths or None,
                 "expected_verified_sha": active.sha or None,
-                "cleanup_terminals_fn": getattr(self.executor, "cleanup", None),
+                "cleanup_terminals_fn": cleanup_terminals_cb,
                 "comms": self.comms,
                 "run_id": self.run_id,
                 "included_tasks": included_tasks,
                 "ui_gate": ui_gate,
                 "cleanup_ui_fn": cleanup_ui,
+                "ledger": self.ledger,
+                "base_sha": self.base_sha or "",
             }
             accepted = inspect.signature(run_closeout).parameters
-            if "cleanup_ui_fn" not in accepted and not any(
-                param.kind is inspect.Parameter.VAR_KEYWORD for param in accepted.values()
-            ):
-                closeout_kwargs.pop("cleanup_ui_fn")
+            if not any(param.kind is inspect.Parameter.VAR_KEYWORD for param in accepted.values()):
+                for opt_key in ("cleanup_ui_fn", "allowed_paths", "ledger", "base_sha"):
+                    if opt_key not in accepted:
+                        closeout_kwargs.pop(opt_key, None)
             closeout = run_closeout(qa_spec, **closeout_kwargs)
             context.update(ok=closeout.ok, closeout=closeout.to_dict(), work_dir=active.task.work_dir, branch=active.task.branch)
             if not closeout.ok:
@@ -4489,7 +4602,7 @@ class FormationOrchestrator:
                 primary_runner=active.task.runner,
                 available_runners=self._runners(),
                 run_id=self.run_id,
-                cleanup_terminals_fn=getattr(self.executor, "cleanup", None),
+                cleanup_terminals_fn=cleanup_terminals_cb,
                 cleanup_ui_fn=cleanup_ui,
                 comms=self.comms,
                 included_tasks=included_tasks,
@@ -4696,7 +4809,12 @@ class FormationOrchestrator:
         context = {"candidates": candidates, "winner": None}
         if not qualified:
             for delivery in deliveries:
-                self._cleanup_attempt_worker(delivery, prune_empty_worktree=bool(delivery.error))
+                salvage = self._salvage_losing_worktree_research(delivery)
+                prune = bool(delivery.error)
+                if not self._salvage_allows_worktree_removal(salvage):
+                    prune = False
+                    self._warn_incomplete_research_salvage(delivery.task.work_dir, salvage)
+                self._cleanup_attempt_worker(delivery, prune_empty_worktree=prune)
             self._event("selection.decided", outcome="no_best", candidates=candidates)
             infra = next((a.verification for a in deliveries if a.verification is not None), None)
             if infra is not None:
@@ -4729,13 +4847,23 @@ class FormationOrchestrator:
             qualified = deduped_qualified
             if not qualified:
                 for delivery in deliveries:
-                    self._cleanup_attempt_worker(delivery, prune_empty_worktree=bool(delivery.error))
+                    salvage = self._salvage_losing_worktree_research(delivery)
+                    prune = bool(delivery.error)
+                    if not self._salvage_allows_worktree_removal(salvage):
+                        prune = False
+                        self._warn_incomplete_research_salvage(delivery.task.work_dir, salvage)
+                    self._cleanup_attempt_worker(delivery, prune_empty_worktree=prune)
                 self._event("selection.decided", outcome="no_best", candidates=candidates)
                 return {**context, "ok": False, "passed": False, "outcome": "no_best", "reason": "No race candidate passed both verification and heterogeneous audit."}
         winner, verdict = qualified[0]
         for delivery in deliveries:
             if delivery is not winner:
-                self._cleanup_attempt_worker(delivery, prune_empty_worktree=bool(delivery.error))
+                salvage = self._salvage_losing_worktree_research(delivery)
+                prune = bool(delivery.error)
+                if not self._salvage_allows_worktree_removal(salvage):
+                    prune = False
+                    self._warn_incomplete_research_salvage(delivery.task.work_dir, salvage)
+                self._cleanup_attempt_worker(delivery, prune_empty_worktree=prune)
         rank = "Best" if len(qualified) > 1 else "unique_pass"
         selected = next(candidate for candidate in candidates if candidate["attempt_id"] == winner.task.attempt_id)
         selection = {**selected, "rank": rank, "outcome": rank, "verified_candidates": len(qualified)}
@@ -6159,19 +6287,28 @@ class FormationOrchestrator:
                         dispatched_ids.add(task.id)
                         _submit_shard(task, attempt)
 
-            def _remove_repair_worktree(work_dir: str) -> None:
+            def _remove_repair_worktree(work_dir: str, attempt: _Attempt | None = None) -> None:
+                salvage = self._salvage_losing_worktree_research(attempt, work_dir=work_dir)
+                if not self._salvage_allows_worktree_removal(salvage):
+                    self._warn_incomplete_research_salvage(work_dir, salvage)
+                    return
                 remove_worktree = getattr(self.executor, "_remove_worktree", None)
                 try:
                     if callable(remove_worktree):
                         remove_worktree(work_dir, self.repo)
                     elif _is_repository(work_dir):
-                        _git(self.repo, "worktree", "remove", "--force", "--", work_dir)
+                        with prune.guarded_worktree_remove_lock(work_dir, ledger=self.ledger) as (
+                            allowed_rm,
+                            _block_reason,
+                        ):
+                            if allowed_rm:
+                                _git(self.repo, "worktree", "remove", "--force", "--", work_dir)
                 except (OSError, RuntimeError, subprocess.SubprocessError):
                     pass
 
             def _cleanup_repair(attempt: _Attempt) -> None:
                 if self._cleanup_attempt_worker(attempt):
-                    _remove_repair_worktree(attempt.task.work_dir)
+                    _remove_repair_worktree(attempt.task.work_dir, attempt)
 
             def _retire_repairs(siblings: list[_Attempt], *, reason: str = "speculative_repair_lost") -> None:
                 futures = {id(entry[1]): future for future, entry in in_flight.items()}
@@ -6664,11 +6801,17 @@ class FormationOrchestrator:
         for task_id in blocked:
             self._board_status(task_id, "blocked")
         context.update(tasks=self.ledger.get_board(self.run_id).to_dict()["tasks"], failed_tasks=errors, blocked_tasks=blocked)
+        partial: dict[str, Any] = {}
+        if integration_dir:
+            partial["work_dir"] = integration_dir
+        if branch:
+            partial["branch"] = branch
         if infrastructure_failures:
             return {**context, "ok": False, "passed": False, "reason": "remote_env_error", "subject_sha": sha,
-                    "failure_domain": "remote_env_error", "infrastructure_failures": infrastructure_failures}
+                    "failure_domain": "remote_env_error", "infrastructure_failures": infrastructure_failures,
+                    **partial}
         if errors or blocked:
-            return {**context, "ok": False, "passed": False, "reason": "shards_failed", "subject_sha": sha}
+            return {**context, "ok": False, "passed": False, "reason": "shards_failed", "subject_sha": sha, **partial}
 
         integration_runner = (
             source.task.runner

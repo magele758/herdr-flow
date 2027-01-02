@@ -29,6 +29,7 @@ MODULES = (
     "model_stack",
     "adapt_hooks",
     "repo_rules",
+    "research",
     "v1_driver",
     "ledger",
     "comms",

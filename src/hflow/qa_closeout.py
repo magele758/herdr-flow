@@ -6,17 +6,19 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import inspect
 import math
+import ntpath
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 try:
-    from . import repo_rules
+    from . import repo_rules, research
     from .contracts import (
         VERIFY_STATUSES, VERDICT_DECISIONS, AuditVerdict, CloseoutResult, EventEmitter,
         ExecutionSpec, VerifyResult, execution_profile_config,
@@ -24,6 +26,7 @@ try:
     from .model_stack import CatalogSnapshot, ModelStack, detect_model_family
 except ImportError:
     import repo_rules
+    import research
     from contracts import (
         VERIFY_STATUSES, VERDICT_DECISIONS, AuditVerdict, CloseoutResult, EventEmitter,
         ExecutionSpec, VerifyResult, execution_profile_config,
@@ -1221,8 +1224,12 @@ def run_qa_loop(
 
 
 def _default_closeout_cmd(argv, *, cwd):
-    return subprocess.run(
-        argv, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="surrogateescape",
+    proc = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True)
+    return subprocess.CompletedProcess(
+        proc.args,
+        proc.returncode,
+        stdout=(proc.stdout or b"").decode("utf-8", errors="surrogateescape"),
+        stderr=(proc.stderr or b"").decode("utf-8", errors="surrogateescape"),
     )
 
 
@@ -1357,6 +1364,231 @@ def _closeout_digest_material(spec: ExecutionSpec) -> str:
     return f"{command}\0{ui_target}"
 
 
+def _allowed_research_path(
+    rel_path: str,
+    allowed_paths: list[str],
+    *,
+    allow_bracket_globs: bool = False,
+    work_dir: Path | str | None = None,
+    known_paths: set[str] | frozenset[str] | None = None,
+) -> bool:
+    """Match a changed Git path against write scope without translating literal backslashes or literal brackets."""
+    if not allowed_paths:
+        return False
+    raw = str(rel_path or "")
+    normalized = raw.lstrip("/")
+    literal_patterns: list[str] = []
+    glob_patterns: list[str] = []
+    for raw_pat in allowed_paths:
+        if not isinstance(raw_pat, str) or not raw_pat.strip():
+            return False
+        pat = raw_pat
+        rel_parts = [p for p in pat.split("/") if p and p != "."]
+        rel_norm = "/".join(rel_parts)
+        if (
+            "\0" in pat
+            or pat.startswith("/")
+            or ntpath.splitdrive(pat)[0]
+            or ntpath.splitdrive(rel_norm)[0]
+            or any(ntpath.splitdrive(p)[0] for p in rel_parts)
+            or ".." in Path(pat).parts
+        ):
+            return False
+        if "\\" not in pat:
+            if any(ch in pat for ch in "*?"):
+                glob_patterns.append(pat)
+            elif allow_bracket_globs and "[" in pat:
+                stripped = pat.rstrip("/")
+                is_literal = bool(
+                    known_paths and (pat in known_paths or stripped in known_paths)
+                )
+                if not is_literal and work_dir is not None and stripped:
+                    try:
+                        os.lstat(Path(work_dir) / stripped)
+                        is_literal = True
+                    except OSError:
+                        pass
+                if not is_literal:
+                    glob_patterns.append(pat)
+        literal_patterns.append(pat)
+    from . import memory
+    if glob_patterns:
+        try:
+            memory._normalize_paths(glob_patterns)
+        except Exception:
+            return False
+    for pat in literal_patterns:
+        # Literal POSIX path (including Next.js/SvelteKit routes like 'web/[id].tsx'
+        # and backslash filenames like 'a\\b.md'): match strictly via Path.is_relative_to.
+        try:
+            if Path(normalized).is_relative_to(Path(pat)):
+                return True
+        except ValueError:
+            pass
+    if not glob_patterns:
+        return False
+    try:
+        return bool(memory.path_matches_scope(normalized, glob_patterns))
+    except Exception:
+        return False
+
+
+def _dir_inode_nofollow(work_res: Path, parts: tuple[str, ...]) -> tuple[int, int] | None:
+    """Return ``(st_dev, st_ino)`` for ``work_res/parts`` verifying every component with ``O_NOFOLLOW``."""
+    try:
+        fd = research._open_dir_chain_nofollow(work_res, parts)
+    except (FileNotFoundError, research.ResearchPathError, OSError):
+        return None
+    try:
+        st = os.fstat(fd)
+        return (st.st_dev, st.st_ino) if stat.S_ISDIR(st.st_mode) else None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _normalize_research_alias_path(work: Path, research_dir: str, rel_path: str) -> str:
+    """Map an inode-verified non-symlink APFS case-alias path under ``research_dir`` to configured casing."""
+    if not research_dir or not rel_path:
+        return rel_path
+    prefix = research_dir + "/"
+    if rel_path.startswith(prefix):
+        return rel_path
+    rel_parts = tuple(research_dir.split("/"))
+    n_parts = len(rel_parts)
+    segs = rel_path.split("/")
+    if len(segs) <= n_parts or "/".join(segs[:n_parts]).casefold() != research_dir.casefold():
+        return rel_path
+    work_res = work.expanduser().resolve()
+    cfg_ino = _dir_inode_nofollow(work_res, rel_parts)
+    cand_ino = _dir_inode_nofollow(work_res, tuple(segs[:n_parts]))
+    if cfg_ino is not None and cfg_ino == cand_ino:
+        return prefix + "/".join(segs[n_parts:])
+    return rel_path
+
+
+def _research_root_and_policy(work: Path, spec: ExecutionSpec) -> tuple[str, bool, str]:
+    try:
+        resolution = research.resolve_research_root(
+            work, spec_policy=getattr(spec, "research", None), strict_config=True,
+        )
+    except Exception as exc:
+        return "", False, str(exc) or exc.__class__.__name__
+    return (
+        resolution.relative_dir.strip("/"),
+        bool(resolution.effective_policy.get("auto_index_on_closeout", True)),
+        "",
+    )
+
+
+def _sync_research_index(
+    work: Path, spec: ExecutionSpec, research_dir: str, dirty: Mapping[str, str],
+    *, base: str, in_scope: Callable[[str], bool], git: Callable[..., Any],
+    note: Callable[[str], None], run_id: str, ledger: Any = None,
+    excluded_dirty: Sequence[str] = (),
+    emit_event: bool = True,
+    written_meta: dict[str, Any] | None = None,
+) -> str | None:
+    """Return only an index actually written by this sync. Excludes Git-ignored and out-of-scope files."""
+    prefix = research_dir + "/"
+    try:
+        work_res = work.expanduser().resolve()
+        rel_parts = tuple(research_dir.split("/"))
+        ondisk_parts = research._resolve_ondisk_dir_casing_nofollow(work_res, rel_parts)
+        ondisk_dir = "/".join(ondisk_parts)
+        ondisk_prefix = ondisk_dir + "/"
+        n_parts = len(rel_parts)
+        rel_cf = research_dir.casefold()
+        ondisk_inode = _dir_inode_nofollow(work_res, ondisk_parts)
+
+        def _strip_alias_prefix(path_str: str) -> str | None:
+            if path_str.startswith(prefix):
+                return path_str[len(prefix) :]
+            if path_str.startswith(ondisk_prefix):
+                return path_str[len(ondisk_prefix) :]
+            segs = path_str.split("/")
+            if len(segs) > n_parts and "/".join(segs[:n_parts]).casefold() == rel_cf:
+                if ondisk_inode is not None and _dir_inode_nofollow(work_res, tuple(segs[:n_parts])) == ondisk_inode:
+                    return "/".join(segs[n_parts:])
+            return None
+
+        if any(_strip_alias_prefix(path) is not None for path in excluded_dirty):
+            note(f"Research index skipped: excluded uncommitted changes under {research_dir}/")
+            return None
+        has_dirty_research = any(_strip_alias_prefix(path) is not None for path in dirty)
+        if not has_dirty_research:
+            if not base:
+                return None
+            # Include all committed changes (adds, edits, type changes, AND deletions) without
+            # Git pathspec filtering so APFS case aliases, literal-magic roots, and committed
+            # deletions all trigger index refresh cleanly.
+            diff = git("git", "diff", "--name-only", "-z", "--no-renames", f"{base}..HEAD")
+            if diff.returncode:
+                return None
+            found_committed = False
+            for raw_p in diff.stdout.split("\0"):
+                if not raw_p:
+                    continue
+                rest = _strip_alias_prefix(raw_p)
+                if rest is not None and (in_scope(raw_p) or in_scope(prefix + rest)):
+                    found_committed = True
+                    break
+            if not found_committed:
+                return None
+        ls_proc = git("git", "ls-files", "-z")
+        if ls_proc.returncode:
+            note(f"Research index skipped: unable to enumerate tracked files under {research_dir}/")
+            return None
+        allowed_files: set[str] = set()
+        tracked_index_rel = ""
+        for raw_p in ls_proc.stdout.split("\0"):
+            if not raw_p:
+                continue
+            rest = _strip_alias_prefix(raw_p)
+            if rest is not None:
+                allowed_files.add(prefix + rest)
+                if not tracked_index_rel and rest.casefold() == research.INDEX_FILENAME.casefold():
+                    tracked_index_rel = raw_p
+        for path, xy in dirty.items():
+            rest = _strip_alias_prefix(path)
+            if rest is None:
+                continue
+            canon_rel = prefix + rest
+            if "D" in xy and not (work_res / path).exists():
+                allowed_files.discard(canon_rel)
+            else:
+                allowed_files.add(canon_rel)
+        tracked_index_leaf = tracked_index_rel.rsplit("/", 1)[-1] if tracked_index_rel else None
+        synced = research.sync_index(
+            work, cli_research_dir=research_dir, spec_policy=getattr(spec, "research", None),
+            run_id=run_id, ledger=ledger, path_filter=lambda rel: rel in allowed_files,
+            emit_event=emit_event,
+            snapshot_out=written_meta,
+            index_filename=tracked_index_leaf,
+        )
+        for warning in synced.get("warnings") or []:
+            note(f"Research index: {warning}")
+        if synced.get("ok") is True and synced.get("updated") is True:
+            index_leaf = research.INDEX_FILENAME
+            if written_meta is not None:
+                written_meta.setdefault("written_stat", synced.get("written_stat"))
+                written_meta.setdefault("written_sha256", synced.get("written_sha256") or "")
+                index_leaf = str(written_meta.get("index_name") or research.INDEX_FILENAME)
+            return tracked_index_rel or (ondisk_prefix + index_leaf)
+    except research.ResearchStagingCleanupError as exc:
+        raise RuntimeError(f"Research index staging cleanup failed: {exc}") from exc
+    except Exception as exc:
+        note(f"Research index: {exc}")
+    return None
+
+
+def _closeout_dirty_paths(status: str) -> dict[str, str]:
+    """Parse NUL-separated porcelain with rename detection disabled to expose both endpoints."""
+    return {entry[3:]: entry[:2] for entry in status.split("\0") if entry
+            if not entry[3:].startswith(".hflow/")}
+
+
 def run_closeout(
     spec: ExecutionSpec, *, repo_path: str, work_dir: str | None = None,
     work_branch: str | None = None, target_branch: str | None = None,
@@ -1365,6 +1597,10 @@ def run_closeout(
     apply: bool = True, allowed_paths: list[str] | None = None,
     expected_verified_sha: str | None = None, comms: Any = None, run_id: str = "",
     included_tasks: list[str] | None = None, ui_gate: Any = None,
+    research_note: Callable[[str], None] | None = None,
+    ledger: Any = None, base_sha: str = "",
+    rule_stages: Sequence[str] | None = None,
+    allow_bracket_globs: bool = False,
 ) -> CloseoutResult:
     """Plan or apply closeout, optionally restricting changes to declared paths."""
     emitter = emitter if emitter is not None else EventEmitter()
@@ -1380,8 +1616,18 @@ def run_closeout(
         plan_only=not apply,
     )
     announcement_run_id = run_id or spec.run_id or getattr(emitter, "run_id", "")
+    eff_ledger = ledger if ledger is not None else getattr(spec, "ledger", None)
     notes = []
+    preserved_worktrees: set[Path] = set()
+    salvaged_worktrees: set[Path] = set()
+    research_dir = ""
+    research_root_err = ""
     emitter.emit("closeout_started", task_id=spec.task_id, policy=result.policy)
+
+    def record_research_note(text: str) -> None:
+        notes.append(text)
+        if research_note is not None:
+            research_note(text)
 
     def command(*args, cwd=repo):
         return run_cmd(list(args), cwd=str(cwd))
@@ -1407,25 +1653,139 @@ def run_closeout(
             return False
         try:
             outcome = callback()
+            if isinstance(outcome, dict):
+                for raw_preserved in outcome.get("preserved_worktrees") or ():
+                    if raw_preserved:
+                        try:
+                            preserved_worktrees.add(Path(str(raw_preserved)).expanduser().resolve())
+                        except OSError:
+                            pass
+                for raw_salvaged in outcome.get("salvaged_worktrees") or ():
+                    if raw_salvaged:
+                        try:
+                            salvaged_worktrees.add(Path(str(raw_salvaged)).expanduser().resolve())
+                        except OSError:
+                            pass
             if outcome is False or (isinstance(outcome, dict) and outcome.get("ok") is False):
-                raise RuntimeError("callback reported failure")
+                detail = ""
+                if isinstance(outcome, dict) and outcome.get("errors"):
+                    detail = "; ".join(str(err) for err in outcome["errors"][:3])
+                raise RuntimeError(detail or "callback reported failure")
             return True
         except Exception as exc:
             notes.append(f"{label}: {exc}")
             return False
 
+    def _primary_worktree_safe_to_remove() -> bool:
+        if work in preserved_worktrees:
+            record_research_note(
+                f"Preserved primary worktree {work}: incomplete research salvage reported during cleanup"
+            )
+            return False
+        if research_root_err:
+            record_research_note(
+                f"Preserved primary worktree {work}: unable to resolve research root ({research_root_err})"
+            )
+            return False
+        if work in salvaged_worktrees:
+            return True
+        if not research_dir:
+            return True
+        try:
+            disc = research.discover_worktree_research(
+                work, research_dir=research_dir, base_sha=result.commit_sha or "",
+            )
+        except Exception as exc:
+            record_research_note(f"Preserved primary worktree {work}: research inspection failed ({exc})")
+            return False
+        pending: set[str] = set()
+        for rel in disc.get("all_files") or ():
+            if research.is_skippable_generated_root_index(
+                work, rel, disc.get("research_dir") or research_dir, base_sha=result.commit_sha or "",
+            ):
+                continue
+            try:
+                (work / rel).lstat()
+            except OSError:
+                continue
+            pending.add(rel)
+        if not pending:
+            return True
+        if eff_ledger is None or not announcement_run_id:
+            record_research_note(
+                f"Preserved primary worktree {work}: {len(pending)} unsalvaged research file(s) remain"
+            )
+            return False
+        attempt_id = ""
+        task_id = spec.task_id
+        try:
+            for att in reversed(eff_ledger.list_attempts(announcement_run_id)):
+                wd = att.get("work_dir")
+                if isinstance(wd, str) and wd.strip() and "\0" not in wd and Path(wd).expanduser().resolve() == work:
+                    attempt_id = str(att.get("attempt_id") or "")
+                    task_id = str(att.get("task_id") or task_id)
+                    break
+        except Exception:
+            pass
+        try:
+            outcome = research.salvage_worktree_research(
+                work,
+                ledger=eff_ledger,
+                run_id=announcement_run_id,
+                task_id=task_id,
+                attempt_id=attempt_id,
+                research_dir=research_dir,
+                base_sha=result.commit_sha or "",
+            )
+        except Exception as exc:
+            record_research_note(f"Preserved primary worktree {work}: research salvage failed ({exc})")
+            return False
+        salvaged_ok = bool(outcome.get("ok", outcome.get("salvaged"))) and bool(outcome.get("complete", False))
+        remaining = pending.difference(outcome.get("files") or [])
+        if not salvaged_ok or remaining:
+            detail = "; ".join(outcome.get("errors") or [])
+            suffix = f" ({detail})" if detail else ""
+            record_research_note(
+                f"Preserved primary worktree {work}: incomplete research salvage{suffix}"
+            )
+            return False
+        record_research_note(
+            f"Salvaged {outcome.get('count', 0)} research file(s) from primary worktree. {outcome.get('promote_hint', '')}".strip()
+        )
+        return True
+
     def cleanup_git():
         if work != repo:
             if not work.exists():
                 result.cleaned_worktrees = True
+            elif not _primary_worktree_safe_to_remove():
+                result.cleaned_worktrees = False
             else:
-                force = ["--force"] if allowed_paths is None else []
-                require("git", "worktree", "remove", *force, str(work))
-                result.cleaned_worktrees = True
-            require("git", "worktree", "prune")
+                from . import prune as _prune_mod
+
+                try:
+                    with _prune_mod.guarded_worktree_remove_lock(work, ledger=eff_ledger) as (
+                        allowed_rm,
+                        block_reason,
+                    ):
+                        if not allowed_rm:
+                            record_research_note(
+                                f"Preserved primary worktree {work}: {block_reason}"
+                            )
+                            result.cleaned_worktrees = False
+                        else:
+                            force = ["--force"] if allowed_paths is None else []
+                            require("git", "worktree", "remove", *force, str(work))
+                            result.cleaned_worktrees = True
+                            require("git", "worktree", "prune")
+                except OSError as exc:
+                    record_research_note(
+                        f"Preserved primary worktree {work}: promoted research check failed ({exc})"
+                    )
+                    result.cleaned_worktrees = False
         branch = result.work_branch
         if (branch and branch != result.target_branch and branch.startswith(("hf-", "opc/"))
-                and result.status == "merged"):
+                and result.status == "merged" and (work == repo or result.cleaned_worktrees)):
             exists = command("git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}")
             if exists.returncode == 1:
                 result.cleaned_branches = True
@@ -1480,41 +1840,164 @@ def run_closeout(
             "git", "--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames",
             "--untracked-files=all", "--ignore-submodules=none", cwd=work, strip=False,
         )
-        # NUL separates literal paths, and disabling rename detection exposes both endpoints.
-        dirty = {entry[3:]: entry[:2] for entry in status.split("\0") if entry
-                 if not entry[3:].startswith(".hflow/")}
+        dirty = _closeout_dirty_paths(status)
+        research_dir, auto_index, research_root_err = _research_root_and_policy(work, spec)
+        normalized_allowed: list[str] | None = None
         if allowed_paths is not None:
-            scope_paths = []
+            normalized_allowed = []
             for declared in allowed_paths:
                 path = Path(declared)
                 if path.is_absolute() and path.is_relative_to(work):
                     path = path.relative_to(work)
                 if not declared or path.is_absolute() or ".." in path.parts:
                     raise RuntimeError(f"Invalid allowed path {declared!r}")
-                scope_paths.append(path)
-            outside = [path for path in dirty if not any(Path(path).is_relative_to(root) for root in scope_paths)]
+                normalized_allowed.append(path.as_posix())
+            dirty_known = frozenset(dirty.keys())
+            outside = [
+                path for path in dirty
+                if not (
+                    _allowed_research_path(
+                        path,
+                        normalized_allowed,
+                        allow_bracket_globs=allow_bracket_globs,
+                        work_dir=work,
+                        known_paths=dirty_known,
+                    )
+                    or _allowed_research_path(
+                        _normalize_research_alias_path(work, research_dir, path),
+                        normalized_allowed,
+                        allow_bracket_globs=allow_bracket_globs,
+                        work_dir=work,
+                        known_paths=dirty_known,
+                    )
+                )
+            ]
             if outside:
                 raise RuntimeError("Uncommitted changes outside allowed_paths: " + ", ".join(map(repr, outside)))
 
-        try:
-            rule_report = repo_rules.evaluate_repo_rules(
-                repo, stage="closeout", work_dir=work, target_sha=head, base_sha=target_sha,
-                apply=apply, run_id=announcement_run_id, repo_hint=repo,
-            )
-        except ValueError as exc:
-            raise RuntimeError(f"Repository rules: {exc}") from exc
+        diff_base = target_sha if target_sha != head else ""
+        if not diff_base:
+            cand_base = str(base_sha or "").strip()
+            if not cand_base and eff_ledger is not None and announcement_run_id:
+                try:
+                    run_row = eff_ledger.get_run(announcement_run_id)
+                    if isinstance(run_row, dict):
+                        cand_base = str(run_row.get("base_sha") or "").strip()
+                except Exception:
+                    cand_base = ""
+            if cand_base and cand_base != head:
+                if command("git", "cat-file", "-e", f"{cand_base}^{{commit}}", cwd=work).returncode == 0:
+                    diff_base = cand_base
+
+        effective_rule_stages = tuple(
+            dict.fromkeys(str(s) for s in (rule_stages or ("closeout",)) if str(s))
+        ) or ("closeout",)
+        rule_reports: list[Any] = []
+        for stage_name in effective_rule_stages:
+            try:
+                stage_report = repo_rules.evaluate_repo_rules(
+                    repo, stage=stage_name, work_dir=work, target_sha=head, base_sha=target_sha,
+                    apply=apply, run_id=announcement_run_id, repo_hint=repo,
+                )
+            except ValueError as exc:
+                raise RuntimeError(f"Repository rules: {exc}") from exc
+            rule_reports.append(stage_report)
+            if apply and (stage_report.blocked or not stage_report.passed):
+                raise RuntimeError(stage_report.summary or "Blocked by repository rules")
         gate = _coerce_ui_gate(ui_gate)
         if _ui_gate_open(gate):
             result.ui_verify = gate
-        if apply and (rule_report.blocked or not rule_report.passed):
-            raise RuntimeError(rule_report.summary or "Blocked by repository rules")
         if apply and _ui_gate_open(gate) and gate.get("blocked") is True:
             raise RuntimeError(str(gate.get("reason") or "").strip() or "UI verification blocked closeout")
 
+        if apply and auto_index and research_dir:
+            written_meta: dict[str, Any] = {}
+            generated = _sync_research_index(
+                work, spec, research_dir, dirty, base=diff_base,
+                in_scope=lambda p: normalized_allowed is None or _allowed_research_path(
+                    p,
+                    normalized_allowed,
+                    allow_bracket_globs=allow_bracket_globs,
+                    work_dir=work,
+                    known_paths=frozenset(dirty.keys()),
+                ),
+                git=lambda *args: command(*args, cwd=work), note=record_research_note,
+                run_id=announcement_run_id, ledger=eff_ledger,
+                emit_event=False,
+                written_meta=written_meta,
+            )
+            if generated:
+                def _rollback_generated_index() -> None:
+                    research._rollback_index_if_unchanged(
+                        work,
+                        research_dir,
+                        written_stat=written_meta.get("written_stat"),
+                        written_sha256=str(written_meta.get("written_sha256") or ""),
+                        had_before=bool(written_meta.get("had_before", False)),
+                        prior_bytes=written_meta.get("prior_bytes"),
+                        index_name=str(written_meta.get("index_name") or research.INDEX_FILENAME),
+                        prior_mode=written_meta.get("prior_mode"),
+                    )
+
+                # Re-evaluate all required repository rule stages with the generated INDEX.md on disk
+                # so a rule that rejects INDEX.md cannot be bypassed; roll back cleanly on denial.
+                for stage_name in effective_rule_stages:
+                    try:
+                        post_rule_report = repo_rules.evaluate_repo_rules(
+                            repo, stage=stage_name, work_dir=work, target_sha=head, base_sha=target_sha,
+                            apply=apply, run_id=announcement_run_id, repo_hint=repo,
+                        )
+                    except ValueError as exc:
+                        _rollback_generated_index()
+                        raise RuntimeError(f"Repository rules: {exc}") from exc
+                    if post_rule_report.blocked or not post_rule_report.passed:
+                        _rollback_generated_index()
+                        raise RuntimeError(post_rule_report.summary or "Blocked by repository rules")
+
+                if announcement_run_id:
+                    try:
+                        research._emit_research_event(
+                            eff_ledger,
+                            announcement_run_id,
+                            "research.indexed",
+                            {
+                                "research_dir": research_dir,
+                                "index_path": generated,
+                            },
+                        )
+                    except Exception:
+                        pass
+
+                # Refresh only the generated path, never widen the validated snapshot.
+                status = require(
+                    "git", "--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames",
+                    "--untracked-files=all", "--ignore-submodules=none", "--", f":(top,literal){generated}",
+                    cwd=work, strip=False,
+                )
+                dirty.pop(generated, None)
+                for entry in status.split("\0"):
+                    if entry[3:] == generated:
+                        dirty[generated] = entry[:2]
+
+        try:
+            research_audit = research.audit_run_research(
+                repo, ledger=eff_ledger, run_id=announcement_run_id, work_dir=work,
+                research_dir=research_dir or None, spec_policy=getattr(spec, "research", None),
+                base_sha=diff_base or head,
+            )
+            if research_audit.get("has_activity"):
+                result.research_summary = research_audit
+            for artifact in research_audit.get("unpromoted_artifacts") or []:
+                uri = str(artifact.get("uri") or artifact.get("kind") or "research artifact")
+                record_research_note(f"Unpromoted research artifact: {uri}")
+        except Exception as exc:
+            record_research_note(f"Research audit: {exc}")
+
         if not apply:
-            if rule_report.matched_packs:
-                notes.append(f"Repository rules: {rule_report.summary}")
-                notes.extend(warning for item in rule_report.results for warning in item.warnings)
+            for stage_report in rule_reports:
+                if stage_report.matched_packs:
+                    notes.append(f"Repository rules: {stage_report.summary}")
+                    notes.extend(warning for item in stage_report.results for warning in item.warnings)
             if _ui_gate_open(gate):
                 one_line = str(gate.get("one_line") or "").strip()
                 if one_line:

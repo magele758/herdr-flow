@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import inspect
+import io
 import json
 import os
 from pathlib import Path
@@ -15,8 +17,10 @@ import time
 import unittest
 from unittest.mock import patch
 
-from hflow.contracts import AuditVerdict, DeliveryResult, ExecutionSpec
+from hflow import cli, research, worktree_gc
+from hflow.contracts import ArtifactManifest, AuditVerdict, DeliveryResult, ExecutionSpec, ResearchPolicy
 from hflow.ledger import Ledger
+from hflow.memory import SharedMemory
 from hflow.prune import (
     PrunePolicy,
     _collect,
@@ -2425,6 +2429,244 @@ class PruneRealGitTests(_IsolatedPruneCase):
             include_terminals=False,
             include_tmp=True,
         )
+
+    def completed_media_run(self, run_id: str) -> Path:
+        spec = ExecutionSpec("task", "project", str(self.repo), "Research", "Record findings")
+        self.ledger.create_run(spec, run_id=run_id, base_sha=self.base_sha)
+        self.ledger.update_run_status(run_id, "completed")
+        return self.ledger.run_dir(run_id)
+
+    def publish_aged_media(self, run_id: str, files: list[tuple[str, Path]]) -> ArtifactManifest:
+        manifest = SharedMemory(self.ledger).publish_artifact(
+            run_id, "task", "attempt", base_sha=self.base_sha, subject_sha=self.base_sha, files=files,
+        )
+        for entry in manifest.entries:
+            _backdate(Path(entry.uri), days=30)
+        return manifest
+
+    def prune_media_cli(self, *args: str) -> str:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        env = {
+            "HFLOW_HOME": str(self.root / "isolated-hflow-home"),
+            "HFLOW_LEDGER_DB": str(self.ledger.db_path),
+            "PATH": os.environ.get("PATH", ""),
+        }
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(Ledger, "__init__", side_effect=AssertionError("prune must use the SQLite snapshot")),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            status = cli.main([
+                "prune", "--days", "1", "--no-tmp", "--no-scratch",
+                "--no-terminals", "--no-finished-terminals", "--no-rule-evidence", "--no-evolve", *args,
+            ])
+        self.assertEqual(status, cli.EXIT_OK, stderr.getvalue())
+        return stdout.getvalue()
+
+    def test_cli_prune_recovers_broken_manifest_sidecars_from_read_only_snapshot(self) -> None:
+        run_id = "run-media-sidecars"
+        run_dir = self.completed_media_run(run_id)
+        protected: list[Path] = []
+        disposable: list[Path] = []
+        for case in ("missing", "invalid-json", "non-list-entries"):
+            manifest = self.publish_aged_media(run_id, [
+                ("figure", _write(run_dir / case / "figure.png", b"research figure")),
+                ("screenshot", _write(run_dir / case / "screen.png", b"ordinary screenshot")),
+            ])
+            sidecar = run_dir / "artifacts" / f"{manifest.manifest_id}.json"
+            if case == "missing":
+                sidecar.unlink()
+            elif case == "invalid-json":
+                sidecar.write_text("{", encoding="utf-8")
+            else:
+                sidecar.write_text(json.dumps({**manifest.to_dict(), "entries": {}}), encoding="utf-8")
+            protected.append(Path(manifest.entries[0].uri))
+            disposable.append(Path(manifest.entries[1].uri))
+
+        db_files = [Path(f"{self.ledger.db_path}{suffix}") for suffix in ("", "-wal", "-shm")]
+        db_before = {path: path.read_bytes() for path in db_files if path.exists()}
+        hint = f"hflow research promote --from-run {run_id} --topic <slug>"
+        self.assertIn(f"unpromoted_research: {run_id} (3); hint: {hint}", self.prune_media_cli())
+        report = json.loads(self.prune_media_cli("--apply", "--json"))
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["unpromoted_research"], [{"run_id": run_id, "count": 3, "hint": hint}])
+        self.assertCountEqual(
+            [(item["path"], item["reason"]) for item in report["items"] if item["kind"] == "media"],
+            [(str(path), "age_expired") for path in disposable],
+        )
+        self.assertEqual(report["deleted_count"], 3)
+        for figure, screenshot in zip(protected, disposable):
+            self.assertEqual(figure.read_bytes(), b"research figure")
+            self.assertFalse(screenshot.exists())
+        self.assertEqual({path: path.read_bytes() for path in db_files if path.exists()}, db_before)
+
+    def test_cli_prune_only_reclaims_surviving_overwrite_digest(self) -> None:
+        run_id = "run-media-overwrite"
+        run_dir = self.completed_media_run(run_id)
+        earlier_payload, final_payload = b"first figure", b"final figure"
+        earlier, = self.publish_aged_media(run_id, [
+            ("figure", _write(run_dir / "draft" / "figure.png", earlier_payload)),
+        ]).entries
+        final, = self.publish_aged_media(run_id, [
+            ("figure", _write(run_dir / "final" / "figure.png", final_payload)),
+        ]).entries
+
+        promoted = research.promote_research(
+            self.repo, topic_ref="findings", create_topic=True, date="2027-01-01",
+            from_run=run_id, on_conflict="overwrite", ledger=self.ledger,
+            home=self.root / "isolated-hflow-home", env={},
+        )
+        destination = "docs/research/2027-01-01-findings/assets/figure.png"
+        self.assertEqual(
+            [(item["status"], item["surviving"], item["dest"]) for item in promoted["items"]],
+            [("superseded", False, destination), ("overwritten", True, destination)],
+        )
+        event, = self.ledger.list_events(run_id, event_types=["research.promoted"])
+        self.assertEqual(event.payload["sha256s"], [final.sha256])
+        self.assertEqual(event.payload["promoted_files"], [destination])
+        self.assertEqual(event.payload["source_uris"], [final.uri])
+
+        report = json.loads(self.prune_media_cli("--apply", "--json"))
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertEqual([item["path"] for item in report["items"] if item["kind"] == "media"], [final.uri])
+        self.assertEqual([(item["run_id"], item["count"]) for item in report["unpromoted_research"]], [(run_id, 1)])
+        self.assertEqual(Path(earlier.uri).read_bytes(), earlier_payload)
+        self.assertFalse(Path(final.uri).exists())
+        self.assertEqual((self.repo / destination).read_bytes(), final_payload)
+
+    def test_cli_prune_protects_first_promotion_after_later_promotion_overwrites_dest(self) -> None:
+        run_id = "run-media-two-step-overwrite"
+        run_dir = self.completed_media_run(run_id)
+        first_payload, second_payload = b"first promoted figure", b"second promoted figure"
+        first, = self.publish_aged_media(run_id, [
+            ("figure", _write(run_dir / "v1" / "figure.png", first_payload)),
+        ]).entries
+        second, = self.publish_aged_media(run_id, [
+            ("figure", _write(run_dir / "v2" / "figure.png", second_payload)),
+        ]).entries
+        home = self.root / "isolated-hflow-home"
+
+        # Step 1: Promote v1 into repo
+        res1 = research.promote_research(
+            self.repo, topic_ref="findings", create_topic=True, date="2027-01-01",
+            from_run=run_id, artifact_id=Path(first.uri).parent.name,
+            on_conflict="overwrite", ledger=self.ledger, home=home, env={},
+        )
+        self.assertTrue(res1["ok"])
+        destination = "docs/research/2027-01-01-findings/assets/figure.png"
+        self.assertEqual((self.repo / destination).read_bytes(), first_payload)
+
+        # Step 2: Later promotion overwrites the same project destination with v2
+        res2 = research.promote_research(
+            self.repo, topic_ref="findings", date="2027-01-01",
+            from_run=run_id, artifact_id=Path(second.uri).parent.name,
+            on_conflict="overwrite", ledger=self.ledger, home=home, env={},
+        )
+        self.assertTrue(res2["ok"])
+        self.assertEqual((self.repo / destination).read_bytes(), second_payload)
+
+        # Prune must PROTECT v1 (no longer backed on disk) and reclaim only v2
+        report = json.loads(self.prune_media_cli("--apply", "--json"))
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertEqual([item["path"] for item in report["items"] if item["kind"] == "media"], [second.uri])
+        self.assertEqual([(item["run_id"], item["count"]) for item in report["unpromoted_research"]], [(run_id, 1)])
+        self.assertEqual(Path(first.uri).read_bytes(), first_payload)
+        self.assertFalse(Path(second.uri).exists())
+
+        # Case-insensitive destination aliases in one invocation supersede the earlier item
+        upper_src = _write(run_dir / "case1" / "Figure.png", b"upper case figure")
+        lower_src = _write(run_dir / "case2" / "figure.png", b"lower case figure")
+        res_case = research.promote_research(
+            self.repo, topic_ref="case-alias", create_topic=True, date="2027-01-02",
+            from_paths=[upper_src, lower_src], on_conflict="overwrite",
+            home=home, env={},
+        )
+        self.assertEqual(
+            [(item["status"], item["surviving"]) for item in res_case["items"]],
+            [("superseded", False), ("overwritten", True)],
+        )
+
+    def test_apply_rechecks_promoted_destination_before_deleting_media(self) -> None:
+        from hflow.prune import PruneItem, _apply_run_items
+
+        run_id = "run-media-toctou"
+        run_dir = self.completed_media_run(run_id)
+        payload = b"promoted payload"
+        entry, = self.publish_aged_media(run_id, [
+            ("figure", _write(run_dir / "fig" / "figure.png", payload)),
+        ]).entries
+        dest_rel = "docs/research/2027-01-01-toctou/assets/figure.png"
+        dest_file = _write(self.repo / dest_rel, payload)
+        # Destination overwritten between planning and deletion
+        dest_file.write_bytes(b"overwritten payload")
+
+        item = PruneItem("media", entry.uri, len(payload), 86400.0, "age_expired", run_id=run_id)
+        policy = _isolated_policy(self.root, include_research_artifacts=False)
+        deleted, _reclaimed, apply_errors = _apply_run_items(
+            [item],
+            policy=policy,
+            research_digests={entry.uri: entry.sha256},
+            research_destinations={entry.uri: [(str(self.repo), dest_rel)]},
+        )
+        self.assertEqual(deleted, 0)
+        self.assertTrue(any("promoted research destination no longer matches digest" in e for e in apply_errors))
+        self.assertEqual(Path(entry.uri).read_bytes(), payload)
+
+    def test_stop_and_snapshot_prune_keep_ignored_research_from_spec_root(self) -> None:
+        run_id, branch = "run-spec-research", "hf-spec-research"
+        research_dir = "internal/findings"
+        excludes = self.repo / ".git" / "info" / "exclude"
+        with excludes.open("a", encoding="utf-8") as stream:
+            stream.write(f"\n/{research_dir}/\n")
+        checkout = self.worktree(branch)
+        relative = f"{research_dir}/2027-01-01-study/report.md"
+        report_file = _write(checkout / relative, b"Pending research")
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all", cwd=checkout), "")
+
+        spec = ExecutionSpec(
+            "task", "project", str(self.repo), "Research", "Record findings",
+            research=ResearchPolicy.from_dict({"rootDir": research_dir}), target_branch="main",
+        )
+        self.ledger.create_run(spec, run_id=run_id, base_sha=self.base_sha, target_ref="main")
+        self.ledger.update_run_status(run_id, "awaiting_closeout")
+        self.ledger.register_attempt(
+            run_id, "task", "attempt", runner="mock", work_dir=str(checkout), branch=branch, status="completed",
+        )
+        policy = _isolated_policy(
+            self.root, include_tmp=True, include_finished_terminals=False, include_rule_evidence=False,
+            include_evolve=False,
+        )
+        env = {"HFLOW_HOME": str(self.root / "isolated-hflow-home"), "HFLOW_RESEARCH_DIR": ""}
+        with patch.dict(os.environ, env):
+            plan, = worktree_gc.plan_run_git_gc(
+                self.repo, self.ledger.list_attempts(run_id), base_sha=self.base_sha,
+                run=self.ledger.get_run(run_id),
+            )
+            self.assertEqual((plan.action, plan.reason, plan.dirty), ("keep", "unpromoted_research", True))
+            self.assertEqual(plan._research_paths, [relative])
+
+            stopped = worktree_gc.execute_stop_run(self.ledger, run_id)
+            self.assertTrue(stopped.ok, stopped.errors)
+            self.assertEqual(stopped.new_status, "cancelled")
+            self.assertEqual(stopped.git_gc.kept_paths, [str(checkout)])
+            self.assertEqual([item.reason for item in stopped.git_gc.plans], ["unpromoted_research"])
+
+            pruned = run_prune(policy, apply=True)
+            self.assertTrue(pruned.ok, pruned.errors)
+            self.assertNotIn(run_id, pruned.skipped_active_runs)
+            self.assertFalse(any(item.path == str(checkout) for item in pruned.items))
+            self.assertIn(branch, self.branches())
+            self.assertEqual(report_file.read_bytes(), b"Pending research")
+
+            report_file.unlink()
+            control = plan_prune(policy)
+            self.assertTrue(control.ok, control.errors)
+            self.assertEqual(
+                [item.path for item in control.items if item.kind == "git_worktree"],
+                [str(checkout)],
+            )
 
     @unittest.skipUnless(os.name == "posix", "requires symlinks")
     def test_dead_run_clean_worktree_is_removed_and_hydration_target_survives(self) -> None:
