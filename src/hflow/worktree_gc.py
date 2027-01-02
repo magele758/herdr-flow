@@ -1106,7 +1106,9 @@ def _stop_git_plans(
     if not discard_unmerged:
         from . import prune as _prune_mod
 
-        prot_paths, _prot_inodes = _prune_mod._collect_protected_research_destinations(ledger, {})
+        prot_paths, _prot_inodes = _prune_mod._collect_protected_research_destinations(
+            ledger, {}, raise_on_error=True,
+        )
         for prot_p in prot_paths:
             active.add(str(prot_p))
     target = _run_spec(run).get("target_branch") or run.get("target_ref") or "main"
@@ -1229,7 +1231,14 @@ def execute_stop_run(
                         else:
                             lcm = None
                         try:
-                            live_paths, _ = _prune_mod._collect_protected_research_destinations(ledger, {})
+                            try:
+                                live_paths, _ = _prune_mod._collect_protected_research_destinations(
+                                    ledger, {}, raise_on_error=True,
+                                )
+                            except OSError as exc:
+                                report.errors.append(f"live research protection check failed before stop removal: {exc}")
+                                yield None
+                                return
                             yield tuple(str(p) for p in live_paths)
                         finally:
                             if lcm is not None:

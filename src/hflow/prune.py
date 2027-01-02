@@ -2430,6 +2430,7 @@ class _LedgerView:
         manifests: dict[str, _ManifestIndex] | None = None,
         promoted_targets: dict[str, _ShaDestinations] | None = None,
         source_sigs: dict[str, Any] | None = None,
+        corrupt_promotions: int = 0,
     ) -> None:
         self._runs = runs
         self._attempts = attempts
@@ -2437,6 +2438,7 @@ class _LedgerView:
         self._promoted_targets = promoted_targets or {}
         self.sources = sources
         self._source_sigs: dict[str, Any] = dict(source_sigs or {})
+        self._corrupt_promotions: int = max(0, int(corrupt_promotions))
 
     def list_runs(self, limit: int | None = None, **_kwargs: Any) -> list[dict[str, Any]]:
         if limit is None:
@@ -2483,6 +2485,7 @@ class _LedgerView:
             self._manifests = {}
             self._promoted_targets = {}
             self._source_sigs = new_sigs
+            self._corrupt_promotions = 0
             return errors, False
         merged = loaded[0] if len(loaded) == 1 else _combine_ledger_views(loaded)
         self._runs = merged._runs
@@ -2490,6 +2493,7 @@ class _LedgerView:
         self._manifests = merged._manifests
         self._promoted_targets = merged._promoted_targets
         self._source_sigs = new_sigs
+        self._corrupt_promotions = merged._corrupt_promotions
         return errors, False
 
 
@@ -2630,6 +2634,7 @@ def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
                 except (TypeError, ValueError, RecursionError):
                     data = None
                 manifests.setdefault(run_id, {})[manifest_id] = _manifest_entries(data, run_id, manifest_id)
+        corrupt_promotions = 0
         if "events" in table_names:
             for run_id, raw in connection.execute(
                 "SELECT run_id, envelope FROM events WHERE type='research.promoted'"
@@ -2638,8 +2643,10 @@ def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
                 try:
                     event = json.loads(raw)
                 except (TypeError, ValueError, RecursionError):
+                    corrupt_promotions += 1
                     continue
                 if not isinstance(event, dict) or event.get("run_id", run_id) != run_id:
+                    corrupt_promotions += 1
                     continue
                 if event.get("type", "research.promoted") == "research.promoted":
                     targets = _parse_promotion_payload(
@@ -2659,6 +2666,7 @@ def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
         manifests=manifests,
         promoted_targets=promoted_targets,
         source_sigs={_path_key(db_path): stable_sig},
+        corrupt_promotions=corrupt_promotions,
     ), [], False
 
 
@@ -2722,6 +2730,7 @@ def _combine_ledger_views(views: list[_LedgerView]) -> _LedgerView:
         attempts,
         manifests=manifests,
         promoted_targets=promoted_targets,
+        corrupt_promotions=sum(getattr(view, "_corrupt_promotions", 0) for view in views),
     )
 
 
@@ -3549,17 +3558,22 @@ def _scan_evolve(
 def _collect_protected_research_destinations(
     opened: Any,
     extra_targets_by_run: dict[str, _ShaDestinations],
+    *,
+    raise_on_error: bool = False,
 ) -> tuple[set[Path], set[tuple[int, int]]]:
     """Collect ALL recorded promoted research destination paths & live inodes across ALL runs.
 
     Intentionally includes destinations even if their SHA-256 later changed (user edited the
     promoted copy) and even for runs whose ``run_dir`` is absent on disk (including active runs),
-    so prune can never delete a promoted research destination via loose media, rule evidence,
-    UI scratch, or temporary cleanup.
+    so prune, stop, and closeout can never delete a promoted research destination. When
+    ``raise_on_error=True``, raises ``OSError`` on SQLite/ledger read errors or corrupt
+    ``research.promoted`` envelopes so destructive callers fail closed instead of treating a
+    failed read as an empty protection set.
     """
     protected_paths: set[Path] = set()
     protected_inodes: set[tuple[int, int]] = set()
     raw_pairs: set[tuple[str, str]] = set()
+    malformed_envelopes = 0
 
     for targets_map in extra_targets_by_run.values():
         for dests in targets_map.values():
@@ -3585,7 +3599,9 @@ def _collect_protected_research_destinations(
                     runs = opened.list_runs(limit=1_000_000)
                 except TypeError:
                     runs = opened.list_runs()
-            except Exception:
+            except Exception as exc:
+                if raise_on_error:
+                    raise OSError(f"failed reading runs for research protection: {exc}") from exc
                 runs = []
             for row in runs or ():
                 if not isinstance(row, dict):
@@ -3599,7 +3615,50 @@ def _collect_protected_research_destinations(
                 if rid not in seen_rids:
                     seen_rids.add(rid)
                     all_run_ids.append(rid)
-        if hasattr(opened, "list_events"):
+        if hasattr(opened, "_all"):
+            # Query SQLite directly and decode each promotion envelope independently so one
+            # malformed row can never hide valid research.promoted events for the same run.
+            try:
+                rows = opened._all(
+                    "SELECT run_id, envelope FROM events WHERE type = 'research.promoted'",
+                    (),
+                )
+            except Exception as exc:
+                if raise_on_error:
+                    raise OSError(f"failed reading promoted research events: {exc}") from exc
+                rows = []
+            for row in rows or ():
+                try:
+                    rid = str(row["run_id"] or "")
+                    raw_env = row["envelope"]
+                except (KeyError, IndexError, TypeError):
+                    malformed_envelopes += 1
+                    continue
+                try:
+                    event = json.loads(raw_env)
+                except (TypeError, ValueError, RecursionError):
+                    malformed_envelopes += 1
+                    continue
+                if not isinstance(event, dict) or event.get("type", "research.promoted") != "research.promoted":
+                    malformed_envelopes += 1
+                    continue
+                fallback_repo = run_repo_by_id.get(rid, "")
+                if not fallback_repo.strip() and hasattr(opened, "get_run"):
+                    try:
+                        rec = opened.get_run(rid)
+                        if isinstance(rec, dict):
+                            fallback_repo = str(rec.get("repo_path") or "")
+                    except Exception as exc:
+                        if raise_on_error:
+                            raise OSError(f"failed reading run metadata for {rid}: {exc}") from exc
+                        fallback_repo = ""
+                for raw_repo, raw_dest, _sha in _parse_promotion_payload(
+                    event.get("payload"), fallback_repo=fallback_repo,
+                ):
+                    pair = (str(raw_repo or ""), str(raw_dest or "").replace("\\", "/").strip("/"))
+                    if pair[0].strip() and pair[1]:
+                        raw_pairs.add(pair)
+        elif hasattr(opened, "list_events"):
             for rid in all_run_ids:
                 fallback_repo = run_repo_by_id.get(rid, "")
                 if not fallback_repo.strip() and hasattr(opened, "get_run"):
@@ -3607,14 +3666,18 @@ def _collect_protected_research_destinations(
                         rec = opened.get_run(rid)
                         if isinstance(rec, dict):
                             fallback_repo = str(rec.get("repo_path") or "")
-                    except Exception:
+                    except Exception as exc:
+                        if raise_on_error:
+                            raise OSError(f"failed reading run metadata for {rid}: {exc}") from exc
                         fallback_repo = ""
                 try:
                     try:
                         evts = opened.list_events(rid, event_types=["research.promoted"], limit=-1)
                     except TypeError:
                         evts = opened.list_events(rid, event_types=["research.promoted"])
-                except Exception:
+                except Exception as exc:
+                    if raise_on_error:
+                        raise OSError(f"failed reading promoted research events for {rid}: {exc}") from exc
                     continue
                 for event in evts or ():
                     if getattr(event, "type", "") != "research.promoted":
@@ -3625,6 +3688,11 @@ def _collect_protected_research_destinations(
                         pair = (str(raw_repo or ""), str(raw_dest or "").replace("\\", "/").strip("/"))
                         if pair[0].strip() and pair[1]:
                             raw_pairs.add(pair)
+    malformed_envelopes += int(getattr(opened, "_corrupt_promotions", 0) or 0)
+    if malformed_envelopes > 0 and raise_on_error:
+        raise OSError(
+            f"corrupt research.promoted event envelope ({malformed_envelopes} unreadable row(s))"
+        )
 
     try:
         from . import research as research_mod
@@ -3737,7 +3805,14 @@ def _make_research_delete_guard(
                 if blocked:
                     yield "reload_blocked"
                     return
-            live_paths, live_inodes = _collect_protected_research_destinations(opened, {})
+            try:
+                live_paths, live_inodes = _collect_protected_research_destinations(
+                    opened, {}, raise_on_error=True,
+                )
+            except OSError as exc:
+                errors.append(f"live research protection check failed ({target_path}): {exc}")
+                yield "reload_blocked"
+                return
             if (live_paths or live_inodes) and _overlaps_protected_research(
                 target_path, live_paths, live_inodes,
             ):
@@ -4586,7 +4661,13 @@ def _apply_git_gc(
                     errors.extend(reload_errs)
                     if blocked:
                         return None
-                live_paths, _live_inodes = _collect_protected_research_destinations(opened, {})
+                try:
+                    live_paths, _live_inodes = _collect_protected_research_destinations(
+                        opened, {}, raise_on_error=True,
+                    )
+                except OSError as exc:
+                    errors.append(f"live research protection check failed: {exc}")
+                    return None
                 return tuple(str(p) for p in live_paths)
 
             @contextmanager

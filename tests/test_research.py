@@ -2539,17 +2539,22 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         from hflow import delivery, qa_closeout, repo_rules, v1_driver
         from hflow.executor import HerdrFleetWorkerExecutor
 
-        # P0 #1: Literal paths containing brackets (e.g. 'web/[id].tsx') must match literally,
-        # never as a character-class glob authorizing 'web/i.tsx'.
+        # P0 #1: Literal paths containing brackets (e.g. 'web/[id].tsx') match literally,
+        # bracket-only globs (e.g. 'pkg/feature-[ab].py') match their character class (matching
+        # baseline delivery and memory.path_matches_scope), and outside paths are rejected.
         self.assertTrue(qa_closeout._allowed_research_path("web/[id].tsx", ["web/[id].tsx"]))
-        self.assertFalse(qa_closeout._allowed_research_path("web/i.tsx", ["web/[id].tsx"]))
+        self.assertFalse(qa_closeout._allowed_research_path("web/z.tsx", ["web/[id].tsx"]))
+        self.assertTrue(qa_closeout._allowed_research_path("pkg/feature-a.py", ["pkg/feature-[ab].py"]))
+        self.assertFalse(qa_closeout._allowed_research_path("pkg/feature-c.py", ["pkg/feature-[ab].py"]))
         self.assertTrue(delivery._path_in_allowed("web/[id].tsx", ["web/[id].tsx"]))
-        self.assertFalse(delivery._path_in_allowed("web/i.tsx", ["web/[id].tsx"]))
+        self.assertFalse(delivery._path_in_allowed("web/z.tsx", ["web/[id].tsx"]))
+        self.assertTrue(delivery._path_in_allowed("pkg/feature-a.py", ["pkg/feature-[ab].py"]))
+        self.assertFalse(delivery._path_in_allowed("pkg/feature-c.py", ["pkg/feature-[ab].py"]))
 
         wt_br = self._branch_worktree("hf-bracket-literal")
-        self.write(wt_br / "web/i.tsx", "export const x = 1;\n")
+        self.write(wt_br / "web/z.tsx", "export const x = 1;\n")
         br_spec = ExecutionSpec(
-            self.spec.task_id, self.spec.project, str(self.repo), "Bracket literal scope", "Reject web/i.tsx",
+            self.spec.task_id, self.spec.project, str(self.repo), "Bracket literal scope", "Reject web/z.tsx",
             closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=False),
             target_branch="main",
         )
@@ -6762,6 +6767,7 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                 ts_rep = hflow_prune.run_prune(ts_pol, ledger=None, apply=True)
             self.assertTrue(ts_rep.ok, ts_rep.errors)
             self.assertTrue(promoted_ts_file.is_file())
+            self.assertEqual(len(ts_ledger.list_events(ts_run, event_types=["research.promoted"])), 1)
 
         # P1 #6 (a): Real promote_research() <-> Git worktree run_prune() end-to-end lock test!
         # Pause REAL promote_research AFTER atomic_write_contained wrote the destination file and
@@ -7458,3 +7464,335 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         self.assertEqual(sum(1 for f in all_findings if f["status"] == "resolved"), 1)
         self.assertIn("`18` open, `1` resolved", (repo_root / "README.md").read_text(encoding="utf-8"))
         self.assertIn("`18` 项待修、`1` 项已解", (repo_root / "README.zh-CN.md").read_text(encoding="utf-8"))
+
+    def test_vrd_b6c8_all_seven_defects(self):
+        import contextlib
+        import sqlite3
+        from hflow import (
+            delivery as hflow_delivery,
+            memory as hflow_memory,
+            prune as hflow_prune,
+            qa_closeout as hflow_qa,
+            worktree_gc as hflow_wt_gc,
+        )
+
+        # P0 #1: (a) A malformed research.promoted envelope in SQLite MUST NOT hide a valid
+        # research.promoted event for the same run, and stop --apply MUST fail closed on corrupt
+        # promotion rows instead of treating a failed read as empty!
+        wt_cor = self._branch_worktree("hf-corrupt-promo-stop")
+        self.write(wt_cor / ".gitignore", "custom-cor/\n")
+        self.git("add", ".gitignore", cwd=wt_cor)
+        self.git("commit", "-qm", "Add custom-cor gitignore", cwd=wt_cor)
+        self.git("merge", "--ff-only", "hf-corrupt-promo-stop", cwd=self.repo)
+
+        cor_home = self.root / "corrupt-promo-home"
+        cor_ledger = Ledger(db_path=cor_home / "ledger.db", runs_root=cor_home / "runs")
+        cor_run = "run-corrupt-promo"
+        cor_ledger.create_run(self.spec, run_id=cor_run, base_sha=self.base)
+        cor_ledger.register_attempt(
+            cor_run, "task-cor", "att-cor", runner="codex", role="worker",
+            work_dir=str(wt_cor), branch="hf-corrupt-promo-stop", status="completed",
+        )
+        cor_ledger.update_run_status(
+            cor_run, "awaiting_closeout",
+            summary={"work_dir": str(wt_cor), "work_branch": "hf-corrupt-promo-stop"},
+        )
+        cor_dest = wt_cor / "custom-cor" / "findings.md"
+        cor_dest.parent.mkdir(parents=True, exist_ok=True)
+        cor_bytes = b"# Valid Promoted Findings Alongside Corrupt Row\n"
+        cor_dest.write_bytes(cor_bytes)
+        cor_ledger.append_event(
+            cor_run, "research.promoted", "coordinator",
+            payload={
+                "repo_root": str(wt_cor),
+                "promoted_files": ["custom-cor/findings.md"],
+                "sha256s": [hashlib.sha256(cor_bytes).hexdigest()],
+            },
+        )
+        # Inject one malformed JSON envelope for the SAME run!
+        with contextlib.closing(sqlite3.connect(cor_ledger.db_path)) as c_bad:
+            c_bad.execute(
+                "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (cor_run, 9999, "evt-corrupt-1", "research.promoted", "", "", "", "{not-valid-json"),
+            )
+            c_bad.commit()
+        # Non-strict scan still decodes the valid row (not hidden by corrupt row!)
+        non_strict_paths, _ = hflow_prune._collect_protected_research_destinations(
+            cor_ledger, {}, raise_on_error=False,
+        )
+        self.assertIn(cor_dest.resolve(), non_strict_paths)
+        # Strict stop --apply FAILS CLOSED and preserves wt_cor + findings.md!
+        cor_stop = hflow_wt_gc.execute_stop_run(
+            cor_ledger, cor_run, runs_dirs=[cor_home / "runs"], discard_unmerged=False,
+            list_terminals_fn=lambda: [],
+        )
+        self.assertFalse(cor_stop.ok)
+        self.assertTrue(wt_cor.is_dir())
+        self.assertEqual(cor_dest.read_bytes(), cor_bytes)
+        ro_view, ro_errs, ro_blocked = hflow_prune._read_only_ledger(cor_home / "ledger.db")
+        self.assertFalse(ro_blocked, ro_errs)
+        self.assertGreaterEqual(getattr(ro_view, "_corrupt_promotions", 0), 1)
+        with self.assertRaisesRegex(OSError, "corrupt research.promoted"):
+            hflow_prune._collect_protected_research_destinations(ro_view, {}, raise_on_error=True)
+
+        # P1 #6 (stop live removal guard): Start with a CLEAN worktree (plan action='remove'),
+        # inject a late promotion right after _registrations (before _stop_remove_guard runs),
+        # and verify _stop_remove_guard catches it under LOCK_EX and keeps the worktree!
+        wt_st_late = self._branch_worktree("hf-stop-live-guard")
+        self.write(wt_st_late / ".gitignore", "custom-stlate/\n")
+        self.git("add", ".gitignore", cwd=wt_st_late)
+        self.git("commit", "-qm", "Add custom-stlate gitignore", cwd=wt_st_late)
+        self.git("merge", "--ff-only", "hf-stop-live-guard", cwd=self.repo)
+        stl_file = wt_st_late / "custom-stlate" / "late.md"
+        stl_file.parent.mkdir(parents=True, exist_ok=True)
+        stl_bytes = b"# Late Stop Guard Promotion\n"
+        stl_file.write_bytes(stl_bytes)
+
+        stl_home = self.root / "stop-live-guard-home"
+        stl_ledger = Ledger(db_path=stl_home / "ledger.db", runs_root=stl_home / "runs")
+        stl_run = "run-stop-live-guard"
+        stl_ledger.create_run(self.spec, run_id=stl_run, base_sha=self.base)
+        stl_ledger.register_attempt(
+            stl_run, "task-stl", "att-stl", runner="codex", role="worker",
+            work_dir=str(wt_st_late), branch="hf-stop-live-guard", status="completed",
+        )
+        stl_ledger.update_run_status(
+            stl_run, "awaiting_closeout",
+            summary={"work_dir": str(wt_st_late), "work_branch": "hf-stop-live-guard"},
+        )
+        stl_plan = hflow_wt_gc.plan_stop_run(
+            stl_ledger, stl_run, runs_dirs=[stl_home / "runs"], discard_unmerged=False,
+        )
+        self.assertTrue(
+            any(p.worktree_path == str(wt_st_late.resolve()) and p.action == "remove" for p in stl_plan.git_gc.plans),
+            [p.to_dict() for p in stl_plan.git_gc.plans],
+        )
+        real_wt_regs = hflow_wt_gc._registrations
+        real_apply_run_gc = hflow_wt_gc.apply_run_git_gc
+        stl_state = {"in_apply": False, "reg_calls": 0, "injected": False}
+
+        def wrap_stl_apply(*args, **kwargs):
+            stl_state["in_apply"] = True
+            try:
+                return real_apply_run_gc(*args, **kwargs)
+            finally:
+                stl_state["in_apply"] = False
+
+        def wrap_stl_regs(repo_arg):
+            res = real_wt_regs(repo_arg)
+            if stl_state["in_apply"]:
+                stl_state["reg_calls"] += 1
+                if stl_state["reg_calls"] == 2 and not stl_state["injected"]:
+                    stl_state["injected"] = True
+                    stl_ledger.append_event(
+                        stl_run, "research.promoted", "coordinator",
+                        payload={
+                            "repo_root": str(wt_st_late),
+                            "promoted_files": ["custom-stlate/late.md"],
+                            "sha256s": [hashlib.sha256(stl_bytes).hexdigest()],
+                        },
+                    )
+            return res
+
+        with (
+            patch.object(hflow_wt_gc, "apply_run_git_gc", side_effect=wrap_stl_apply),
+            patch.object(hflow_wt_gc, "_registrations", side_effect=wrap_stl_regs),
+        ):
+            stl_exec = hflow_wt_gc.execute_stop_run(
+                stl_ledger, stl_run, runs_dirs=[stl_home / "runs"], discard_unmerged=False,
+                list_terminals_fn=lambda: [],
+            )
+        self.assertTrue(stl_state["injected"])
+        self.assertTrue(wt_st_late.is_dir())
+        self.assertEqual(stl_file.read_bytes(), stl_bytes)
+        self.assertTrue(any("active_path" in e for e in stl_exec.errors), stl_exec.errors)
+
+        # P0 #2: Run-scoped closeout --apply preserves BOTH secondary AND primary worktrees
+        # containing a ledger-recorded promoted destination under a Git-ignored one-off --research-dir!
+        # (a) Secondary worktree via cli._build_run_cleanup_fn:
+        wt_sec = self._branch_worktree("hf-close-sec-promo")
+        self.write(wt_sec / ".gitignore", "custom-sec/\n")
+        self.git("add", ".gitignore", cwd=wt_sec)
+        self.git("commit", "-qm", "Add custom-sec gitignore", cwd=wt_sec)
+        self.git("merge", "--ff-only", "hf-close-sec-promo", cwd=self.repo)
+        sec_home = self.root / "close-sec-promo-home"
+        sec_ledger = Ledger(db_path=sec_home / "ledger.db", runs_root=sec_home / "runs")
+        sec_run = "run-close-sec-promo"
+        sec_ledger.create_run(self.spec, run_id=sec_run, base_sha=self.base)
+        sec_ledger.register_attempt(
+            sec_run, "task-sec", "att-sec", runner="codex", role="worker",
+            work_dir=str(wt_sec), branch="hf-close-sec-promo", status="completed",
+        )
+        sec_art = sec_ledger.run_dir(sec_run) / "sec-report.md"
+        sec_art.parent.mkdir(parents=True, exist_ok=True)
+        sec_art.write_text("# Secondary One-Off Promoted Report\n", encoding="utf-8")
+        hflow_memory.SharedMemory(sec_ledger).publish_artifact(
+            sec_run, "task-sec", "att-sec", base_sha=self.base, subject_sha=self.base,
+            files=[("report", sec_art)],
+        )
+        sec_p = research.promote_research(
+            wt_sec, topic_ref="sec-oneoff", create_topic=True, date="2027-01-13",
+            from_run=sec_run, cli_research_dir="custom-sec", ledger=sec_ledger, home=sec_home,
+        )
+        self.assertTrue(sec_p["ok"])
+        sec_dest = wt_sec / "custom-sec/2027-01-13-sec-oneoff/sec-report.md"
+        # Edit promoted copy after promotion to verify even post-promotion edits are preserved!
+        sec_dest.write_text("# Post-Promotion Edited Copy\n", encoding="utf-8")
+        sec_cleanup = cli._build_run_cleanup_fn(
+            sec_ledger.list_attempts(sec_run),
+            repo_path=str(self.repo), main_work_dir=None,
+            ledger=sec_ledger, run=sec_ledger.get_run(sec_run),
+            research_policy=ResearchPolicy(),
+        )
+        sec_res = sec_cleanup()
+        self.assertTrue(sec_res["ok"], sec_res)
+        self.assertIn(str(wt_sec.resolve()), sec_res["preserved_worktrees"])
+        self.assertTrue(wt_sec.is_dir())
+        self.assertEqual(sec_dest.read_text(encoding="utf-8"), "# Post-Promotion Edited Copy\n")
+
+        # (b) Primary worktree via qa_closeout.run_closeout(..., apply=True):
+        wt_pri = self._branch_worktree("hf-close-pri-promo")
+        self.write(wt_pri / ".gitignore", "custom-pri/\n")
+        self.write(wt_pri / "app_pri.txt", "change\n")
+        self.git("add", ".gitignore", "app_pri.txt", cwd=wt_pri)
+        self.git("commit", "-qm", "Add primary worktree change and gitignore", cwd=wt_pri)
+        pri_home = self.root / "close-pri-promo-home"
+        pri_ledger = Ledger(db_path=pri_home / "ledger.db", runs_root=pri_home / "runs")
+        pri_run = "run-close-pri-promo"
+        pri_ledger.create_run(self.spec, run_id=pri_run, base_sha=self.base)
+        pri_ledger.register_attempt(
+            pri_run, "task-pri", "att-pri", runner="codex", role="worker",
+            work_dir=str(wt_pri), branch="hf-close-pri-promo", status="completed",
+        )
+        pri_art = pri_ledger.run_dir(pri_run) / "pri-report.md"
+        pri_art.parent.mkdir(parents=True, exist_ok=True)
+        pri_art.write_text("# Primary One-Off Promoted Report\n", encoding="utf-8")
+        hflow_memory.SharedMemory(pri_ledger).publish_artifact(
+            pri_run, "task-pri", "att-pri", base_sha=self.base, subject_sha=self.base,
+            files=[("report", pri_art)],
+        )
+        pri_p = research.promote_research(
+            wt_pri, topic_ref="pri-oneoff", create_topic=True, date="2027-01-13",
+            from_run=pri_run, cli_research_dir="custom-pri", ledger=pri_ledger, home=pri_home,
+        )
+        self.assertTrue(pri_p["ok"])
+        pri_dest = wt_pri / "custom-pri/2027-01-13-pri-oneoff/pri-report.md"
+        pri_spec = ExecutionSpec(
+            "task-pri", self.spec.project, str(self.repo), "Primary closeout promo shield", "Test",
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=True),
+            target_branch="main",
+        )
+        pri_close = run_closeout(
+            pri_spec, repo_path=str(self.repo), work_dir=str(wt_pri),
+            work_branch="hf-close-pri-promo", target_branch="main",
+            apply=True, ledger=pri_ledger, run_id=pri_run,
+        )
+        self.assertTrue(pri_close.ok, pri_close.summary)
+        self.assertFalse(pri_close.cleaned_worktrees)
+        self.assertTrue(wt_pri.is_dir())
+        self.assertTrue(pri_dest.is_file())
+
+        # P1 #6 (qa_closeout trailing-space primary worktree attempt lookup):
+        if os.sep == "/":
+            wt_qa_sp = self.root / "wt-qa-space "
+            self.git("worktree", "add", "-b", "hf-qa-space", str(wt_qa_sp), "HEAD")
+            self.write(wt_qa_sp / ".gitignore", "docs/research/2027-01-13-qasp/\n")
+            self.write(wt_qa_sp / "qa_code.txt", "ok\n")
+            self.git("add", ".gitignore", "qa_code.txt", cwd=wt_qa_sp)
+            self.git("commit", "-qm", "Code commit on spaced worktree", cwd=wt_qa_sp)
+            # Git-ignored research file inside spaced primary worktree triggers qa_closeout salvage!
+            self.write(wt_qa_sp / "docs/research/2027-01-13-qasp/ignored-note.md", "# Ignored QA Spaced\n")
+            qasp_home = self.root / "qa-space-home"
+            qasp_ledger = Ledger(db_path=qasp_home / "ledger.db", runs_root=qasp_home / "runs")
+            qasp_run = "run-qa-space"
+            qasp_ledger.create_run(self.spec, run_id=qasp_run, base_sha=self.base)
+            qasp_ledger.register_attempt(
+                qasp_run, "task-qasp", "att-qasp-exact", runner="codex", role="worker",
+                work_dir=str(wt_qa_sp), branch="hf-qa-space", status="completed",
+            )
+            qasp_spec = ExecutionSpec(
+                "task-qasp", self.spec.project, str(self.repo), "QA spaced lookup", "Test",
+                closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=True),
+                target_branch="main",
+            )
+            qasp_res = run_closeout(
+                qasp_spec, repo_path=str(self.repo), work_dir=str(wt_qa_sp),
+                work_branch="hf-qa-space", target_branch="main",
+                apply=True, ledger=qasp_ledger, run_id=qasp_run,
+            )
+            self.assertTrue(qasp_res.ok, qasp_res.summary)
+            qasp_manifests = qasp_ledger.list_manifests(qasp_run)
+            self.assertTrue(
+                any(m.attempt_id == "att-qasp-exact" for m in qasp_manifests),
+                [(m.manifest_id, m.attempt_id) for m in qasp_manifests],
+            )
+
+        # P0 #3: research init --doc SUMMARY.md/notes.md fails closed BEFORE dry_run and apply!
+        for dry_flag in (True, False):
+            with self.assertRaisesRegex(research.ResearchPathError, "SUMMARY.md"):
+                research.init_topic(
+                    self.repo, slug="sum-nest", date="2027-01-13",
+                    docs=["SUMMARY.md/notes.md"], dry_run=dry_flag,
+                )
+        self.assertFalse((self.repo / "docs/research/2027-01-13-sum-nest").exists())
+
+        # P0 #4: Empty research mountpoint on a distinct st_dev MUST NOT query the parent mount's
+        # case sensitivity via swapped mountpoint name in parent directory!
+        empty_mount_ws = self.root / "empty-mount-ws"
+        empty_mount_res = empty_mount_ws / "docs" / "research"
+        empty_mount_res.mkdir(parents=True)
+        real_lstat_em = os.lstat
+        empty_mount_res_str = str(empty_mount_res.resolve())
+        probed_paths: list[str] = []
+
+        def spy_empty_mount_lstat(p, *args, **kwargs):
+            ps = str(p)
+            probed_paths.append(ps)
+            st = real_lstat_em(p, *args, **kwargs)
+            if ps == empty_mount_res_str:
+                # Mountpoint itself has child filesystem st_dev=88888, while parent has host st_dev!
+                return os.stat_result((st.st_mode, st.st_ino, 88888, st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+            return st
+
+        with patch.object(os, "lstat", side_effect=spy_empty_mount_lstat):
+            _ = research._fs_is_case_insensitive(empty_mount_res)
+        self.assertFalse(
+            any(p.endswith("/docs/RESEARCH") for p in probed_paths),
+            probed_paths,
+        )
+
+        # P0 #5: Bracket-only glob scope ('pkg/feature-[ab].py') matches 'pkg/feature-a.py'
+        # (and rejects 'pkg/feature-c.py') across delivery._path_in_allowed, qa_closeout, AND
+        # DeliveryEngine._commit_worktree selective staging!
+        self.assertTrue(hflow_delivery._path_in_allowed("pkg/feature-a.py", ["pkg/feature-[ab].py"]))
+        self.assertFalse(hflow_delivery._path_in_allowed("pkg/feature-c.py", ["pkg/feature-[ab].py"]))
+        self.assertTrue(hflow_qa._allowed_research_path("pkg/feature-a.py", ["pkg/feature-[ab].py"]))
+        self.assertFalse(hflow_qa._allowed_research_path("pkg/feature-c.py", ["pkg/feature-[ab].py"]))
+
+        wt_bg = self._branch_worktree("hf-bracket-glob-deliv")
+        base_bg = self.git("rev-parse", "HEAD", cwd=wt_bg).strip()
+        self.write(wt_bg / "pkg/feature-a.py", "def a(): return 1\n")
+        self.write(wt_bg / "unrelated.txt", "do not commit\n")
+        bg_home = self.root / "bracket-glob-home"
+        bg_ledger = Ledger(db_path=bg_home / "ledger.db", runs_root=bg_home / "runs")
+        bg_eng = hflow_delivery.DeliveryEngine(ledger=bg_ledger)
+        bg_spec = ExecutionSpec(
+            "task-bg", self.spec.project, str(self.repo), "Bracket glob delivery", "Test",
+            paths=["pkg/feature-[ab].py"],
+            target_branch="main",
+        )
+        bg_res = hflow_delivery.DeliveryResult(
+            delivery_id="dlv-bg", run_id="run-bg", repo_path=str(self.repo),
+        )
+        bg_ok, bg_err = bg_eng._commit_worktree(bg_spec, str(wt_bg), bg_res, selective=True)
+        self.assertTrue(bg_ok, bg_err)
+        new_sha = self.git("rev-parse", "HEAD", cwd=wt_bg).strip()
+        self.assertNotEqual(new_sha, base_bg)
+        committed_files = self.git("diff", "--name-only", base_bg, new_sha, cwd=wt_bg).splitlines()
+        self.assertEqual(committed_files, ["pkg/feature-a.py"])
+        self.assertIn("unrelated.txt", self.git("status", "--porcelain", cwd=wt_bg))
+
+        # P2 #7: Both READMEs explicitly name DG-05 as the resolved baseline finding!
+        repo_root = Path(__file__).resolve().parent.parent
+        self.assertIn("`DG-05`", (repo_root / "README.md").read_text(encoding="utf-8"))
+        self.assertIn("`DG-05`", (repo_root / "README.zh-CN.md").read_text(encoding="utf-8"))

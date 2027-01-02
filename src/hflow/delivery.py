@@ -381,10 +381,9 @@ def _path_in_allowed(rel_path: str, allowed_paths: list[str]) -> bool:
             or ".." in Path(pat).parts
         ):
             return False
-        if "\\" in pat or not any(ch in pat for ch in "*?"):
-            literal_patterns.append(pat)
-        else:
+        if "\\" not in pat and any(ch in pat for ch in "*?["):
             glob_patterns.append(pat)
+        literal_patterns.append(pat)
     from . import memory
     if glob_patterns:
         try:

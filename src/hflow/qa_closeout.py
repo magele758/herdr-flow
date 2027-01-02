@@ -1387,10 +1387,9 @@ def _allowed_research_path(rel_path: str, allowed_paths: list[str]) -> bool:
             or ".." in Path(pat).parts
         ):
             return False
-        if "\\" in pat or not any(ch in pat for ch in "*?"):
-            literal_patterns.append(pat)
-        else:
+        if "\\" not in pat and any(ch in pat for ch in "*?["):
             glob_patterns.append(pat)
+        literal_patterns.append(pat)
     from . import memory
     if glob_patterns:
         try:
@@ -1740,10 +1739,41 @@ def run_closeout(
             elif not _primary_worktree_safe_to_remove():
                 result.cleaned_worktrees = False
             else:
-                force = ["--force"] if allowed_paths is None else []
-                require("git", "worktree", "remove", *force, str(work))
-                result.cleaned_worktrees = True
-                require("git", "worktree", "prune")
+                from contextlib import nullcontext
+                from . import ledger as _ledger_mod, prune as _prune_mod, worktree_gc as _wt_gc
+
+                lock_db = getattr(eff_ledger, "db_path", None) if eff_ledger is not None else None
+                lock_cm = (
+                    _ledger_mod.ledger_io_lock([Path(lock_db)], exclusive=True)
+                    if lock_db is not None
+                    else nullcontext()
+                )
+                try:
+                    with lock_cm:
+                        if eff_ledger is not None:
+                            prot_paths, _ = _prune_mod._collect_protected_research_destinations(
+                                eff_ledger, {}, raise_on_error=True,
+                            )
+                            if any(_wt_gc._overlaps(work, p) for p in prot_paths):
+                                record_research_note(
+                                    f"Preserved primary worktree {work}: contains ledger-recorded promoted research destination"
+                                )
+                                result.cleaned_worktrees = False
+                                prot_blocked = True
+                            else:
+                                prot_blocked = False
+                        else:
+                            prot_blocked = False
+                        if not prot_blocked:
+                            force = ["--force"] if allowed_paths is None else []
+                            require("git", "worktree", "remove", *force, str(work))
+                            result.cleaned_worktrees = True
+                            require("git", "worktree", "prune")
+                except OSError as exc:
+                    record_research_note(
+                        f"Preserved primary worktree {work}: promoted research check failed ({exc})"
+                    )
+                    result.cleaned_worktrees = False
         branch = result.work_branch
         if (branch and branch != result.target_branch and branch.startswith(("hf-", "opc/"))
                 and result.status == "merged" and (work == repo or result.cleaned_worktrees)):

@@ -467,8 +467,10 @@ def _validate_topic_subpath(raw: str, *, allow_nested: bool = True, forbid_summa
         raise ResearchPathError(f"Subpath must not include drive prefix: {raw!r}")
     if not allow_nested and len(parts) > 1:
         raise ResearchPathError(f"Nested path is not allowed here: {raw!r}")
-    if forbid_summary and len(parts) == 1 and parts[0].lower() == SUMMARY_FILENAME.lower():
-        raise ResearchPathError(f"Target filename must not overwrite {SUMMARY_FILENAME}")
+    if forbid_summary and parts[0].lower() == SUMMARY_FILENAME.lower():
+        raise ResearchPathError(
+            f"Target path must not overwrite or nest under {SUMMARY_FILENAME}: {raw!r}"
+        )
     return tuple(parts)
 
 
@@ -3996,7 +3998,8 @@ def _fs_is_case_insensitive(path: Path) -> bool:
                 continue
     except OSError:
         pass
-    # Fallback: check ancestor names ONLY while staying on the exact same st_dev mount.
+    # Fallback: check ancestor names ONLY while BOTH cand AND cand.parent stay on the exact
+    # same st_dev mount (looking up cand.with_name(swapped) queries cand.parent's filesystem!).
     for cand in (probe_dir, *probe_dir.parents):
         name = cand.name
         if not name or not any("A" <= ch <= "Z" or "a" <= ch <= "z" for ch in name):
@@ -4005,6 +4008,9 @@ def _fs_is_case_insensitive(path: Path) -> bool:
         if swapped == name:
             continue
         try:
+            parent_st = os.lstat(cand.parent)
+            if parent_st.st_dev != dir_st.st_dev:
+                break
             st1 = os.lstat(cand)
             if st1.st_dev != dir_st.st_dev:
                 break
@@ -4189,7 +4195,9 @@ def _init_topic_locked(
         effective_validated_docs.append(doc_parts)
     # Reject file-vs-directory conflicts among existing docs and requested stubs (e.g., 'Notes'
     # alongside 'notes/details.md' on a case-insensitive or Unicode-normalizing volume) BEFORE dry_run.
-    file_part_keys: dict[tuple[str, ...], str] = {}
+    file_part_keys: dict[tuple[str, ...], str] = {
+        (_fs_rel_key(SUMMARY_FILENAME, ci_fs=ci_fs),): SUMMARY_FILENAME,
+    }
     dir_prefix_keys: dict[tuple[str, ...], str] = {}
     for rel in sorted(effective_doc_rels):
         key_parts = tuple(_fs_rel_key(seg, ci_fs=ci_fs) for seg in rel.split("/"))

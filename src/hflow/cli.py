@@ -2881,10 +2881,36 @@ def _build_run_cleanup_fn(
                         continue
                     if message:
                         research_notes.append(message)
-                    res = subprocess.run(
-                        ["git", "-C", str(repo), "worktree", "remove", "--force", "--", str(worktree)],
-                        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+                    from contextlib import nullcontext
+                    from . import ledger as _ledger_mod, prune as _prune_mod, worktree_gc as _wt_gc
+
+                    lock_db = getattr(ledger, "db_path", None)
+                    lock_cm = (
+                        _ledger_mod.ledger_io_lock([Path(lock_db)], exclusive=True)
+                        if lock_db is not None
+                        else nullcontext()
                     )
+                    try:
+                        with lock_cm:
+                            prot_paths, _ = _prune_mod._collect_protected_research_destinations(
+                                ledger, {}, raise_on_error=True,
+                            )
+                            if any(_wt_gc._overlaps(worktree, p) for p in prot_paths):
+                                msg = f"工作树 {worktree} 含已沉淀研究目标，已保留"
+                                research_notes.append(msg)
+                                preserved_worktrees.append(str(worktree))
+                                continue
+                            res = subprocess.run(
+                                ["git", "-C", str(repo), "worktree", "remove", "--force", "--", str(worktree)],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+                                timeout=60,
+                            )
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        msg = f"工作树 {worktree} 的已沉淀研究校验失败，已保留：{exc}"
+                        errors.append(msg)
+                        research_notes.append(msg)
+                        preserved_worktrees.append(str(worktree))
+                        continue
                     if res.returncode != 0:
                         errors.append(f"worktree {worktree}: {(res.stderr or res.stdout).strip()}")
                     else:
