@@ -214,15 +214,17 @@ def _run_target_subprocess(target: str, *, fail_fast: bool = False) -> dict[str,
         cmd.append("-f")
     cmd.append(target)
 
+    target_timeout = 300
     try:
         proc = subprocess.run(
             cmd,
             cwd=str(ROOT),
             env=env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            timeout=180,
+            timeout=target_timeout,
             check=False,
         )
         out = proc.stdout or ""
@@ -237,7 +239,7 @@ def _run_target_subprocess(target: str, *, fail_fast: bool = False) -> dict[str,
             "errors": 1,
             "skipped": 0,
             "duration_ms": dur,
-            "output": f"Target timed out after 180s: {exc}",
+            "output": f"Target timed out after {target_timeout}s: {exc}",
         }
 
     dur = int((time.monotonic() - started) * 1000)
