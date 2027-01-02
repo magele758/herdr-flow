@@ -4005,6 +4005,65 @@ def init_topic(
     topic_parts = (*research_parts, topic_id)
     verify_contained_dir_nofollow(resolution.workspace_root, topic_parts)
 
+    validated_docs: list[tuple[str, ...]] = []
+    for doc_name in docs:
+        doc_parts = _validate_topic_subpath(doc_name, allow_nested=True, forbid_summary=True)
+        validated_docs.append(doc_parts)
+
+    from contextlib import nullcontext
+
+    eff_home = _effective_home(home, os.environ if env is None else env)
+    lock_cm: Any = (
+        nullcontext()
+        if dry_run
+        else _research_repo_lock(resolution.workspace_root, eff_home=eff_home)
+    )
+    with lock_cm:
+        return _init_topic_locked(
+            resolution=resolution,
+            norm_slug=norm_slug,
+            date_str=date_str,
+            requested_status=requested_status,
+            topic_id=topic_id,
+            research_parts=research_parts,
+            topic_parts=topic_parts,
+            validated_docs=validated_docs,
+            title=title,
+            tags=tags,
+            summary=summary,
+            run_id=run_id,
+            reuse=reuse,
+            dry_run=dry_run,
+            spec_policy=spec_policy,
+            home=home,
+            env=env,
+            ledger=ledger,
+            formation=formation,
+        )
+
+
+def _init_topic_locked(
+    *,
+    resolution: ResearchRootResolution,
+    norm_slug: str,
+    date_str: str,
+    requested_status: str,
+    topic_id: str,
+    research_parts: tuple[str, ...],
+    topic_parts: tuple[str, ...],
+    validated_docs: list[tuple[str, ...]],
+    title: str,
+    tags: Sequence[str],
+    summary: str,
+    run_id: str,
+    reuse: bool,
+    dry_run: bool,
+    spec_policy: Any,
+    home: Path | None,
+    env: Mapping[str, str] | None,
+    ledger: Any,
+    formation: str,
+) -> dict[str, Any]:
     existed, is_sym = _lstat_contained_exists(resolution.workspace_root, topic_parts)
     if is_sym:
         raise ResearchPathError(f"Topic path is a symbolic link: {'/'.join(topic_parts)}")
@@ -4012,11 +4071,6 @@ def init_topic(
         raise ResearchConflictError(
             f"Research topic already exists: {resolution.relative_dir}/{topic_id} (pass --reuse to update)"
         )
-
-    validated_docs: list[tuple[str, ...]] = []
-    for doc_name in docs:
-        doc_parts = _validate_topic_subpath(doc_name, allow_nested=True, forbid_summary=True)
-        validated_docs.append(doc_parts)
 
     existing_fm: dict[str, Any] = {}
     existing_body = ""
@@ -4143,12 +4197,18 @@ def init_topic(
         if not prosp_init_derived_title:
             first_md = next((d for d in prosp_init_docs if d.lower().endswith(".md")), "")
             if first_md:
+                stub_rels = {"/".join(parts) for parts in validated_docs}
+                raw_md = ""
                 try:
                     raw_md = read_regular_contained(
                         resolution.workspace_root, (*topic_parts, *first_md.split("/")),
                         max_bytes=256 * 1024,
                     ).decode("utf-8", errors="replace")
-                except (FileNotFoundError, ResearchPathError):
+                except FileNotFoundError:
+                    if first_md in stub_rels:
+                        stem_title = Path(first_md).stem.replace("-", " ").replace("_", " ").title()
+                        raw_md = f"# {stem_title}\n"
+                except ResearchPathError:
                     raw_md = ""
                 if raw_md:
                     md_fm, md_body = parse_frontmatter(raw_md)
@@ -4198,8 +4258,28 @@ def init_topic(
                     f"Atomic exchange unavailable for conflict-checked update of {resolution.relative_dir}/{preflight_index_leaf}"
                 )
 
-    mkdir_contained_nofollow(resolution.workspace_root, topic_parts)
-    atomic_write_contained(resolution.workspace_root, (*topic_parts, SUMMARY_FILENAME), summary_content)
+    if not reuse:
+        # Atomically claim the brand-new topic directory at the VFS level (and publish SUMMARY.md
+        # exclusively) so concurrent non-reuse init calls can never overwrite each other's content.
+        mkdir_contained_nofollow(resolution.workspace_root, research_parts)
+        rroot_fd = _open_dir_chain_nofollow(resolution.workspace_root, research_parts)
+        try:
+            try:
+                os.mkdir(topic_id, dir_fd=rroot_fd)
+            except FileExistsError as exc:
+                raise ResearchConflictError(
+                    f"Research topic already exists: {resolution.relative_dir}/{topic_id} (pass --reuse to update)"
+                ) from exc
+        finally:
+            os.close(rroot_fd)
+    else:
+        mkdir_contained_nofollow(resolution.workspace_root, topic_parts)
+    atomic_write_contained(
+        resolution.workspace_root,
+        (*topic_parts, SUMMARY_FILENAME),
+        summary_content,
+        exclusive=(not reuse),
+    )
     for doc_parts in validated_docs:
         full_doc_parts = (*topic_parts, *doc_parts)
         try:
@@ -4207,7 +4287,12 @@ def init_topic(
             os.close(fd)
         except FileNotFoundError:
             stem_title = Path(doc_parts[-1]).stem.replace("-", " ").replace("_", " ").title()
-            atomic_write_contained(resolution.workspace_root, full_doc_parts, f"# {stem_title}\n")
+            try:
+                atomic_write_contained(
+                    resolution.workspace_root, full_doc_parts, f"# {stem_title}\n", exclusive=True,
+                )
+            except ResearchConflictError:
+                pass
 
     index_res = sync_index(
         resolution.workspace_root,
@@ -5568,10 +5653,24 @@ def _execute_promote_phases_2_and_3(
         if not prospective_summary.endswith("\n"):
             prospective_summary += "\n"
 
+    will_write_summary = (has_sum or topic_created) and (meta_changed or not has_sum_on_disk)
+    eff_summary_bytes = (
+        prospective_summary.encode("utf-8")
+        if will_write_summary
+        else (raw_summary_disk.encode("utf-8") if has_sum_on_disk else b"")
+    )
     prosp_summary_readable = bool(
         (has_sum or topic_created)
-        and len(prospective_summary.encode("utf-8")) <= MAX_TEXT_READ_BYTES
+        and len(eff_summary_bytes) <= MAX_TEXT_READ_BYTES
     )
+    topic_dir_date = ""
+    _tdm = _DATE_PREFIX_RE.fullmatch(topic_id)
+    if _tdm:
+        try:
+            date_cls.fromisoformat(_tdm.group(1))
+            topic_dir_date = _tdm.group(1)
+        except ValueError:
+            pass
     prosp_status = (
         _scalar_str(updated_fm.get("status")).lower()
         if prosp_summary_readable
@@ -5630,7 +5729,7 @@ def _execute_promote_phases_2_and_3(
     prospective_topic = TopicRecord(
         topic_id=topic_id,
         slug=topic_slug,
-        date=(_scalar_str(updated_fm.get("date")) if prosp_summary_readable else "") or topic_date,
+        date=(_scalar_str(updated_fm.get("date")) if prosp_summary_readable else "") or topic_dir_date,
         title=prosp_title,
         status=prosp_status,
         summary=prosp_summary,
@@ -5818,7 +5917,6 @@ def _execute_promote_phases_2_and_3(
             home=eff_home,
         )
 
-    will_write_summary = (has_sum or topic_created) and (meta_changed or not has_sum_on_disk)
     # Hold the shared ledger I/O lock across file publication + research.promoted SQLite commits
     # so concurrent prune --apply (which holds LOCK_EX around its final live check + delete) can
     # never race between writing destination files and committing their SQLite protection events.
@@ -5835,7 +5933,7 @@ def _execute_promote_phases_2_and_3(
             lock_db_path = Path(eff_home).expanduser().resolve() / "ledger.db"
         else:
             lock_db_path = ledger_mod.default_ledger_path()
-        if lock_db_path is not None and lock_db_path.parent.is_dir():
+        if lock_db_path is not None:
             promo_lock_cm = ledger_mod.ledger_io_lock(lock_db_path, exclusive=False)
 
     event_ids: list[str] = []

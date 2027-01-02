@@ -6490,3 +6490,428 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         out_ascii_lbl = idx.read_text(encoding="utf-8")
         self.assertIn("keep-ascii-ws-link-label", out_ascii_lbl)
         self.assertIn("2027-01-09-hiddoc", out_ascii_lbl)
+
+    def test_vrd_3138_all_six_defects(self):
+        import threading
+        from hflow import (
+            memory as hflow_memory,
+            prune as hflow_prune,
+            worktree_gc as hflow_wt_gc,
+        )
+
+        # P0 #1: promote_research replacing SUMMARY.md with >16 MiB when old frontmatter date
+        # (2027-01-05) differs from directory date (2027-01-01): preflight MUST use dir_date
+        # (2027-01-01), NOT old frontmatter date (2027-01-05), so a stale INDEX.md with 2027-01-05
+        # still triggers the atomic-exchange probe BEFORE overwriting SUMMARY.md!
+        dd_topic = self.repo / "docs/research/2027-01-01-datedrift"
+        orig_dd_sum = (
+            "---\nschema_version: 1\ntopic_id: 2027-01-01-datedrift\n"
+            "title: Datedrift\ndate: 2027-01-05\nstatus: active\n"
+            "summary: \"\"\n---\n# Datedrift\n"
+        )
+        dd_sum_path = self.write(dd_topic / "SUMMARY.md", orig_dd_sum)
+        # Craft a valid stale INDEX.md whose row matches what a buggy preview with old date
+        # 2027-01-05 (and unreadable SUMMARY.md) would render:
+        cur_topics, _ = research._scan_topics(research.resolve_research_root(self.repo))
+        stale_topics = [t for t in cur_topics if t.topic_id != "2027-01-01-datedrift"]
+        stale_topics.append(research.TopicRecord(
+            topic_id="2027-01-01-datedrift", slug="datedrift", date="2027-01-05",
+            title="Datedrift", status="active", summary="", tags=[], run_ids=[],
+            base_sha="", formation="", documents=[], updated_at="",
+            relative_path="docs/research/2027-01-01-datedrift",
+            has_summary=False, has_frontmatter=False,
+        ))
+        stale_topics.sort(key=lambda t: t.topic_id)
+        stale_topics.sort(key=lambda t: t.date, reverse=True)
+        idx = self.repo / "docs/research/INDEX.md"
+        idx.write_text("# Research Index\n\n" + research._render_index_block(stale_topics) + "\n", encoding="utf-8")
+
+        huge_dd_src = self.root / "huge-datedrift-summary.md"
+        huge_dd_src.write_text(
+            orig_dd_sum + ("d" * (16 * 1024 * 1024 + 4096)) + "\n", encoding="utf-8",
+        )
+        with patch.object(research, "_rename_swap_at", return_value=False):
+            with self.assertRaisesRegex(research.ResearchPathError, "Atomic exchange unavailable"):
+                research.promote_research(
+                    self.repo, topic_ref="2027-01-01-datedrift",
+                    from_paths=[huge_dd_src], target_name="SUMMARY.md", on_conflict="overwrite",
+                )
+        self.assertEqual(dd_sum_path.read_text(encoding="utf-8"), orig_dd_sum)
+
+        # P0 #2: init_topic --reuse at the 16 MiB SUMMARY.md boundary with a prospective stub doc
+        # (design-notes.md): preflight MUST predict the stub heading ('Design Notes') when
+        # SUMMARY.md becomes unreadable (>16 MiB), failing closed BEFORE overwriting SUMMARY.md
+        # or creating design-notes.md!
+        ib_topic = self.repo / "docs/research/2027-01-10-initbig"
+        ib_header = (
+            "---\nschema_version: 1\ntopic_id: 2027-01-10-initbig\n"
+            "title: Initbig\ndate: 2027-01-10\nstatus: active\nsummary: \"\"\n---\n# Initbig\n\n"
+        )
+        pad_len = research.MAX_TEXT_READ_BYTES - len(ib_header.encode("utf-8")) - 8
+        orig_ib_sum = ib_header + ("p" * pad_len) + "\n"
+        ib_sum_path = self.write(ib_topic / "SUMMARY.md", orig_ib_sum)
+        self.assertLessEqual(ib_sum_path.stat().st_size, research.MAX_TEXT_READ_BYTES)
+        # Craft a stale INDEX.md matching the buggy preview (title='Initbig', docs=1, has_summary=False)
+        cur_topics2, _ = research._scan_topics(research.resolve_research_root(self.repo))
+        stale_topics2 = [t for t in cur_topics2 if t.topic_id != "2027-01-10-initbig"]
+        stale_topics2.append(research.TopicRecord(
+            topic_id="2027-01-10-initbig", slug="initbig", date="2027-01-10",
+            title="Initbig", status="active", summary="", tags=[], run_ids=[],
+            base_sha="", formation="", documents=["design-notes.md"], updated_at="",
+            relative_path="docs/research/2027-01-10-initbig",
+            has_summary=False, has_frontmatter=False,
+        ))
+        stale_topics2.sort(key=lambda t: t.topic_id)
+        stale_topics2.sort(key=lambda t: t.date, reverse=True)
+        idx.write_text("# Research Index\n\n" + research._render_index_block(stale_topics2) + "\n", encoding="utf-8")
+
+        with patch.object(research, "_rename_swap_at", return_value=False):
+            with self.assertRaisesRegex(research.ResearchPathError, "Atomic exchange unavailable"):
+                research.init_topic(
+                    self.repo, slug="initbig", date="2027-01-10",
+                    reuse=True, docs=["design-notes.md"],
+                )
+        self.assertEqual(ib_sum_path.stat().st_size, len(orig_ib_sum.encode("utf-8")))
+        self.assertFalse((ib_topic / "design-notes.md").exists())
+
+        # Remove huge fixture before remaining tests so index sync stays snappy
+        ib_sum_path.unlink()
+        ib_topic.rmdir()
+        research.sync_index(self.repo)
+
+        # P0 #3: Concurrent init_topic(..., reuse=False) calls MUST NEVER overwrite each other's
+        # SUMMARY.md — proven BOTH via _research_repo_lock serialization AND via VFS os.mkdir
+        # exclusion when two independent non-Git processes race past the initial existence check!
+        import contextlib
+
+        nongit_init_ws = self.root / "nongit-init-race"
+        nongit_init_ws.mkdir()
+        t1_past_check = threading.Event()
+        allow_t1_mkdir = threading.Event()
+        real_lstat_exists = research._lstat_contained_exists
+        init_outcomes: list[tuple[str, str]] = []
+
+        def pause_t1_after_exists(*args, **kwargs):
+            res = real_lstat_exists(*args, **kwargs)
+            if threading.current_thread().name == "init-racer-1" and not t1_past_check.is_set():
+                t1_past_check.set()
+                allow_t1_mkdir.wait(timeout=5.0)
+            return res
+
+        def run_init_racer(tag: str, home_dir: Path, slug_val: str):
+            try:
+                research.init_topic(
+                    nongit_init_ws, slug=slug_val, date="2027-01-10",
+                    title=f"Winner {tag}", reuse=False, home=home_dir,
+                )
+                init_outcomes.append((tag, "ok"))
+            except research.ResearchConflictError:
+                init_outcomes.append((tag, "conflict"))
+
+        # (a) VFS os.mkdir + exclusive SUMMARY.md proof (simulating two non-Git processes with
+        # separate HFLOW_HOMEs racing past _lstat_contained_exists simultaneously):
+        with (
+            patch.object(research, "_research_repo_lock", side_effect=lambda *a, **k: contextlib.nullcontext()),
+            patch.object(research, "_lstat_contained_exists", side_effect=pause_t1_after_exists),
+        ):
+            rt1 = threading.Thread(
+                target=run_init_racer, args=("T1", self.root / "init-home-1", "race-vfs"), name="init-racer-1",
+            )
+            rt1.start()
+            self.assertTrue(t1_past_check.wait(timeout=5.0))
+            rt2 = threading.Thread(
+                target=run_init_racer, args=("T2", self.root / "init-home-2", "race-vfs"), name="init-racer-2",
+            )
+            rt2.start()
+            rt2.join(timeout=10.0)
+            allow_t1_mkdir.set()
+            rt1.join(timeout=10.0)
+        self.assertCountEqual(init_outcomes, [("T2", "ok"), ("T1", "conflict")])
+        winner_sum = (nongit_init_ws / "docs/research/2027-01-10-race-vfs/SUMMARY.md").read_text(encoding="utf-8")
+        self.assertIn("Winner T2", winner_sum)
+        self.assertNotIn("Winner T1", winner_sum)
+
+        # (b) Normal _research_repo_lock serialization proof: exactly one succeeds, other conflicts!
+        lock_outcomes: list[str] = []
+        bar = threading.Barrier(2)
+
+        def run_locked_racer(tag: str):
+            bar.wait(timeout=5.0)
+            try:
+                research.init_topic(
+                    nongit_init_ws, slug="race-locked", date="2027-01-10",
+                    title=f"Locked {tag}", reuse=False, home=self.root / "init-home-shared",
+                )
+                lock_outcomes.append(f"{tag}:ok")
+            except research.ResearchConflictError:
+                lock_outcomes.append(f"{tag}:conflict")
+
+        lt1 = threading.Thread(target=run_locked_racer, args=("A",))
+        lt2 = threading.Thread(target=run_locked_racer, args=("B",))
+        lt1.start()
+        lt2.start()
+        lt1.join(timeout=10.0)
+        lt2.join(timeout=10.0)
+        self.assertEqual(sum(1 for x in lock_outcomes if x.endswith(":ok")), 1, lock_outcomes)
+        self.assertEqual(sum(1 for x in lock_outcomes if x.endswith(":conflict")), 1, lock_outcomes)
+
+        # P0 #4: When a configured HFLOW_HOME ledger parent directory does NOT yet exist, prune's
+        # delete guard locks the nearest existing ancestor WITHOUT creating HFLOW_HOME and blocks
+        # a concurrent first-time Ledger.__init__ across the destructive OS call!
+        anc_parent = self.root / "anc-lock-parent"
+        anc_parent.mkdir()
+        fresh_home = anc_parent / "never-created-home"
+        anc_tmp_scan = self.root / "anc-tmp-scan"
+        anc_target = anc_tmp_scan / "hflow-anc-victim"
+        anc_target.mkdir(parents=True)
+        anc_note = anc_target / "note.txt"
+        anc_note.write_text("aged\n", encoding="utf-8")
+        old_ts_anc = time.time() - 72 * 3600
+        os.utime(anc_note, (old_ts_anc, old_ts_anc))
+        os.utime(anc_target, (old_ts_anc, old_ts_anc))
+
+        at_anc_delete = threading.Event()
+        allow_anc_delete = threading.Event()
+        ledger_init_done = threading.Event()
+        real_del_tree = hflow_prune._delete_tree
+
+        def pause_anc_delete(path_arg):
+            if path_arg == anc_target:
+                at_anc_delete.set()
+                allow_anc_delete.wait(timeout=5.0)
+            return real_del_tree(path_arg)
+
+        anc_rep_holder: list[Any] = []
+
+        def run_anc_prune():
+            pol = hflow_prune.PrunePolicy(
+                max_age_days=0.0, max_total_mb=0.0, tmp_max_age_hours=0.0,
+                tmp_dirs=[anc_tmp_scan], runs_dir=None,
+                include_media=False, include_tmp=True, include_scratch=False,
+                include_rule_evidence=False, include_terminals=False,
+                include_finished_terminals=False, include_evolve=False,
+            )
+            with (
+                patch.dict(os.environ, {"HFLOW_HOME": str(fresh_home), "HFLOW_LEDGER_DB": ""}),
+                patch.object(hflow_prune, "_delete_tree", side_effect=pause_anc_delete),
+            ):
+                anc_rep_holder.append(hflow_prune.run_prune(pol, ledger=None, apply=True))
+
+        def run_first_ledger_init():
+            Ledger(db_path=fresh_home / "ledger.db", runs_root=fresh_home / "runs")
+            ledger_init_done.set()
+
+        t_anc_p = threading.Thread(target=run_anc_prune)
+        t_anc_p.start()
+        self.assertTrue(at_anc_delete.wait(timeout=5.0))
+        # Prune did NOT create fresh_home!
+        self.assertFalse(fresh_home.exists())
+        t_anc_l = threading.Thread(target=run_first_ledger_init)
+        t_anc_l.start()
+        # First-time Ledger.__init__ MUST block on LOCK_SH(anc_parent) while prune holds LOCK_EX!
+        self.assertFalse(ledger_init_done.wait(timeout=0.15))
+        self.assertFalse(fresh_home.exists())
+        allow_anc_delete.set()
+        t_anc_p.join(timeout=10.0)
+        t_anc_l.join(timeout=10.0)
+        self.assertTrue(ledger_init_done.is_set())
+        self.assertTrue(anc_rep_holder[0].ok, anc_rep_holder[0].errors)
+        self.assertFalse(anc_target.exists())
+        self.assertTrue((fresh_home / "ledger.db").is_file())
+
+        # P0 #5: Trailing-space HFLOW_LEDGER_DB resolves identically in promotion CLI and prune!
+        if os.sep == "/":
+            ts_db_dir = self.root / "ts-ledger-dir"
+            ts_db_dir.mkdir()
+            ts_db = ts_db_dir / "ledger-space "
+            ts_ledger = Ledger(db_path=ts_db, runs_root=ts_db_dir / "runs")
+            ts_run = "run-ts-db-cli"
+            ts_ledger.create_run(self.spec, run_id=ts_run, base_sha=self.base)
+            ts_ledger.update_run_status(ts_run, "completed")
+            ts_art = ts_ledger.run_dir(ts_run) / "findings.md"
+            ts_art.parent.mkdir(parents=True, exist_ok=True)
+            ts_art.write_text("# Trailing-Space DB Findings\n", encoding="utf-8")
+            hflow_memory.SharedMemory(ts_ledger).publish_artifact(
+                ts_run, "task-tsdb", "att-tsdb", base_sha=self.base, subject_sha=self.base,
+                files=[("report", ts_art)],
+            )
+            ts_scan = self.root / "ts-db-tmp-scan"
+            ts_ws = ts_scan / "hflow-ts-db-ws"
+            ts_ws.mkdir(parents=True)
+            with patch.dict(os.environ, {"HFLOW_HOME": str(ts_db_dir), "HFLOW_LEDGER_DB": str(ts_db)}):
+                self.assertEqual(hflow_prune._default_db_path(), ts_db.resolve())
+                buf_out = StringIO()
+                with redirect_stdout(buf_out):
+                    rc = cli.main([
+                        "research", "promote", "--repo", str(ts_ws),
+                        "--topic", "tsdb", "--create", "--date", "2027-01-10",
+                        "--from-run", ts_run, "--json",
+                    ])
+                self.assertEqual(rc, EXIT_OK, buf_out.getvalue())
+                promoted_ts_file = ts_ws / "docs/research/2027-01-10-tsdb/findings.md"
+                self.assertTrue(promoted_ts_file.is_file())
+                os.utime(promoted_ts_file, (old_ts_anc, old_ts_anc))
+                os.utime(ts_ws, (old_ts_anc, old_ts_anc))
+                ts_pol = hflow_prune.PrunePolicy(
+                    max_age_days=0.0, max_total_mb=0.0, tmp_max_age_hours=0.0,
+                    tmp_dirs=[ts_scan], runs_dir=None,
+                    include_media=False, include_tmp=True, include_scratch=False,
+                    include_rule_evidence=False, include_terminals=False,
+                    include_finished_terminals=False, include_evolve=False,
+                )
+                ts_rep = hflow_prune.run_prune(ts_pol, ledger=None, apply=True)
+            self.assertTrue(ts_rep.ok, ts_rep.errors)
+            self.assertTrue(promoted_ts_file.is_file())
+
+        # P1 #6 (a): Real promote_research() <-> Git worktree run_prune() end-to-end lock test!
+        # Pause REAL promote_research AFTER atomic_write_contained wrote the destination file and
+        # BEFORE _emit_research_event commits research.promoted -> run_prune MUST block on LOCK_EX
+        # (proving promote_research's outer promo_lock_cm is active!), then wake up after commit
+        # and ABORT git worktree remove!
+        wt_e2e = self._branch_worktree("hf-e2e-promo-lock")
+        self.write(wt_e2e / ".gitignore", "custom-e2e/\n")
+        self.git("add", ".gitignore", cwd=wt_e2e)
+        self.git("commit", "-qm", "Add custom-e2e gitignore", cwd=wt_e2e)
+        self.git("merge", "--ff-only", "hf-e2e-promo-lock", cwd=self.repo)
+        e2e_home = self.root / "e2e-promo-lock-home"
+        e2e_ledger = Ledger(db_path=e2e_home / "ledger.db", runs_root=e2e_home / "runs")
+        e2e_run = "run-e2e-promo-lock"
+        e2e_ledger.create_run(self.spec, run_id=e2e_run, base_sha=self.base)
+        e2e_ledger.register_attempt(
+            e2e_run, "task-e2e", "att-e2e", runner="codex", role="worker",
+            work_dir=str(wt_e2e), branch="hf-e2e-promo-lock", status="completed",
+        )
+        e2e_ledger.update_run_status(
+            e2e_run, "completed",
+            summary={"work_dir": str(wt_e2e), "work_branch": "hf-e2e-promo-lock"},
+        )
+        e2e_art = e2e_ledger.run_dir(e2e_run) / "e2e-report.md"
+        e2e_art.parent.mkdir(parents=True, exist_ok=True)
+        e2e_art.write_text("# E2E Locked Publication Report\n", encoding="utf-8")
+        hflow_memory.SharedMemory(e2e_ledger).publish_artifact(
+            e2e_run, "task-e2e", "att-e2e", base_sha=self.base, subject_sha=self.base,
+            files=[("report", e2e_art)],
+        )
+        e2e_empty_tmp = self.root / "e2e-empty-tmp"
+        e2e_empty_tmp.mkdir()
+        e2e_pol = hflow_prune.PrunePolicy(
+            max_age_days=0.0, max_total_mb=0.0, tmp_max_age_hours=0.0,
+            tmp_dirs=[e2e_empty_tmp], runs_dir=e2e_home / "runs",
+            include_media=False, include_tmp=True, include_scratch=False,
+            include_rule_evidence=False, include_terminals=False,
+            include_finished_terminals=False, include_evolve=False,
+        )
+        e2e_file_written = threading.Event()
+        e2e_prune_entered = threading.Event()
+        e2e_prune_done = threading.Event()
+        e2e_prune_rep: list[Any] = []
+        e2e_promo_res: list[Any] = []
+        real_atomic_write = research.atomic_write_contained
+        real_apply_gc_e2e = hflow_wt_gc.apply_run_git_gc
+
+        def pause_promo_after_write(root_arg, rel_parts, data, **kwargs):
+            res = real_atomic_write(root_arg, rel_parts, data, **kwargs)
+            if rel_parts[-1] == "e2e-report.md" and not e2e_file_written.is_set():
+                e2e_file_written.set()
+                self.assertTrue(e2e_prune_entered.wait(timeout=5.0))
+                # Prune MUST stay blocked on LOCK_EX while real promote_research holds promo_lock_cm!
+                self.assertFalse(e2e_prune_done.wait(timeout=0.15))
+            return res
+
+        def signal_prune_enter(*args, **kwargs):
+            e2e_prune_entered.set()
+            return real_apply_gc_e2e(*args, **kwargs)
+
+        def run_real_promo():
+            e2e_promo_res.append(research.promote_research(
+                wt_e2e, topic_ref="e2e-lock", create_topic=True, date="2027-01-10",
+                from_run=e2e_run, cli_research_dir="custom-e2e",
+                ledger=e2e_ledger, home=e2e_home,
+            ))
+
+        def run_e2e_prune():
+            e2e_prune_rep.append(hflow_prune.run_prune(e2e_pol, ledger=None, apply=True))
+            e2e_prune_done.set()
+
+        with (
+            patch.object(research, "atomic_write_contained", side_effect=pause_promo_after_write),
+            patch.object(hflow_wt_gc, "apply_run_git_gc", side_effect=signal_prune_enter),
+        ):
+            tp1 = threading.Thread(target=run_real_promo)
+            tp1.start()
+            self.assertTrue(e2e_file_written.wait(timeout=5.0))
+            tp2 = threading.Thread(target=run_e2e_prune)
+            tp2.start()
+            tp1.join(timeout=15.0)
+            tp2.join(timeout=15.0)
+        self.assertEqual(len(e2e_promo_res), 1)
+        self.assertTrue(e2e_promo_res[0]["ok"])
+        self.assertTrue(wt_e2e.is_dir())
+        self.assertTrue((wt_e2e / "custom-e2e/2027-01-10-e2e-lock/e2e-report.md").is_file())
+        self.assertTrue(any("active_path" in e for e in e2e_prune_rep[0].errors), e2e_prune_rep[0].errors)
+
+        # P1 #6 (b): Non-Git delete_guard holds LOCK_EX across _delete_tree, blocking a concurrent
+        # real promote_research() publication until _delete_tree completes!
+        ng_l_scan = self.root / "ng-lock-del-scan"
+        ng_l_victim = ng_l_scan / "hflow-ng-lock-victim"
+        ng_l_victim.mkdir(parents=True)
+        ng_l_f = ng_l_victim / "old.txt"
+        ng_l_f.write_text("old\n", encoding="utf-8")
+        os.utime(ng_l_f, (old_ts_anc, old_ts_anc))
+        os.utime(ng_l_victim, (old_ts_anc, old_ts_anc))
+
+        ng_l_home = self.root / "ng-lock-del-home"
+        ng_l_ledger = Ledger(db_path=ng_l_home / "ledger.db", runs_root=ng_l_home / "runs")
+        ng_l_run = "run-ng-lock-del"
+        ng_l_ledger.create_run(self.spec, run_id=ng_l_run, base_sha=self.base)
+        ng_l_ledger.update_run_status(ng_l_run, "completed")
+        ng_l_art = ng_l_ledger.run_dir(ng_l_run) / "ng-note.md"
+        ng_l_art.parent.mkdir(parents=True, exist_ok=True)
+        ng_l_art.write_text("# Non-Git Concurrent Promote\n", encoding="utf-8")
+        hflow_memory.SharedMemory(ng_l_ledger).publish_artifact(
+            ng_l_run, "task-ngl", "att-ngl", base_sha=self.base, subject_sha=self.base,
+            files=[("report", ng_l_art)],
+        )
+        at_ng_del = threading.Event()
+        allow_ng_del = threading.Event()
+        ng_promo_done = threading.Event()
+
+        def pause_ng_del(path_arg):
+            if path_arg == ng_l_victim:
+                at_ng_del.set()
+                allow_ng_del.wait(timeout=5.0)
+            return real_del_tree(path_arg)
+
+        ng_l_rep: list[Any] = []
+
+        def run_ng_l_prune():
+            pol = hflow_prune.PrunePolicy(
+                max_age_days=0.0, max_total_mb=0.0, tmp_max_age_hours=0.0,
+                tmp_dirs=[ng_l_scan], runs_dir=ng_l_home / "runs",
+                include_media=False, include_tmp=True, include_scratch=False,
+                include_rule_evidence=False, include_terminals=False,
+                include_finished_terminals=False, include_evolve=False,
+            )
+            with patch.object(hflow_prune, "_delete_tree", side_effect=pause_ng_del):
+                ng_l_rep.append(hflow_prune.run_prune(pol, ledger=None, apply=True))
+
+        def run_ng_l_promo():
+            research.promote_research(
+                self.repo, topic_ref="ng-lock-promo", create_topic=True, date="2027-01-10",
+                from_run=ng_l_run, ledger=ng_l_ledger, home=ng_l_home,
+            )
+            ng_promo_done.set()
+
+        t_ngp = threading.Thread(target=run_ng_l_prune)
+        t_ngp.start()
+        self.assertTrue(at_ng_del.wait(timeout=5.0))
+        t_ngw = threading.Thread(target=run_ng_l_promo)
+        t_ngw.start()
+        # Real promote_research MUST block on LOCK_SH while _delete_tree holds LOCK_EX!
+        self.assertFalse(ng_promo_done.wait(timeout=0.15))
+        allow_ng_del.set()
+        t_ngp.join(timeout=10.0)
+        t_ngw.join(timeout=10.0)
+        self.assertTrue(ng_promo_done.is_set())
+        self.assertTrue(ng_l_rep[0].ok, ng_l_rep[0].errors)
+        self.assertFalse(ng_l_victim.exists())

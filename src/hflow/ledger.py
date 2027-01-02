@@ -777,6 +777,27 @@ _LEDGER_IO_FALLBACK_GUARD = threading.Lock()
 _LEDGER_IO_FALLBACK_LOCKS: dict[tuple[int, int] | str, threading.RLock] = {}
 
 
+def _nearest_existing_dir(path: Path) -> tuple[Path, bool]:
+    """Return ``(existing_dir, is_exact_target)`` by walking up from ``path`` without creating dirs."""
+    cur = path
+    exact = True
+    while True:
+        try:
+            st = os.stat(cur)
+            if stat.S_ISDIR(st.st_mode):
+                try:
+                    return cur.resolve(), exact
+                except OSError:
+                    return cur, exact
+        except OSError:
+            pass
+        parent = cur.parent
+        if parent == cur:
+            return cur, False
+        cur = parent
+        exact = False
+
+
 @contextmanager
 def ledger_io_lock(
     db_paths: Path | str | Sequence[Path | str],
@@ -787,127 +808,166 @@ def ledger_io_lock(
 
     Locks ``db_path.parent`` directly via ``os.open(..., O_RDONLY | O_DIRECTORY)`` +
     ``fcntl.flock(dir_fd, LOCK_SH | LOCK_EX)`` without creating any lock files or modifying
-    ``ledger.db``, ``-wal``, or ``-shm``. Multiple directories are deduplicated and locked in
-    canonical ``(st_dev, st_ino)`` order to prevent AB-BA deadlocks. Same-thread reentrant
-    ``LOCK_SH`` (and same-thread ``LOCK_SH`` inside ``LOCK_EX``) are tracked via thread-local
-    counters so writers never self-deadlock behind waiting exclusive locks.
+    ``ledger.db``, ``-wal``, or ``-shm``. When a configured ledger's parent directory does not
+    yet exist, locks its nearest existing ancestor directory (and re-checks post-acquire under
+    ``exclusive=True``) so first-time ``Ledger.__init__`` cannot create the directory and commit
+    between prune's final reload and deletion. Multiple directories are deduplicated and locked in
+    canonical ``(depth, st_dev, st_ino)`` order (ancestors before descendants) to guarantee zero
+    AB-BA deadlocks. Same-thread reentrant ``LOCK_SH`` (and same-thread ``LOCK_SH`` inside
+    ``LOCK_EX``) are tracked via thread-local counters so writers never self-deadlock behind
+    waiting exclusive locks.
     """
     if isinstance(db_paths, (str, Path)):
         raw_list: list[Path | str] = [db_paths]
     else:
         raw_list = list(db_paths)
+    target_dirs = [Path(item).expanduser().parent for item in raw_list if item]
+    if not target_dirs:
+        yield
+        return
 
-    candidates: dict[tuple[int, int], int] = {}
-    fallback_keys: list[str] = []
-    opened_fds: list[int] = []
-    try:
-        for item in raw_list:
-            if not item:
-                continue
-            parent = Path(item).expanduser().parent
-            try:
-                resolved_parent = parent.resolve()
-            except OSError:
-                resolved_parent = parent
-            if not resolved_parent.is_dir():
-                continue
-            if fcntl is None:
-                key_str = str(resolved_parent)
-                if key_str not in fallback_keys:
-                    fallback_keys.append(key_str)
-                continue
-            dir_fd = os.open(
-                resolved_parent,
-                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
-            )
-            try:
-                st = os.fstat(dir_fd)
-                key = (st.st_dev, st.st_ino)
-            except BaseException:
-                os.close(dir_fd)
-                raise
-            if key in candidates:
-                os.close(dir_fd)
-            else:
-                candidates[key] = dir_fd
-                opened_fds.append(dir_fd)
-
-        if fcntl is None:
-            acquired_fb: list[threading.RLock] = []
-            try:
-                for key_str in sorted(fallback_keys):
-                    with _LEDGER_IO_FALLBACK_GUARD:
-                        lk = _LEDGER_IO_FALLBACK_LOCKS.get(key_str)
-                        if lk is None:
-                            lk = threading.RLock()
-                            _LEDGER_IO_FALLBACK_LOCKS[key_str] = lk
-                    lk.acquire()
-                    acquired_fb.append(lk)
-                yield
-            finally:
-                for lk in reversed(acquired_fb):
-                    lk.release()
-            return
-
-        sh_depths: dict[tuple[int, int], int] | None = getattr(_LEDGER_IO_LOCK_STATE, "sh", None)
-        if sh_depths is None:
-            sh_depths = {}
-            _LEDGER_IO_LOCK_STATE.sh = sh_depths
-        ex_depths: dict[tuple[int, int], int] | None = getattr(_LEDGER_IO_LOCK_STATE, "ex", None)
-        if ex_depths is None:
-            ex_depths = {}
-            _LEDGER_IO_LOCK_STATE.ex = ex_depths
-
-        acquired: list[tuple[tuple[int, int], int, bool, bool]] = []
+    if fcntl is None:
+        fallback_keys: list[tuple[int, str]] = []
+        seen_fb: set[str] = set()
+        for td in target_dirs:
+            lock_dir, _ = _nearest_existing_dir(td)
+            key_str = str(lock_dir)
+            if key_str not in seen_fb:
+                seen_fb.add(key_str)
+                fallback_keys.append((len(lock_dir.parts), key_str))
+        acquired_fb: list[threading.RLock] = []
         try:
-            for key in sorted(candidates.keys()):
-                dir_fd = candidates[key]
-                cur_ex = ex_depths.get(key, 0)
-                cur_sh = sh_depths.get(key, 0)
-                if exclusive:
-                    if cur_ex > 0:
-                        ex_depths[key] = cur_ex + 1
-                        acquired.append((key, dir_fd, True, False))
-                    elif cur_sh > 0:
-                        raise OSError(f"Cannot upgrade shared ledger lock to exclusive on {key}")
-                    else:
-                        fcntl.flock(dir_fd, fcntl.LOCK_EX)
-                        ex_depths[key] = 1
-                        acquired.append((key, dir_fd, True, True))
-                else:
-                    if cur_ex > 0 or cur_sh > 0:
-                        sh_depths[key] = cur_sh + 1
-                        acquired.append((key, dir_fd, False, False))
-                    else:
-                        fcntl.flock(dir_fd, fcntl.LOCK_SH)
-                        sh_depths[key] = 1
-                        acquired.append((key, dir_fd, False, True))
+            for _depth, key_str in sorted(fallback_keys):
+                with _LEDGER_IO_FALLBACK_GUARD:
+                    lk = _LEDGER_IO_FALLBACK_LOCKS.get(key_str)
+                    if lk is None:
+                        lk = threading.RLock()
+                        _LEDGER_IO_FALLBACK_LOCKS[key_str] = lk
+                lk.acquire()
+                acquired_fb.append(lk)
             yield
         finally:
-            for key, dir_fd, was_ex, did_flock in reversed(acquired):
-                if was_ex:
-                    nxt = ex_depths.get(key, 1) - 1
-                    if nxt <= 0:
-                        ex_depths.pop(key, None)
-                    else:
-                        ex_depths[key] = nxt
+            for lk in reversed(acquired_fb):
+                lk.release()
+        return
+
+    sh_depths: dict[tuple[int, int], int] | None = getattr(_LEDGER_IO_LOCK_STATE, "sh", None)
+    if sh_depths is None:
+        sh_depths = {}
+        _LEDGER_IO_LOCK_STATE.sh = sh_depths
+    ex_depths: dict[tuple[int, int], int] | None = getattr(_LEDGER_IO_LOCK_STATE, "ex", None)
+    if ex_depths is None:
+        ex_depths = {}
+        _LEDGER_IO_LOCK_STATE.ex = ex_depths
+
+    def _release_batch(
+        acquired_list: list[tuple[tuple[int, int], int, bool, bool]],
+        fds: list[int],
+    ) -> None:
+        for key, dir_fd, was_ex, did_flock in reversed(acquired_list):
+            if was_ex:
+                nxt = ex_depths.get(key, 1) - 1
+                if nxt <= 0:
+                    ex_depths.pop(key, None)
                 else:
-                    nxt = sh_depths.get(key, 1) - 1
-                    if nxt <= 0:
-                        sh_depths.pop(key, None)
-                    else:
-                        sh_depths[key] = nxt
-                if did_flock:
-                    try:
-                        fcntl.flock(dir_fd, fcntl.LOCK_UN)
-                    except OSError:
-                        pass
-    finally:
-        for fd in opened_fds:
+                    ex_depths[key] = nxt
+            else:
+                nxt = sh_depths.get(key, 1) - 1
+                if nxt <= 0:
+                    sh_depths.pop(key, None)
+                else:
+                    sh_depths[key] = nxt
+            if did_flock:
+                try:
+                    fcntl.flock(dir_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        for fd in fds:
             try:
                 os.close(fd)
             except OSError:
                 pass
+
+    acquired: list[tuple[tuple[int, int], int, bool, bool]] = []
+    opened_fds: list[int] = []
+    for _attempt in range(32):
+        candidates: dict[tuple[int, int], tuple[int, int]] = {}
+        non_exact_targets: list[tuple[Path, Path]] = []
+        opened_fds = []
+        acquired = []
+        try:
+            for td in target_dirs:
+                lock_dir, is_exact = _nearest_existing_dir(td)
+                if not is_exact:
+                    non_exact_targets.append((td, lock_dir))
+                try:
+                    dir_fd = os.open(
+                        lock_dir,
+                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+                    )
+                except FileNotFoundError:
+                    # Directory vanished concurrently -> re-resolve on next attempt.
+                    break
+                try:
+                    st = os.fstat(dir_fd)
+                    key = (st.st_dev, st.st_ino)
+                except BaseException:
+                    os.close(dir_fd)
+                    raise
+                depth = len(lock_dir.parts)
+                if key in candidates:
+                    os.close(dir_fd)
+                else:
+                    candidates[key] = (depth, dir_fd)
+                    opened_fds.append(dir_fd)
+            else:
+                ordered = sorted(
+                    ((depth, key[0], key[1], key, dir_fd) for key, (depth, dir_fd) in candidates.items()),
+                )
+                for _depth, _dev, _ino, key, dir_fd in ordered:
+                    cur_ex = ex_depths.get(key, 0)
+                    cur_sh = sh_depths.get(key, 0)
+                    if exclusive:
+                        if cur_ex > 0:
+                            ex_depths[key] = cur_ex + 1
+                            acquired.append((key, dir_fd, True, False))
+                        elif cur_sh > 0:
+                            raise OSError(f"Cannot upgrade shared ledger lock to exclusive on {key}")
+                        else:
+                            fcntl.flock(dir_fd, fcntl.LOCK_EX)
+                            ex_depths[key] = 1
+                            acquired.append((key, dir_fd, True, True))
+                    else:
+                        if cur_ex > 0 or cur_sh > 0:
+                            sh_depths[key] = cur_sh + 1
+                            acquired.append((key, dir_fd, False, False))
+                        else:
+                            fcntl.flock(dir_fd, fcntl.LOCK_SH)
+                            sh_depths[key] = 1
+                            acquired.append((key, dir_fd, False, True))
+
+                # Re-check non-exact ancestor locks: if a target dir (or closer ancestor) was
+                # created while waiting to acquire LOCK_EX, release and lock the closer target!
+                if exclusive and non_exact_targets:
+                    drifted = any(
+                        _nearest_existing_dir(td)[0] != locked_anc
+                        for td, locked_anc in non_exact_targets
+                    )
+                    if drifted:
+                        _release_batch(acquired, opened_fds)
+                        continue
+                break
+        except BaseException:
+            _release_batch(acquired, opened_fds)
+            raise
+        _release_batch(acquired, opened_fds)
+    else:
+        raise OSError("Unable to stabilize ledger directory lock across concurrent directory changes")
+
+    try:
+        yield
+    finally:
+        _release_batch(acquired, opened_fds)
 
 
 class Ledger:
@@ -925,27 +985,39 @@ class Ledger:
         self.runs_root = Path(runs_root) if runs_root else (self.db_path.parent / "runs")
         if self._read_only:
             return
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.runs_root.mkdir(parents=True, exist_ok=True)
-        with ledger_io_lock(self.db_path, exclusive=False):
-            with closing(self._connect()) as db:
-                # Switching a fresh DB to WAL can fail immediately during concurrent initialization.
-                deadline = time.monotonic() + 10
-                while True:
-                    try:
-                        mode = db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
-                        break
-                    except sqlite3.OperationalError as exc:
-                        if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
-                            raise
-                        time.sleep(0.02)
-                if mode != "wal":
-                    raise LedgerError(f"Database could not enter WAL mode: {self.db_path}")
-                db.executescript(_SCHEMA)
-                _ensure_runner_telemetry_columns(db)
-                _ensure_attempt_columns(db)
-                _ensure_incidents_columns(db)
-                _ensure_incidents_index(db)
+        if not self.db_path.parent.is_dir():
+            # Hold LOCK_SH on the nearest existing ancestor while creating db_path.parent
+            # AND initializing the DB so concurrent prune --apply holding LOCK_EX on that
+            # ancestor cannot miss a first-time ledger creation + promotion.
+            with ledger_io_lock(self.db_path, exclusive=False):
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
+                self.runs_root.mkdir(parents=True, exist_ok=True)
+                with ledger_io_lock(self.db_path, exclusive=False):
+                    self._initialize_database()
+        else:
+            self.runs_root.mkdir(parents=True, exist_ok=True)
+            with ledger_io_lock(self.db_path, exclusive=False):
+                self._initialize_database()
+
+    def _initialize_database(self) -> None:
+        with closing(self._connect()) as db:
+            # Switching a fresh DB to WAL can fail immediately during concurrent initialization.
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    mode = db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.02)
+            if mode != "wal":
+                raise LedgerError(f"Database could not enter WAL mode: {self.db_path}")
+            db.executescript(_SCHEMA)
+            _ensure_runner_telemetry_columns(db)
+            _ensure_attempt_columns(db)
+            _ensure_incidents_columns(db)
+            _ensure_incidents_index(db)
 
     def _connect(self) -> sqlite3.Connection:
         if self._read_only:

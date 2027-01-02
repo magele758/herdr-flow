@@ -2328,7 +2328,7 @@ def cleanup_orphaned_tmp(
 
 def _default_db_path() -> Path:
     """Ledger location, including ``HFLOW_LEDGER_DB`` when it overrides the home default."""
-    raw = os.environ.get(ENV_HFLOW_LEDGER_DB, "").strip()
+    raw = os.environ.get(ENV_HFLOW_LEDGER_DB)
     if raw:
         return Path(raw).expanduser().resolve()
     return hflow_home() / "ledger.db"
