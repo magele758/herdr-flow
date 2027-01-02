@@ -60,7 +60,19 @@ from .fleet import select_node
 from .ledger import Ledger, LedgerConflictError
 from .memory import SharedMemory, compare_verdicts, parse_strict_verdict_json, validate_board_dag
 from .qa_closeout import (
-    _qa_risk, _verify_result, classify_audit_defects, compute_error_fingerprint, run_closeout, run_qa_loop,
+    DEFAULT_NON_CONVERGENCE_ABORT_ROUNDS,
+    _ADVISORY_DEFECT_RE,
+    _BLOCKING_DEFECT_RE,
+    _demote_adversarial_defects,
+    _format_advisory_summary,
+    _is_infra_or_timeout_result,
+    _qa_risk,
+    _verify_result,
+    build_needs_human_triage,
+    classify_audit_defects,
+    compute_error_fingerprint,
+    run_closeout,
+    run_qa_loop,
     runner_family,
 )
 from .resources import ResourceManager, _BUILTINS, _runner_id
@@ -1423,9 +1435,29 @@ class FormationOrchestrator:
             path = Path(self.repo) / path
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            return AuditVerdict(**data)
+            if not isinstance(data, Mapping):
+                raise TypeError("verdict JSON must be an object")
+            return AuditVerdict.from_dict(data)
         except (OSError, ValueError, TypeError) as exc:
             raise ValueError(f"Cannot load mainline verdict {ref!r}: {exc}") from exc
+
+    def _resolve_prior_verdict(self) -> AuditVerdict | None:
+        ref = (self.spec.prior_verdict_ref or "").strip()
+        if not ref:
+            return None
+        verdict = self.ledger.get_verdict(ref) if self.ledger is not None else None
+        if verdict is not None:
+            return verdict
+        path = Path(ref).expanduser()
+        if not path.is_absolute():
+            path = Path(self.repo) / path
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, Mapping):
+                raise TypeError("verdict JSON must be an object")
+            return AuditVerdict.from_dict(data)
+        except (OSError, ValueError, TypeError) as exc:
+            raise ValueError(f"Cannot load prior verdict {ref!r}: {exc}") from exc
 
     def _blockers(self, mode: str, pool: list[str], reviewers: list[str], *, preview: bool) -> list[str]:
         blockers = []
@@ -1443,6 +1475,12 @@ class FormationOrchestrator:
                 mainline = None
                 if not preview or self.ledger is not None:
                     blockers.append(str(exc))
+            if mode == "audit":
+                try:
+                    self._resolve_prior_verdict()
+                except ValueError as exc:
+                    if not preview or self.ledger is not None:
+                        blockers.append(str(exc))
             primary = self._primary(pool)
             if mode == "audit":
                 primary = self._audit_primary(primary)
@@ -3713,11 +3751,13 @@ class FormationOrchestrator:
     def _verdict(self, raw: Any, attempt: _Attempt, verification: VerifyResult, kind: str) -> AuditVerdict:
         task = attempt.task
         raw_family = ""
+        raw_payload: dict[str, Any] | None = None
         if isinstance(raw, AuditVerdict):
             raw_family = str(raw.model_family or "").strip().lower()
-            raw = raw.to_dict()
+            raw_payload = raw.to_dict()
         elif isinstance(raw, dict):
             raw_family = str(raw.get("model_family") or "").strip().lower()
+            raw_payload = dict(raw)
         launched_family = self._attempt_telemetry_meta(attempt).get("model_family", "").strip().lower()
         actual_family = raw_family or launched_family or self._family(task.runner)
         if actual_family == "any":
@@ -3727,30 +3767,139 @@ class FormationOrchestrator:
             verify_passed=verification.passed, subject_sha=attempt.sha, run_id=self.run_id,
             task_id=task.task_id, attempt_id=task.attempt_id, verify_output_tail=verification.output_tail,
         )
-        reported_sha = raw.get("subject_sha") if isinstance(raw, dict) else None
+
+        def _preserved_meta(payload: Mapping[str, Any] | None) -> dict[str, Any]:
+            if not isinstance(payload, Mapping):
+                return {}
+            meta: dict[str, Any] = {}
+            if isinstance(payload.get("subscores"), Mapping) and payload.get("subscores"):
+                meta["subscores"] = dict(payload["subscores"])
+            if isinstance(payload.get("diff_warning"), str) and payload.get("diff_warning"):
+                meta["diff_warning"] = payload["diff_warning"]
+            if isinstance(payload.get("needs_human_triage"), Mapping):
+                meta["needs_human_triage"] = dict(payload["needs_human_triage"])
+            if type(payload.get("audit_round")) is int:
+                meta["audit_round"] = payload["audit_round"]
+            if type(payload.get("non_convergence_streak")) is int:
+                meta["non_convergence_streak"] = payload["non_convergence_streak"]
+            if isinstance(payload.get("prior_verdict_id"), str) and payload.get("prior_verdict_id"):
+                meta["prior_verdict_id"] = payload["prior_verdict_id"]
+            if isinstance(payload.get("incremental_from"), str) and payload.get("incremental_from"):
+                meta["incremental_from"] = payload["incremental_from"]
+            return meta
+
+        reported_sha = raw_payload.get("subject_sha") if isinstance(raw_payload, dict) else None
         if reported_sha and reported_sha != attempt.sha:
-            return AuditVerdict(False, summary="Auditor returned a different subject SHA", decision="inconclusive", kind=kind, **context)
-        if isinstance(raw, dict) and raw.get("decision") == "inconclusive" and raw.get("passed") is False:
             return AuditVerdict(
-                False, summary=str(raw.get("summary") or "Audit was inconclusive"),
-                decision="inconclusive", defects=_strings(raw.get("defects")), kind=kind, **context,
+                False,
+                summary="Auditor returned a different subject SHA",
+                decision="inconclusive",
+                kind=kind,
+                diff_warning=str(raw_payload.get("diff_warning") or "") if isinstance(raw_payload, Mapping) else "",
+                **context,
             )
-        if isinstance(raw, dict):
-            raw = dict(raw)
-            if any(raw.get(key) for key in ("blocking_defects", "blocking_p0", "advisory_defects", "advisory_p1")):
-                blocking, advisory = classify_audit_defects(_strings(raw.get("defects")), raw_payload=raw)
+        if isinstance(raw_payload, dict) and raw_payload.get("decision") == "inconclusive" and raw_payload.get("passed") is False:
+            return AuditVerdict(
+                False,
+                summary=str(raw_payload.get("summary") or "Audit was inconclusive"),
+                decision="inconclusive",
+                defects=_strings(raw_payload.get("defects")),
+                kind=kind,
+                **_preserved_meta(raw_payload),
+                **context,
+            )
+        if isinstance(raw_payload, dict):
+            payload_for_parse = dict(raw_payload)
+            if any(payload_for_parse.get(key) for key in ("blocking_defects", "blocking_p0", "advisory_defects", "advisory_p1")):
+                blocking_raw, advisory_raw = classify_audit_defects(
+                    _strings(payload_for_parse.get("defects")),
+                    raw_payload=payload_for_parse,
+                    demote_adversarial_env=False,
+                )
                 # AuditVerdict stores a flat list; retain explicit severity across strict parsing.
-                raw["defects"] = [f"[P0] {item}" for item in blocking] + [f"[P1] {item}" for item in advisory]
-            if raw.get("decision") in ("pass", "fail"):
-                raw["decision"] = raw["decision"] == "pass"
+                payload_for_parse["defects"] = [
+                    item if _BLOCKING_DEFECT_RE.search(item) else f"[P0] {item}"
+                    for item in blocking_raw
+                ] + [
+                    item if _ADVISORY_DEFECT_RE.search(item) else f"[P1] {item}"
+                    for item in advisory_raw
+                ]
+                for key in ("blocking_defects", "blocking_p0", "advisory_defects", "advisory_p1"):
+                    payload_for_parse.pop(key, None)
+            if payload_for_parse.get("decision") in ("pass", "fail"):
+                payload_for_parse["decision"] = payload_for_parse["decision"] == "pass"
             try:
-                raw = json.dumps(raw, ensure_ascii=False, allow_nan=False)
+                raw_text = json.dumps(payload_for_parse, ensure_ascii=False, allow_nan=False)
             except (ValueError, TypeError):
-                raw = ""
+                raw_text = ""
+        else:
+            raw_text = raw if isinstance(raw, str) else ""
         # Preserve the model decision when no hard check ran. Selection still requires a hard pass.
-        parse_context = {**context, "verify_passed": verification.passed or verification.status == "not_run"}
-        parsed = parse_strict_verdict_json(raw if isinstance(raw, str) else "", **parse_context)
-        return replace(parsed, verify_passed=verification.passed, kind=kind)
+        effective_verify_ok = verification.passed or verification.status == "not_run"
+        parse_context = {**context, "verify_passed": effective_verify_ok}
+        parsed = parse_strict_verdict_json(raw_text, **parse_context)
+        if parsed.decision == "inconclusive":
+            preserve_warning = (
+                not parsed.diff_warning
+                and isinstance(raw_payload, Mapping)
+                and isinstance(raw_payload.get("diff_warning"), str)
+                and bool(raw_payload.get("diff_warning"))
+            )
+            return replace(
+                parsed,
+                verify_passed=verification.passed,
+                kind=kind,
+                **({"diff_warning": raw_payload["diff_warning"]} if preserve_warning else {}),
+            )
+
+        if kind == "qa":
+            return replace(parsed, verify_passed=verification.passed, kind=kind)
+
+        blocking, advisory = classify_audit_defects(parsed.defects, demote_adversarial_env=False)
+        blocking, demoted_count = _demote_adversarial_defects(blocking, advisory)
+        severity_gate = bool(self.spec.qa_policy.severity_gate)
+        decision = parsed.decision
+        defect_list = list(parsed.defects)
+        summary = parsed.summary
+        meta_for_infra = raw_payload if isinstance(raw_payload, Mapping) else {"summary": parsed.summary}
+        is_infra = _is_infra_or_timeout_result(meta_for_infra)
+        base_summary = "" if summary.strip().lower() in ("audit decision: pass", "audit decision: fail") else summary
+        if decision == "pass" and blocking:
+            decision = "fail"
+            defect_list = list(blocking)
+            if summary.strip().lower() in ("audit passed", "audit decision: pass"):
+                summary = f"Audit blocked by {len(blocking)} blocking defect(s)"
+        elif (
+            severity_gate
+            and decision == "fail"
+            and effective_verify_ok
+            and advisory
+            and not blocking
+            and not is_infra
+        ):
+            decision = "pass"
+            defect_list = []
+            summary = _format_advisory_summary(base_summary, advisory, promoted=True)
+        elif decision == "pass" and advisory:
+            defect_list = list(blocking)
+            summary = _format_advisory_summary(base_summary, advisory, promoted=False)
+        elif decision == "fail" and severity_gate and (blocking or advisory) and effective_verify_ok:
+            defect_list = list(blocking)
+        elif decision == "fail" and not defect_list and blocking:
+            defect_list = list(blocking)
+        score = parsed.score
+        if demoted_count and type(score) in (int, float) and -math.inf < score < math.inf:
+            score = max(0.70, score - min(0.10, 0.03 * demoted_count))
+        return replace(
+            parsed,
+            passed=decision == "pass",
+            decision=decision,
+            summary=summary,
+            defects=defect_list,
+            score=score,
+            verify_passed=verification.passed,
+            kind=kind,
+        )
 
     def _submit_audit(
         self,
@@ -4002,6 +4151,22 @@ class FormationOrchestrator:
 
     def _run_audit_only(self, reviewers: list[str], primary: str) -> dict[str, Any]:
         mainline = self._mainline()
+        prior_verdict = self._resolve_prior_verdict()
+        incremental_base_sha = (
+            self.spec.incremental_from
+            or (prior_verdict.subject_sha if prior_verdict is not None else "")
+            or ""
+        ).strip()
+        prior_defects: list[str] = []
+        if prior_verdict is not None:
+            prior_blocking_items, _ = classify_audit_defects(prior_verdict.defects)
+            prior_defects = prior_blocking_items or list(prior_verdict.defects)
+        incremental_enabled = bool(incremental_base_sha or prior_verdict is not None)
+        qa_round = (
+            max(2, (prior_verdict.audit_round + 1) if prior_verdict is not None else 2)
+            if incremental_enabled
+            else 1
+        )
         audit_runner = self._different_runner(
             mainline.auditor_runner if mainline else primary, reviewers, family=mainline.model_family if mainline else "",
         )
@@ -4013,7 +4178,77 @@ class FormationOrchestrator:
         )
         verdict, path = self._run_audit(
             source, audit_runner, kind="independent_audit", mode="audit", exclude_families=exclude_families,
+            incremental_base_sha=incremental_base_sha, prior_defects=prior_defects, qa_round=qa_round,
         )
+        if (
+            prior_verdict is not None
+            and not prior_verdict.passed
+            and prior_verdict.decision != "inconclusive"
+            and not verdict.passed
+            and verdict.decision != "inconclusive"
+        ):
+            cur_score = verdict.score if type(verdict.score) in (int, float) and math.isfinite(verdict.score) else None
+            prev_score = (
+                prior_verdict.score
+                if type(prior_verdict.score) in (int, float) and math.isfinite(prior_verdict.score)
+                else None
+            )
+            score_improved = (
+                cur_score is not None
+                and prev_score is not None
+                and cur_score >= prev_score + self.spec.qa_policy.plateau_delta
+            )
+            cur_blocking, cur_advisory = classify_audit_defects(verdict.defects)
+            prior_blocking, _ = classify_audit_defects(prior_verdict.defects)
+            defects_reduced = len(cur_blocking) < len(prior_blocking)
+            non_convergence_streak = (
+                (prior_verdict.non_convergence_streak + 1)
+                if (not score_improved and not defects_reduced)
+                else 0
+            )
+            raw_threshold = self.spec.qa_policy.non_convergence_abort_rounds
+            threshold = (
+                raw_threshold
+                if isinstance(raw_threshold, int) and not isinstance(raw_threshold, bool) and raw_threshold > 0
+                else DEFAULT_NON_CONVERGENCE_ABORT_ROUNDS
+            )
+            if (
+                non_convergence_streak >= threshold
+                or (prior_verdict.needs_human_triage and not score_improved and not defects_reduced)
+            ):
+                triage = build_needs_human_triage(
+                    reason=f"audit_non_convergence: {non_convergence_streak} consecutive non-converging audit rounds",
+                    round_idx=qa_round,
+                    consecutive_non_converging=non_convergence_streak,
+                    blocking_defects=cur_blocking or verdict.defects,
+                    advisory_defects=cur_advisory,
+                    prior_verdict_id=prior_verdict.verdict_id,
+                    subject_sha=verdict.subject_sha or source.sha,
+                    incremental_from=incremental_base_sha,
+                    score=cur_score,
+                    prior_score=prev_score,
+                )
+            else:
+                triage = None
+            verdict = replace(
+                verdict,
+                audit_round=qa_round,
+                non_convergence_streak=non_convergence_streak,
+                prior_verdict_id=prior_verdict.verdict_id,
+                incremental_from=incremental_base_sha,
+                needs_human_triage=triage,
+            )
+            if self.ledger is not None:
+                path = self.ledger.save_verdict(verdict)
+        elif incremental_enabled:
+            verdict = replace(
+                verdict,
+                audit_round=qa_round,
+                prior_verdict_id=prior_verdict.verdict_id if prior_verdict is not None else "",
+                incremental_from=incremental_base_sha,
+            )
+            if self.ledger is not None:
+                path = self.ledger.save_verdict(verdict)
         comparison = None
         if mainline is not None:
             comparison = compare_verdicts(mainline, verdict).to_dict()
@@ -4023,6 +4258,18 @@ class FormationOrchestrator:
             "ok": passed, "passed": passed, "audit": verdict.to_dict(), "comparison": comparison,
             "verdict_path": str(path), "subject_sha": source.sha,
         }
+        if verdict.needs_human_triage is not None:
+            result["needs_human_triage"] = verdict.needs_human_triage
+        if verdict.diff_warning:
+            result["diff_warning"] = verdict.diff_warning
+        if incremental_enabled:
+            result["incremental"] = {
+                "enabled": True,
+                "incremental_from": incremental_base_sha,
+                "prior_verdict_id": prior_verdict.verdict_id if prior_verdict is not None else "",
+                "qa_round": qa_round,
+                "non_convergence_streak": verdict.non_convergence_streak,
+            }
         if source.verification is not None:
             return {**result, **_remote_verify_failure(source.verification)}
         policy = self.spec.ui_verify
@@ -4507,6 +4754,8 @@ class FormationOrchestrator:
                         circuit_breaker="remote_env_error", **verdict)
             return {**context, "qa": qa, "subject_sha": active.sha, **_remote_verify_failure(verification)}
         context.update(qa=qa, subject_sha=active.sha, passed=qa["passed"])
+        if qa.get("needs_human_triage"):
+            context["needs_human_triage"] = qa["needs_human_triage"]
         if not qa["passed"] or active.error:
             return {**context, "ok": False, "passed": False, "reason": active.error or "qa_failed"}
         ui_payload = self._ui_verify_once(active)
