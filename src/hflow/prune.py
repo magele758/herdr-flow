@@ -639,6 +639,8 @@ def _protected_path(path: Path, *, broad: set[Path] | None = None) -> bool:
 
 def _build_protected_index(protected: list[Path]) -> tuple[set[Path], set[Path]]:
     """Precompute exact protected paths and their ancestor sets for O(depth) overlap checks."""
+    if not protected:
+        return set(), set()
     broad = _broad_temp_roots()
     exact: set[Path] = set()
     ancestors: set[Path] = set()
@@ -656,6 +658,8 @@ def _collect_protected_inodes(
     protected: list[Path],
 ) -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
     """Collect ``(st_dev, st_ino)`` for protected paths and their non-broad existing ancestors."""
+    if not protected:
+        return set(), set()
     broad = _broad_temp_roots()
     exact_inodes: set[tuple[int, int]] = set()
     ancestor_inodes: set[tuple[int, int]] = set()
@@ -3779,6 +3783,8 @@ def _collect_protected_research_destinations(
         raise OSError(
             f"corrupt research.promoted event envelope ({malformed_envelopes} unreadable row(s))"
         )
+    if not raw_pairs:
+        return protected_paths, protected_inodes
 
     try:
         from . import research as research_mod

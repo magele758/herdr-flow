@@ -25,7 +25,9 @@ from hflow.memory import SharedMemory
 from hflow.prune import (
     PrunePolicy,
     _broad_temp_roots,
+    _build_protected_index,
     _collect,
+    _collect_protected_inodes,
     _darwin_user_temp_dir,
     _default_list_all_terminals,
     _default_rm_terminal,
@@ -37,6 +39,7 @@ from hflow.prune import (
     cleanup_orphaned_tmp,
     cleanup_run_ui_scratch,
     format_prune_report,
+    guarded_worktree_remove_lock,
     plan_prune,
     run_prune,
     stale_judging_max_age_secs,
@@ -3236,6 +3239,20 @@ class DarwinUserTempDirTests(unittest.TestCase):
             "hflow.prune.subprocess.run",
         ) as run:
             self.assertIsNone(_darwin_user_temp_dir())
+            run.assert_not_called()
+
+    def test_empty_protection_skips_getconf(self) -> None:
+        ledger = Ledger(self.root / "ledger.db", self.root / "runs")
+        worktree = self.root / "worktree"
+        worktree.mkdir()
+        with patch("hflow.prune.sys.platform", "darwin"), patch(
+            "hflow.prune.subprocess.run",
+            return_value=_getconf_completed(f"{self.root}\n"),
+        ) as run:
+            with guarded_worktree_remove_lock(worktree, ledger=ledger) as result:
+                self.assertEqual(result, (True, ""))
+            self.assertEqual(_build_protected_index([]), (set(), set()))
+            self.assertEqual(_collect_protected_inodes([]), (set(), set()))
             run.assert_not_called()
 
     def test_getconf_timeout_returns_none(self) -> None:
