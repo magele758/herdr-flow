@@ -163,7 +163,7 @@ Pipe
 <summary><strong>race 赛马</strong> —— 同基线异构并行探索，硬验优先择优</summary>
 
 - 从同一冻结 `base_sha` 拉起 **2–16** 路候选（默认 **3** 路），各占一个独立 git worktree；默认每个真实模型族只出一路，并在 Balanced 与 Turbo 档下均按生效 `model_stack.tiers` 顺位且优先选择健康 Runner（非显式指定的经验降级槽位下沉到健康槽位之后）；`--allow-same-family` 可放宽候选去重（审计仍保持跨族）。
-- 每路候选执行同一条 `verifyCommand`，通过后再由跨模型族只读审计员打分。候选必须**同时通过硬验收（`verification.passed`）与审计判决**才能入围。
+- 每路候选执行同一条 `verifyCommand`，通过后再由跨模型族只读审计员打分。候选必须**同时通过硬验收（`verification.passed`）与审计判决**才能入围。通过的候选判决仍保留非阻断建议。审计同分时，优先比较建议数量，再比较 Runner 档位和可靠度，建议越少排名越靠前。
 - 产出三种结果：`Best`（≥ 2 路入围按分择优）、`unique_pass`（仅 1 路入围）、`no_best`（0 路入围）。存在亚军时，主控笔记会记录亚军的 Runner、假设、摘要、分支与 `git diff <base> <sha>` 比对命令。
 - 支持在胜者上继续衔接：`--post-mode audit` 追加独立复审（优先选择不同于候选审计员的模型族，无其它健康模型族时才复用）；`--subtasks-file` 直接以胜者工作区为起点拆解施工。
 

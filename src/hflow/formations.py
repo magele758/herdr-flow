@@ -3890,12 +3890,13 @@ class FormationOrchestrator:
         score = parsed.score
         if demoted_count and type(score) in (int, float) and -math.inf < score < math.inf:
             score = max(0.70, score - min(0.10, 0.03 * demoted_count))
+        # Candidate ranking and speculative early selection use the finding count.
         return replace(
             parsed,
             passed=decision == "pass",
             decision=decision,
             summary=summary,
-            defects=defect_list,
+            defects=advisory if kind == "candidate" and decision == "pass" else defect_list,
             score=score,
             verify_passed=verification.passed,
             kind=kind,
