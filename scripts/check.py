@@ -100,6 +100,7 @@ TIERS: dict[str, tuple[str, ...]] = {
         "tests.test_turbo_mode",
         "tests.test_formal_verification",
         "tests.test_research",
+        "tests.test_route_a_audit_upgrade",
     ),
     "l1": (
         "tests.test_formations.FormationTests",

@@ -1846,7 +1846,7 @@ class Ledger:
 
     def get_verdict(self, verdict_id: str) -> AuditVerdict | None:
         row = self._one("SELECT data FROM verdicts WHERE verdict_id = ?", (verdict_id,))
-        return AuditVerdict(**json.loads(row["data"])) if row is not None else None
+        return AuditVerdict.from_dict(json.loads(row["data"])) if row is not None else None
 
     def list_verdicts(
         self,
@@ -1857,7 +1857,7 @@ class Ledger:
     ) -> list[AuditVerdict]:
         rows = self._all("""SELECT data FROM verdicts WHERE run_id = ? AND (? IS NULL OR subject_sha = ?)
                             AND (? IS NULL OR kind = ?) ORDER BY rowid""", (run_id, subject_sha, subject_sha, kind, kind))
-        return [AuditVerdict(**json.loads(row["data"])) for row in rows]
+        return [AuditVerdict.from_dict(json.loads(row["data"])) for row in rows]
 
     def upsert_runner_health(self, health: RunnerHealth) -> None:
         with self._write() as db:

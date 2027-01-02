@@ -564,18 +564,57 @@ def _dedupe_dirs(paths: list[Path]) -> list[Path]:
     return seen
 
 
+def _darwin_user_temp_dir() -> Path | None:
+    """Return macOS ``DARWIN_USER_TEMP_DIR`` when ``getconf`` reports an absolute path."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        completed = subprocess.run(
+            ["getconf", "DARWIN_USER_TEMP_DIR"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    raw = (completed.stdout or "").strip()
+    if not raw or not Path(raw).is_absolute():
+        return None
+    return Path(raw)
+
+
 def _default_tmp_dirs() -> list[Path]:
-    """Resolved, de-duplicated default scan roots."""
-    return _dedupe_dirs([Path(tempfile.gettempdir()), Path("/tmp")])
+    """Resolved, de-duplicated default scan roots.
+
+    Includes ``tempfile.gettempdir()`` and ``/tmp``. On macOS, also appends
+    ``getconf DARWIN_USER_TEMP_DIR`` so orphaned ``hflow-*`` entries remain
+    visible when ``TMPDIR`` is overridden.
+    """
+    roots = [Path(tempfile.gettempdir()), Path("/tmp")]
+    darwin = _darwin_user_temp_dir()
+    if darwin is not None:
+        roots.append(darwin)
+    return _dedupe_dirs(roots)
 
 
 def _broad_temp_roots() -> set[Path]:
-    return {
+    roots = {
         Path("/tmp").resolve(),
         Path("/var/tmp").resolve(),
         Path("/private/tmp").resolve(),
         Path(tempfile.gettempdir()).resolve(),
     }
+    darwin = _darwin_user_temp_dir()
+    if darwin is not None:
+        try:
+            roots.add(darwin.expanduser().resolve(strict=False))
+        except OSError:
+            pass
+    return roots
 
 
 def _broad_temp_root(path: Path, *, broad: set[Path] | None = None) -> bool:
@@ -600,6 +639,8 @@ def _protected_path(path: Path, *, broad: set[Path] | None = None) -> bool:
 
 def _build_protected_index(protected: list[Path]) -> tuple[set[Path], set[Path]]:
     """Precompute exact protected paths and their ancestor sets for O(depth) overlap checks."""
+    if not protected:
+        return set(), set()
     broad = _broad_temp_roots()
     exact: set[Path] = set()
     ancestors: set[Path] = set()
@@ -617,6 +658,8 @@ def _collect_protected_inodes(
     protected: list[Path],
 ) -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
     """Collect ``(st_dev, st_ino)`` for protected paths and their non-broad existing ancestors."""
+    if not protected:
+        return set(), set()
     broad = _broad_temp_roots()
     exact_inodes: set[tuple[int, int]] = set()
     ancestor_inodes: set[tuple[int, int]] = set()
@@ -2205,7 +2248,8 @@ def cleanup_orphaned_tmp(
     """Delete aged direct children of the temp roots that use an hflow prefix.
 
     Default roots are the resolved, de-duplicated pair of
-    ``tempfile.gettempdir()`` and ``/tmp``. Only one path component under each
+    ``tempfile.gettempdir()`` and ``/tmp``, plus the macOS
+    ``DARWIN_USER_TEMP_DIR`` fallback when available. Only one path component under each
     root is eligible. Active paths, live worktrees they reference, symlinks,
     and entries newer than ``max_age_hours`` stay. ``hflow-ui-probe-*`` and
     ``hflow-ui-pub-*`` follow the same age rule, including ``max_age_hours == 0``,
@@ -3739,6 +3783,8 @@ def _collect_protected_research_destinations(
         raise OSError(
             f"corrupt research.promoted event envelope ({malformed_envelopes} unreadable row(s))"
         )
+    if not raw_pairs:
+        return protected_paths, protected_inodes
 
     try:
         from . import research as research_mod

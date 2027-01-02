@@ -794,11 +794,11 @@ class TurboFormationTests(GitTestCase):
     def test_race_eliminates_below_minimum_and_ranks_by_score_defects_tier_and_reliability(self):
         self.write_config({"turbo": {"min_race_quality_score": 0.74}})
         candidates = [
-            ("codex", "openai", "high", 0.81, 0.88, ["minor"]),
-            ("agy", "gemini", "high", 0.88, 0.88, ["minor"]),
+            ("codex", "openai", "high", 0.81, 0.88, ["[P1] Minor issue"]),
+            ("agy", "gemini", "high", 0.88, 0.88, ["[P1] Minor issue"]),
             ("claude", "claude", "high", 0.96, 0.87, []),
-            ("cursor-high", "deepseek", "high", 0.97, 0.88, ["minor", "another"]),
-            ("grok", "grok", "mid", 0.98, 0.88, ["minor"]),
+            ("cursor-high", "deepseek", "high", 0.97, 0.88, ["[P1] Minor issue", "[P2] Another issue"]),
+            ("grok", "grok", "mid", 0.98, 0.88, ["[P1] Minor issue"]),
             ("omp", "glm", "low", 0.99, 0.73, []),
         ]
         self.worker.available_runners = [
@@ -824,6 +824,8 @@ class TurboFormationTests(GitTestCase):
                          [runner for runner, *_ in candidates])
         self.assertEqual([candidate["audit"]["score"] for candidate in result["candidates"]],
                          [score for *_, score, _ in candidates])
+        self.assertEqual([candidate["audit"]["defects"] for candidate in result["candidates"]],
+                         [defects for *_, defects in candidates])
         for candidate in result["candidates"]:
             self.assertTrue(candidate["verified"] and candidate["audit"]["passed"], candidate)
         self.assertEqual(result["candidates"][-1]["error"], "Audit quality score below minimum threshold (0.73 < 0.74)")
@@ -1203,7 +1205,8 @@ class TurboFormationTests(GitTestCase):
             if repair is None:
                 return None
             if repair.runner == "codex":
-                return {"passed": True, "decision": "pass", "score": 0.94, "defects": ["missing edge guard"], "summary": "defect"}
+                return {"passed": True, "decision": "pass", "score": 0.94,
+                        "defects": ["[P1] Missing edge guard"], "summary": "defect"}
             return {"passed": True, "decision": "pass", "score": 0.90, "defects": [], "summary": "clean"}
 
         def cleanup(handle, **kwargs):
@@ -1236,6 +1239,10 @@ class TurboFormationTests(GitTestCase):
                     slow_future.result(timeout=10)
         self.assertTrue(result["ok"], result)
         self.assertTrue(slow_cancelled.is_set())
+        audited = self.ledger.list_events(run.run_id, event_types=["speculative.audited"])
+        codex_audit = next(event.payload for event in audited if event.payload["runner"] == "codex")
+        self.assertTrue(codex_audit["passed"], codex_audit)
+        self.assertEqual(codex_audit["defects_count"], 1)
         won = self.ledger.list_events(run.run_id, event_types=["speculative.won"])
         self.assertEqual(len(won), 1)
         self.assertEqual(won[0].payload["winner_runner"], "claude")

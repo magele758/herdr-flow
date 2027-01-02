@@ -523,10 +523,74 @@ def _dedupe_defect_buckets(
     return dedup_blocking, dedup_advisory
 
 
+# Only concrete non-default host conditions can soften a blocker. A mention of
+# HFLOW_HOME, a filesystem, or a hypothetical edge case alone is not enough.
+_ADVERSARIAL_HOST_RE = re.compile(
+    r"\b(?:adversarial|synthetic) environment\b|极端对抗环境"
+    r"|hflow_home[`'\"]?\s*(?:(?:is |was )?(?:placed |located |set |nested )?"
+    r"(?:inside|within|under|in) (?:a |the |an )?|(?:被)?(?:放置|放|设|设置|位)?(?:到|在|于|为)\s*)"
+    r"(?:git\s*)?(?:repo(?:sitory)?(?![a-z])|work(?:ing)?[ -]?tree(?![a-z])|仓库|工作树|工作区)"
+    r"|\b(?:chattr|immutable[ -]flag|overlayfs|fuse[ -](?:mount|filesystem|boundary))\b"
+    r"|(?:exotic|non[ -]?standard|custom|unusual|extreme) (?:filesystem |fs )?"
+    r"(?:extended attributes?|xattrs?|kernel|fuse)"
+    r"|(?:非标准|特殊|非常规|极端)(?:文件系统)?\s*(?:扩展属性|xattr|内核|fuse)|不可变标志",
+    re.IGNORECASE,
+)
+_HARD_AUDIT_IMPACT_RE = re.compile(
+    r"\b(?:not|without|no need for|doesn't require) (?:require )?(?:an? )?(?:adversarial|synthetic) environment"
+    r"|(?:不是|并非|无需|不需要)(?:人造)?极端对抗环境"
+    r"|\b(?:auth(?:entication|orization)?|security|permission|access[ -]control|privilege)[ -]"
+    r"(?:bypass|escalation)|\bbypass(?:es|ing)? (?:the )?(?:auth|security|permission|access control)"
+    r"|\bescalat\w* privileges?|\b(?:core|public|api) contract|\b(?:breaks?|violates?) (?:the )?contract"
+    r"|\b(?:tests?|test suite|formal(?: verification)?|(?:test|formal|ci) gates?)\b.{0,24}"
+    r"(?:fail|broken|regression|does not pass)|\b(?:fail\w*|broken|breaks?) (?:the )?(?:test|formal|ci gate)"
+    r"|\b(?:stla|tlc|pytest|unittest)\b.{0,20}fail"
+    r"|提权|越权|权限提升|(?:绕过|突破)(?:安全|权限|认证|鉴权|授权)|(?:安全|权限|认证|鉴权|授权)绕过"
+    r"|核心(?:契约|合同|约定)|(?:测试|形式化|门禁).{0,16}(?:失败|不通过|未通过|破坏)",
+    re.IGNORECASE,
+)
+_COMMON_HOST_RE = re.compile(r"(?<!non-)(?<!non )\b(?:default|production|prod)\b|(?<!非)默认|生产环境|线上", re.I)
+_DATA_LOSS_RE = re.compile(
+    r"data (?:loss|corruption)|(?:los\w+|delet\w*|corrupt\w*|wip\w*|destroy\w*) .{0,32}(?:data|files?)"
+    r"|数据.{0,6}(?:丢失|损坏|被删)|误删|丢失数据", re.I,
+)
+
+
+def is_adversarial_env_defect(text: str) -> bool:
+    """Require a synthetic host precondition and fail closed on hard impacts."""
+    return bool(
+        _ADVERSARIAL_HOST_RE.search(text)
+        and not _HARD_AUDIT_IMPACT_RE.search(text)
+        and not (_COMMON_HOST_RE.search(text) and _DATA_LOSS_RE.search(text))
+    )
+
+
+_DEMOTION_PREFIX = "[P1] (demoted from P0: adversarial/non-default env) "
+
+
+def _demote_adversarial_defects(blocking: list[str], advisory: list[str]) -> tuple[list[str], int]:
+    if not blocking:
+        return blocking, 0
+    retained: list[str] = []
+    demoted: dict[str, None] = {}
+    for item in blocking:
+        if is_adversarial_env_defect(item):
+            # Structured and flat lists may contain the same issue with and without a tag.
+            text = item
+            while tag := _BLOCKING_DEFECT_RE.match(text):
+                text = text[tag.end():].lstrip(" :：-")
+            demoted[_DEMOTION_PREFIX + text] = None
+        else:
+            retained.append(item)
+    advisory.extend(demoted)
+    return retained, len(demoted)
+
+
 def classify_audit_defects(
     defects: Sequence[str],
     *,
     raw_payload: Mapping[str, Any] | None = None,
+    demote_adversarial_env: bool = True,
 ) -> tuple[list[str], list[str]]:
     """Classify audit defects into ``(blocking_defects, advisory_defects)``.
 
@@ -534,7 +598,7 @@ def classify_audit_defects(
     and ``advisory_defects``/``advisory_p1``) are merged with flat ``defects``
     without silently dropping unaccounted entries. Any explicit blocking/P0 tag
     wins over structured placement, and unlabeled defects remain blocking
-    (fail-closed).
+    (fail-closed) unless the non-default host exception applies.
     """
     normalized = _coerce_defect_items(defects)
     _has_blocking, raw_blocking = _extract_structured_defects(raw_payload, _STRUCTURED_BLOCKING_KEYS)
@@ -559,7 +623,10 @@ def classify_audit_defects(
         else:
             blocking.append(item)
         accounted.add(item)
-    return _dedupe_defect_buckets(blocking, advisory)
+    blocking, advisory = _dedupe_defect_buckets(blocking, advisory)
+    if demote_adversarial_env:
+        blocking, _ = _demote_adversarial_defects(blocking, advisory)
+    return blocking, advisory
 
 
 def _resolve_max_rounds(raw_value: Any, tier: str) -> int:
@@ -726,18 +793,21 @@ def _classify_audit_payload(
     effective_verify_ok = bool(verify_passed) if verification_ok is None else bool(verification_ok)
     blocking_defects: list[str] = []
     advisory_defects: list[str] = []
+    demoted_count = 0
     if not valid or not isinstance(defects, (list, tuple)):
         decision, defect_list = "inconclusive", ["Invalid audit result"]
         blocking_defects = list(defect_list)
         summary = defect_list[0]
     else:
         defect_list = [str(defect) for defect in defects]
-        blocking_defects, advisory_defects = classify_audit_defects(defect_list, raw_payload=result)
-        has_raw_blocking_tag = any(_BLOCKING_DEFECT_RE.search(item) for item in defect_list)
+        blocking_defects, advisory_defects = classify_audit_defects(
+            defect_list, raw_payload=result, demote_adversarial_env=False,
+        )
+        # Every raw P0 is already in blocking. Only the retained blockers veto promotion.
+        blocking_defects, demoted_count = _demote_adversarial_defects(blocking_defects, advisory_defects)
         default_summary = {"pass": "Audit passed", "fail": "Audit failed",
                            "inconclusive": "Audit was inconclusive"}
         summary = str(result.get("summary") or default_summary[decision])
-        promoted = False
         if decision == "pass" and blocking_defects:
             decision = "fail"
             defect_list = list(blocking_defects)
@@ -749,11 +819,9 @@ def _classify_audit_payload(
             and effective_verify_ok
             and advisory_defects
             and not blocking_defects
-            and not has_raw_blocking_tag
             and not _is_infra_or_timeout_result(result)
         ):
             decision = "pass"
-            promoted = True
             defect_list = []
             summary = _format_advisory_summary(result.get("summary"), advisory_defects, promoted=True)
         elif decision == "pass" and advisory_defects:
@@ -767,7 +835,8 @@ def _classify_audit_payload(
         key: result[key] for key in (
             "verdict_id", "run_id", "task_id", "attempt_id", "subject_sha", "criteria_rev",
             "kind", "model_family", "evidence_refs", "findings", "score", "created_at",
-            "schema_version",
+            "schema_version", "subscores", "diff_warning", "needs_human_triage", "audit_round",
+            "non_convergence_streak", "prior_verdict_id", "incremental_from",
         ) if key in result
     }
     verdict = AuditVerdict(
@@ -781,6 +850,14 @@ def _classify_audit_payload(
         decision=decision,
         **verdict_fields,
     )
+    raw_score = verdict.score
+    if demoted_count and type(raw_score) in (int, float) and -math.inf < raw_score < math.inf:
+        deduction = min(0.10, 0.03 * demoted_count)
+        if decision == "pass":
+            adjusted = min(raw_score, max(0.70, raw_score - deduction))
+        else:
+            adjusted = max(0.0, raw_score - deduction)
+        verdict.score = round(adjusted, 4)
     return verdict, blocking_defects, advisory_defects
 
 
@@ -802,6 +879,27 @@ def _audit_verdict(
         severity_gate=severity_gate,
     )
     return verdict
+
+
+def build_needs_human_triage(
+    *, reason: str, round_idx: int, consecutive_non_converging: int,
+    blocking_defects: Sequence[str], advisory_defects: Sequence[str] = (),
+    prior_verdict_id: str = "", subject_sha: str = "", incremental_from: str = "",
+    score: float | None = None, prior_score: float | None = None,
+) -> dict[str, Any]:
+    """Capture the evidence needed to resume a stalled QA loop manually."""
+    return {
+        "required": True, "reason": reason, "round": round_idx,
+        "consecutive_non_converging": consecutive_non_converging,
+        "blocking_defects": list(blocking_defects), "advisory_defects": list(advisory_defects),
+        "prior_verdict_id": prior_verdict_id, "subject_sha": subject_sha,
+        "incremental_from": incremental_from, "score": score, "prior_score": prior_score,
+        "suggested_actions": [
+            "Reproduce the remaining blockers on the audited revision.",
+            "Compare the last two verdicts and separate advisories from required fixes.",
+            "Assign the next fix and rerun verification before resuming QA.",
+        ],
+    }
 
 
 def run_qa_loop(
@@ -843,6 +941,8 @@ def run_qa_loop(
     prev_score: float | None = None
     non_convergence_streak: int = 0
     prev_round_sha = ""
+    prev_verdict_id = ""
+    needs_human_triage = None
     prev_prior_defects: list[str] = []
     accumulated_advisory_defects: list[str] = []
     consolidated_defects: list[str] = []
@@ -872,7 +972,7 @@ def run_qa_loop(
                      max_rounds=max_rounds, circuit_breaker=breaker, **verdict.to_dict(), **extra)
         return {"passed": passed, "round": round_idx, "max_rounds": max_rounds,
                 "escalations": escalation_notes, "last_verdict": verdict.to_dict(),
-                "circuit_breaker": breaker, **extra}
+                "circuit_breaker": breaker, "needs_human_triage": needs_human_triage, **extra}
 
     def verify_round():
         raw = None
@@ -1053,7 +1153,10 @@ def run_qa_loop(
         if verdict.passed:
             return finish(True)
 
+        prior_verdict_id = verdict.prior_verdict_id or prev_verdict_id
+        prior_score = prev_score
         if not verdict.skipped_audit and verdict.decision != "inconclusive":
+            prev_verdict_id = verdict.verdict_id
             round_sha = verdict.subject_sha or pre_round_sha
             if round_sha:
                 prev_round_sha = round_sha
@@ -1124,25 +1227,15 @@ def run_qa_loop(
                 nc_abort_rounds = 0
 
             if nc_abort_rounds > 0 and non_convergence_streak >= nc_abort_rounds:
+                abort_action = "abort_non_convergence"
+                abort_streak = non_convergence_streak
                 residual_blocking = list(blocking_defects) if blocking_defects else list(verdict.defects)
-                consolidated_defects = list(dict.fromkeys([*residual_blocking, *accumulated_advisory_defects]))
                 breaker = (
                     f"qa_non_convergence: no score gain >= {policy.plateau_delta:.2f} "
                     f"or blocking defect reduction for {non_convergence_streak} rounds "
                     f"(blocking={cur_blocking_count})"
                 )
-                emitter.emit(
-                    "qa_escalation",
-                    action="abort_non_convergence",
-                    round=round_idx,
-                    reason=breaker,
-                    circuit_breaker=breaker,
-                    blocking_defects=residual_blocking,
-                    advisory_defects=list(accumulated_advisory_defects),
-                    consolidated_defects=list(consolidated_defects),
-                )
-                break
-        if score is not None:
+        if not breaker and score is not None:
             if best_score is None or score >= best_score + policy.plateau_delta:
                 best_score = score
                 stagnant_rounds = 0
@@ -1154,17 +1247,34 @@ def run_qa_loop(
                     if (blocking_defects or advisory_defects)
                     else list(verdict.defects)
                 )
-                consolidated_defects = list(dict.fromkeys([*residual_blocking, *accumulated_advisory_defects]))
+                abort_action = "abort_plateau"
+                abort_streak = stagnant_rounds
                 breaker = (
                     f"qa_score_plateau: no improvement >= {policy.plateau_delta:.2f} "
                     f"for {stagnant_rounds} rounds (best={best_score:.2f})"
                 )
-                emitter.emit("qa_escalation", action="abort_plateau", round=round_idx,
-                             reason=breaker, circuit_breaker=breaker,
-                             blocking_defects=residual_blocking,
-                             advisory_defects=list(accumulated_advisory_defects),
-                             consolidated_defects=list(consolidated_defects))
-                break
+        if breaker:
+            consolidated_defects = list(dict.fromkeys([*residual_blocking, *accumulated_advisory_defects]))
+            needs_human_triage = build_needs_human_triage(
+                reason=breaker.partition(":")[0], round_idx=round_idx,
+                consecutive_non_converging=abort_streak, blocking_defects=residual_blocking,
+                advisory_defects=accumulated_advisory_defects, prior_verdict_id=prior_verdict_id,
+                subject_sha=verdict.subject_sha or pre_round_sha,
+                incremental_from=verdict.incremental_from or inc_base_sha,
+                score=score, prior_score=prior_score,
+            )
+            verdict.needs_human_triage = needs_human_triage
+            verdict.audit_round = round_idx
+            verdict.non_convergence_streak = non_convergence_streak
+            verdict.prior_verdict_id = prior_verdict_id
+            verdict.incremental_from = needs_human_triage["incremental_from"]
+            emitter.emit(
+                "qa_escalation", action=abort_action, round=round_idx, reason=breaker,
+                circuit_breaker=breaker, blocking_defects=residual_blocking,
+                advisory_defects=list(accumulated_advisory_defects),
+                consolidated_defects=list(consolidated_defects), needs_human_triage=needs_human_triage,
+            )
+            break
         if round_idx == max_rounds:
             residual_blocking = (
                 list(blocking_defects)

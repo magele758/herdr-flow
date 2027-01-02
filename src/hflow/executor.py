@@ -87,8 +87,71 @@ def _safe_log_component(value: object, fallback: str) -> str:
     return cleaned or fallback
 
 
+def _inspect_audit_diff_scale(audit_dir: str, diff_base: str, subject_sha: str) -> dict[str, Any]:
+    """Measure the audited diff and build a non-blocking oversized-diff notice.
+
+    Never raises: an unreadable repository or empty range yields ``oversized=False``.
+    """
+    empty: dict[str, Any] = {
+        "total_lines": 0, "file_count": 0, "max_file": "", "max_file_lines": 0,
+        "oversized": False, "warning": "",
+    }
+    subject = str(subject_sha or "").strip()
+    if not audit_dir or not subject:
+        return empty
+    try:
+        result = None
+        base = str(diff_base or "").strip()
+        if base:
+            verified = _git(audit_dir, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
+            if verified.returncode == 0:
+                result = _git(audit_dir, "diff", "--numstat", f"{base}..{subject}")
+        if result is None or result.returncode != 0:
+            result = _git(audit_dir, "show", "--numstat", "--format=", subject)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return empty
+    if result is None or result.returncode != 0:
+        return empty
+    total_lines = 0
+    file_count = 0
+    max_file = ""
+    max_file_lines = 0
+    for line in result.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        added_raw, deleted_raw = parts[0].strip(), parts[1].strip()
+        # Binary entries report "-" and carry no line counts.
+        if not added_raw.isdigit() or not deleted_raw.isdigit():
+            continue
+        changed = int(added_raw) + int(deleted_raw)
+        path = parts[-1].strip()
+        file_count += 1
+        total_lines += changed
+        if changed > max_file_lines:
+            max_file, max_file_lines = path, changed
+    total_threshold = contracts.AUDIT_OVERSIZED_DIFF_TOTAL_LINES
+    file_threshold = contracts.AUDIT_OVERSIZED_DIFF_FILE_LINES
+    oversized = total_lines > total_threshold or max_file_lines > file_threshold
+    warning = (
+        f"Oversized diff notice: {total_lines} lines changed across {file_count} file(s) "
+        f"(largest file: {max_file} with {max_file_lines} lines; thresholds: "
+        f">{total_threshold} total or >{file_threshold} per file). "
+        "Consider splitting into smaller PRs for higher-signal review."
+        if oversized
+        else ""
+    )
+    return {
+        "total_lines": total_lines, "file_count": file_count,
+        "max_file": max_file, "max_file_lines": max_file_lines,
+        "oversized": oversized, "warning": warning,
+    }
+
+
 class HerdrFleetWorkerExecutor:
     """Execute worker attempts and keep ownership of their ephemeral resources."""
+
+    _inspect_audit_diff_scale = staticmethod(_inspect_audit_diff_scale)
 
     def __init__(
         self,
@@ -2786,6 +2849,7 @@ class HerdrFleetWorkerExecutor:
             "run_id": self.spec.run_id or "", "task_id": self.spec.task_id,
         }
         audit_meta: dict[str, str] = {}
+        diff_warning = ""
 
         def _ensure_context_family() -> None:
             if not context["model_family"]:
@@ -2794,6 +2858,9 @@ class HerdrFleetWorkerExecutor:
         audit_usage = ""
 
         def _attach_audit_meta(verdict: AuditVerdict) -> AuditVerdict:
+            if isinstance(verdict, AuditVerdict) and diff_warning and not verdict.diff_warning:
+                # replace() drops ad-hoc attributes, so attach them after building the copy.
+                verdict = replace(verdict, diff_warning=diff_warning)
             if audit_meta:
                 setattr(verdict, "_telemetry_meta", dict(audit_meta))
             if audit_usage:
@@ -2814,6 +2881,11 @@ class HerdrFleetWorkerExecutor:
             base = subject_sha or memory_ops.freeze_git_snapshot(repo, work_dir)
             audit_dir = self._materialize(repo, branch, base, audit=True)
             context["subject_sha"] = _git_output(audit_dir, "rev-parse", "--verify", "HEAD")
+            scale_base = incremental_base or scope_base
+            diff_scale = _inspect_audit_diff_scale(
+                audit_dir, scale_base, context["subject_sha"],
+            )
+            diff_warning = str(diff_scale.get("warning") or "")
             audit_multi_agent = ""
             profile = self._execution_profile()
             # Read-only audits stay lightweight: a scoped shard audit, an incremental re-audit
@@ -2906,12 +2978,26 @@ class HerdrFleetWorkerExecutor:
             else:
                 audit_criteria = list(self.spec.criteria)
             severity_block = (
-                "Severity labels: prefix every defect with [P0] (blocking: correctness, safety, "
-                "severe regression, weakened or deleted tests) or [P1] / [P2] (advisory "
-                "improvements). When convenient, also return blocking_defects (array of strings, "
-                "the [P0] items) and advisory_defects (array of strings, the [P1]/[P2] items) "
-                "alongside the fields below; passed, decision, score, summary, defects, and "
-                "evidence_refs keep their existing shape.\n"
+                "Severity calibration (apply before labelling any defect):\n"
+                "- [P0] (blocking) ONLY for defects triggerable under default/common production "
+                "configurations causing data loss, security privilege escalation/bypass, core "
+                "contract breakage, severe regression, or test/formal gate failure (including "
+                "weakened or deleted tests).\n"
+                "- [P1] / [P2] (advisory, non-blocking) for artificial extreme adversarial "
+                "environments (e.g., placing HFLOW_HOME inside a Git repository, exotic or "
+                "non-standard filesystem extended attributes, or non-standard kernel boundaries), "
+                "stylistic nits, or optional improvements: deduct modestly from score where "
+                "warranted, but do NOT label [P0] or veto PASS.\n"
+                "Prefix every defect with [P0], [P1] or [P2]. When convenient, also return "
+                "blocking_defects (array of strings, the [P0] items) and advisory_defects "
+                "(array of strings, the [P1]/[P2] items) alongside the fields below; passed, "
+                "decision, score, summary, defects, and evidence_refs keep their existing shape.\n"
+            )
+            diff_notice_block = (
+                "Pre-audit diff scale notice (non-blocking; do NOT treat diff size alone as a "
+                f"P0 defect): {diff_warning}\n"
+                if diff_warning
+                else ""
             )
             prompt = (
                 f"Audit the frozen repository at {context['subject_sha']} ({depth}).\n"
@@ -2921,6 +3007,7 @@ class HerdrFleetWorkerExecutor:
                 "Note: Automated test verification already ran and passed outside this read-only audit sandbox; "
                 "do not fail solely because the read-only sandbox blocks temporary-directory writes.\n"
                 f"{incremental_block}"
+                f"{diff_notice_block}"
                 f"{audit_multi_agent}{audit_inbox_block}{audit_research_block}"
                 "Evaluate strictly across four quality dimensions:\n"
                 "- Correctness (正确性: meets requirements and contracts without bugs).\n"
@@ -2932,7 +3019,9 @@ class HerdrFleetWorkerExecutor:
                 "Inspect the repository without making changes. Return only a JSON object with "
                 "boolean fields passed and decision (both equal), score (number, float from 0.0 to 1.0, "
                 "also written 0.0..1.0), summary (string), defects (array of strings), and evidence_refs "
-                "(array of strings). "
+                "(array of strings). Include an optional subscores object with float keys correctness, "
+                "architecture, edge_cases, and tests (each from 0.0 to 1.0), plus optional "
+                "blocking_defects and advisory_defects arrays of strings. "
                 "Score bands: >= 0.85 means a clean, high-quality implementation; "
                 "0.70-0.84 means acceptable/usable with noticeable imperfections; "
                 "< 0.70 means hacky/superficial, poor structure, weakened tests, or missed edge cases "

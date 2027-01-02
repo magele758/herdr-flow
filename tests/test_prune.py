@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -23,7 +24,11 @@ from hflow.ledger import Ledger
 from hflow.memory import SharedMemory
 from hflow.prune import (
     PrunePolicy,
+    _broad_temp_roots,
+    _build_protected_index,
     _collect,
+    _collect_protected_inodes,
+    _darwin_user_temp_dir,
     _default_list_all_terminals,
     _default_rm_terminal,
     _default_tmp_dirs,
@@ -34,6 +39,7 @@ from hflow.prune import (
     cleanup_orphaned_tmp,
     cleanup_run_ui_scratch,
     format_prune_report,
+    guarded_worktree_remove_lock,
     plan_prune,
     run_prune,
     stale_judging_max_age_secs,
@@ -1707,7 +1713,7 @@ class PruneEngineTests(unittest.TestCase):
                 "XDG_STATE_HOME": str(self.root / "xdg-bad"),
                 "HC_SESSION": "default",
             }), patch("hflow.prune.hflow_home", return_value=self.root / "inv-home"), \
-                    patch("hflow.prune.subprocess.run", side_effect=AssertionError("hc must not run")):
+                    patch("hflow.prune.subprocess.run", side_effect=_forbid_hc_subprocess):
                 report = plan_prune(policy)
             self.assertFalse(report.ok)
             self.assertTrue(any("list terminals failed" in err for err in report.errors))
@@ -3183,6 +3189,196 @@ class PruneImageMediaAwaitingTtlAndUntrackedWorktreeTests(unittest.TestCase):
         self.assertEqual(args.awaiting_closeout_days, 5.5)
         policy = cli._prune_policy_from_args(args)
         self.assertEqual(policy.awaiting_closeout_max_age_days, 5.5)
+
+
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
+def _forbid_hc_subprocess(args, **kwargs):
+    command = [str(part) for part in (args or [])]
+    if command[:2] == ["getconf", "DARWIN_USER_TEMP_DIR"]:
+        return _REAL_SUBPROCESS_RUN(args, **kwargs)
+    raise AssertionError("hc must not run")
+
+
+def _getconf_completed(stdout: str, *, returncode: int = 0) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(
+        args=["getconf", "DARWIN_USER_TEMP_DIR"],
+        returncode=returncode,
+        stdout=stdout,
+        stderr="",
+    )
+
+
+class DarwinUserTempDirTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_darwin_user_temp_dir_returns_absolute_getconf_path(self) -> None:
+        target = self.root / "darwin-tmp"
+        target.mkdir()
+        with patch("hflow.prune.sys.platform", "darwin"), patch(
+            "hflow.prune.subprocess.run",
+            return_value=_getconf_completed(f"  {target}\n"),
+        ) as run:
+            result = _darwin_user_temp_dir()
+        self.assertEqual(result, Path(str(target)))
+        run.assert_called_once()
+        args, kwargs = run.call_args
+        self.assertEqual(args[0], ["getconf", "DARWIN_USER_TEMP_DIR"])
+        self.assertEqual(kwargs.get("stdin"), subprocess.DEVNULL)
+        self.assertTrue(kwargs.get("capture_output"))
+        self.assertTrue(kwargs.get("text"))
+        self.assertEqual(kwargs.get("timeout"), 2.0)
+        self.assertFalse(kwargs.get("check"))
+
+    def test_non_darwin_skips_getconf(self) -> None:
+        with patch("hflow.prune.sys.platform", "linux"), patch(
+            "hflow.prune.subprocess.run",
+        ) as run:
+            self.assertIsNone(_darwin_user_temp_dir())
+            run.assert_not_called()
+
+    def test_empty_protection_skips_getconf(self) -> None:
+        ledger = Ledger(self.root / "ledger.db", self.root / "runs")
+        worktree = self.root / "worktree"
+        worktree.mkdir()
+        with patch("hflow.prune.sys.platform", "darwin"), patch(
+            "hflow.prune.subprocess.run",
+            return_value=_getconf_completed(f"{self.root}\n"),
+        ) as run:
+            with guarded_worktree_remove_lock(worktree, ledger=ledger) as result:
+                self.assertEqual(result, (True, ""))
+            self.assertEqual(_build_protected_index([]), (set(), set()))
+            self.assertEqual(_collect_protected_inodes([]), (set(), set()))
+            run.assert_not_called()
+
+    def test_getconf_timeout_returns_none(self) -> None:
+        with patch("hflow.prune.sys.platform", "darwin"), patch(
+            "hflow.prune.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["getconf", "DARWIN_USER_TEMP_DIR"], timeout=2.0),
+        ):
+            self.assertIsNone(_darwin_user_temp_dir())
+
+    def test_getconf_missing_returns_none(self) -> None:
+        with patch("hflow.prune.sys.platform", "darwin"), patch(
+            "hflow.prune.subprocess.run",
+            side_effect=FileNotFoundError("getconf"),
+        ):
+            self.assertIsNone(_darwin_user_temp_dir())
+
+    def test_getconf_nonzero_returns_none(self) -> None:
+        with patch("hflow.prune.sys.platform", "darwin"), patch(
+            "hflow.prune.subprocess.run",
+            return_value=_getconf_completed("/var/folders/xx/T/\n", returncode=1),
+        ):
+            self.assertIsNone(_darwin_user_temp_dir())
+
+    def test_getconf_blank_or_relative_output_returns_none(self) -> None:
+        cases = ("", "   \n", "relative/tmp", "tmp/foo")
+        for stdout in cases:
+            with self.subTest(stdout=stdout), patch("hflow.prune.sys.platform", "darwin"), patch(
+                "hflow.prune.subprocess.run",
+                return_value=_getconf_completed(stdout),
+            ):
+                self.assertIsNone(_darwin_user_temp_dir())
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS DARWIN_USER_TEMP_DIR")
+    def test_overridden_tmpdir_still_includes_darwin_user_temp_dir(self) -> None:
+        raw = subprocess.check_output(["getconf", "DARWIN_USER_TEMP_DIR"], text=True).strip()
+        darwin = Path(raw).resolve()
+        override = self.root / "override-tmp"
+        override.mkdir()
+        with patch("hflow.prune.tempfile.gettempdir", return_value=str(override)):
+            roots = _default_tmp_dirs()
+            broad = _broad_temp_roots()
+        self.assertIn(override.resolve(), roots)
+        self.assertIn(Path("/tmp").resolve(), roots)
+        self.assertIn(darwin, roots)
+        self.assertIn(darwin, broad)
+        self.assertEqual(len(roots), len(set(roots)))
+
+    def test_dedupes_when_darwin_dir_matches_tmpdir_or_tmp(self) -> None:
+        override = self.root / "override-tmp"
+        override.mkdir()
+        resolved_override = override.resolve()
+        tmp_resolved = Path("/tmp").resolve()
+
+        with patch("hflow.prune.sys.platform", "darwin"), patch(
+            "hflow.prune.tempfile.gettempdir", return_value=str(override),
+        ), patch(
+            "hflow.prune.subprocess.run",
+            return_value=_getconf_completed(f"{resolved_override}\n"),
+        ):
+            roots = _default_tmp_dirs()
+        self.assertEqual(roots.count(resolved_override), 1)
+        self.assertIn(tmp_resolved, roots)
+
+        with patch("hflow.prune.sys.platform", "darwin"), patch(
+            "hflow.prune.tempfile.gettempdir", return_value=str(override),
+        ), patch(
+            "hflow.prune.subprocess.run",
+            return_value=_getconf_completed("/tmp\n"),
+        ):
+            roots = _default_tmp_dirs()
+            broad = _broad_temp_roots()
+        self.assertEqual(roots.count(tmp_resolved), 1)
+        self.assertIn(tmp_resolved, broad)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS /var -> /private/var")
+    def test_dedupes_symlinked_var_and_private_var(self) -> None:
+        raw = subprocess.check_output(["getconf", "DARWIN_USER_TEMP_DIR"], text=True).strip()
+        via_var = Path(raw)
+        via_private = via_var.resolve()
+        self.assertNotEqual(str(via_var), str(via_private))
+        with patch("hflow.prune.tempfile.gettempdir", return_value=str(via_private)), patch(
+            "hflow.prune.subprocess.run",
+            return_value=_getconf_completed(f"{via_var}\n"),
+        ):
+            roots = _default_tmp_dirs()
+            broad = _broad_temp_roots()
+        self.assertEqual(roots.count(via_private), 1)
+        self.assertIn(via_private, broad)
+
+    def test_cleanup_scans_darwin_dir_when_tmpdir_overridden(self) -> None:
+        darwin_root = self.root / "darwin-user-tmp"
+        override = self.root / "override-tmp"
+        darwin_root.mkdir()
+        override.mkdir()
+        aged = darwin_root / "hflow-orphan-aged"
+        aged.mkdir()
+        (aged / "pad.txt").write_text("aged", encoding="utf-8")
+        _backdate(aged, hours=48)
+        keep = override / "hflow-fresh"
+        keep.mkdir()
+        (keep / "pad.txt").write_text("fresh", encoding="utf-8")
+
+        allowed = {darwin_root.resolve(), override.resolve()}
+
+        def isolated_default_tmp_dirs() -> list[Path]:
+            return [path for path in _default_tmp_dirs() if path in allowed]
+
+        with patch("hflow.prune.sys.platform", "darwin"), patch(
+            "hflow.prune.tempfile.gettempdir", return_value=str(override),
+        ), patch(
+            "hflow.prune.subprocess.run",
+            return_value=_getconf_completed(f"{darwin_root}\n"),
+        ):
+            roots = _default_tmp_dirs()
+            self.assertIn(darwin_root.resolve(), roots)
+            self.assertIn(override.resolve(), roots)
+            with patch("hflow.prune._default_tmp_dirs", side_effect=isolated_default_tmp_dirs):
+                preview = cleanup_orphaned_tmp(max_age_hours=24, dry_run=True)
+                self.assertIn("hflow-orphan-aged", {Path(path).name for path in preview["removed"]})
+                self.assertTrue(aged.exists())
+                applied = cleanup_orphaned_tmp(max_age_hours=24, dry_run=False)
+
+        self.assertFalse(aged.exists())
+        self.assertTrue(keep.is_dir())
+        self.assertIn("hflow-orphan-aged", {Path(path).name for path in applied["removed"]})
+        self.assertTrue(applied["ok"])
 
 
 if __name__ == "__main__":
