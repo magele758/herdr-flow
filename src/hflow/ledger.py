@@ -12,9 +12,16 @@ from pathlib import Path, PurePosixPath
 import posixpath
 import re
 import sqlite3
+import stat
 import tempfile
+import threading
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Sequence
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from .contracts import (
     DEFAULT_VERIFY_CACHE_TTL_SECS,
@@ -765,6 +772,144 @@ def _claim_paths_overlap(left: list[str], right: list[str]) -> bool:
     return any(a[:len(b)] == b or b[:len(a)] == a for a in left_paths for b in right_paths)
 
 
+_LEDGER_IO_LOCK_STATE = threading.local()
+_LEDGER_IO_FALLBACK_GUARD = threading.Lock()
+_LEDGER_IO_FALLBACK_LOCKS: dict[tuple[int, int] | str, threading.RLock] = {}
+
+
+@contextmanager
+def ledger_io_lock(
+    db_paths: Path | str | Sequence[Path | str],
+    *,
+    exclusive: bool = False,
+) -> Iterator[None]:
+    """Cross-process, cross-thread RW advisory lock on each ledger directory's kernel vnode.
+
+    Locks ``db_path.parent`` directly via ``os.open(..., O_RDONLY | O_DIRECTORY)`` +
+    ``fcntl.flock(dir_fd, LOCK_SH | LOCK_EX)`` without creating any lock files or modifying
+    ``ledger.db``, ``-wal``, or ``-shm``. Multiple directories are deduplicated and locked in
+    canonical ``(st_dev, st_ino)`` order to prevent AB-BA deadlocks. Same-thread reentrant
+    ``LOCK_SH`` (and same-thread ``LOCK_SH`` inside ``LOCK_EX``) are tracked via thread-local
+    counters so writers never self-deadlock behind waiting exclusive locks.
+    """
+    if isinstance(db_paths, (str, Path)):
+        raw_list: list[Path | str] = [db_paths]
+    else:
+        raw_list = list(db_paths)
+
+    candidates: dict[tuple[int, int], int] = {}
+    fallback_keys: list[str] = []
+    opened_fds: list[int] = []
+    try:
+        for item in raw_list:
+            if not item:
+                continue
+            parent = Path(item).expanduser().parent
+            try:
+                resolved_parent = parent.resolve()
+            except OSError:
+                resolved_parent = parent
+            if not resolved_parent.is_dir():
+                continue
+            if fcntl is None:
+                key_str = str(resolved_parent)
+                if key_str not in fallback_keys:
+                    fallback_keys.append(key_str)
+                continue
+            dir_fd = os.open(
+                resolved_parent,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+            )
+            try:
+                st = os.fstat(dir_fd)
+                key = (st.st_dev, st.st_ino)
+            except BaseException:
+                os.close(dir_fd)
+                raise
+            if key in candidates:
+                os.close(dir_fd)
+            else:
+                candidates[key] = dir_fd
+                opened_fds.append(dir_fd)
+
+        if fcntl is None:
+            acquired_fb: list[threading.RLock] = []
+            try:
+                for key_str in sorted(fallback_keys):
+                    with _LEDGER_IO_FALLBACK_GUARD:
+                        lk = _LEDGER_IO_FALLBACK_LOCKS.get(key_str)
+                        if lk is None:
+                            lk = threading.RLock()
+                            _LEDGER_IO_FALLBACK_LOCKS[key_str] = lk
+                    lk.acquire()
+                    acquired_fb.append(lk)
+                yield
+            finally:
+                for lk in reversed(acquired_fb):
+                    lk.release()
+            return
+
+        sh_depths: dict[tuple[int, int], int] | None = getattr(_LEDGER_IO_LOCK_STATE, "sh", None)
+        if sh_depths is None:
+            sh_depths = {}
+            _LEDGER_IO_LOCK_STATE.sh = sh_depths
+        ex_depths: dict[tuple[int, int], int] | None = getattr(_LEDGER_IO_LOCK_STATE, "ex", None)
+        if ex_depths is None:
+            ex_depths = {}
+            _LEDGER_IO_LOCK_STATE.ex = ex_depths
+
+        acquired: list[tuple[tuple[int, int], int, bool, bool]] = []
+        try:
+            for key in sorted(candidates.keys()):
+                dir_fd = candidates[key]
+                cur_ex = ex_depths.get(key, 0)
+                cur_sh = sh_depths.get(key, 0)
+                if exclusive:
+                    if cur_ex > 0:
+                        ex_depths[key] = cur_ex + 1
+                        acquired.append((key, dir_fd, True, False))
+                    elif cur_sh > 0:
+                        raise OSError(f"Cannot upgrade shared ledger lock to exclusive on {key}")
+                    else:
+                        fcntl.flock(dir_fd, fcntl.LOCK_EX)
+                        ex_depths[key] = 1
+                        acquired.append((key, dir_fd, True, True))
+                else:
+                    if cur_ex > 0 or cur_sh > 0:
+                        sh_depths[key] = cur_sh + 1
+                        acquired.append((key, dir_fd, False, False))
+                    else:
+                        fcntl.flock(dir_fd, fcntl.LOCK_SH)
+                        sh_depths[key] = 1
+                        acquired.append((key, dir_fd, False, True))
+            yield
+        finally:
+            for key, dir_fd, was_ex, did_flock in reversed(acquired):
+                if was_ex:
+                    nxt = ex_depths.get(key, 1) - 1
+                    if nxt <= 0:
+                        ex_depths.pop(key, None)
+                    else:
+                        ex_depths[key] = nxt
+                else:
+                    nxt = sh_depths.get(key, 1) - 1
+                    if nxt <= 0:
+                        sh_depths.pop(key, None)
+                    else:
+                        sh_depths[key] = nxt
+                if did_flock:
+                    try:
+                        fcntl.flock(dir_fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+    finally:
+        for fd in opened_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 class Ledger:
     """Single-file SQLite (WAL) authoritative store with atomic file artifacts under run_dir."""
 
@@ -782,24 +927,25 @@ class Ledger:
             return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.runs_root.mkdir(parents=True, exist_ok=True)
-        with closing(self._connect()) as db:
-            # Switching a fresh DB to WAL can fail immediately during concurrent initialization.
-            deadline = time.monotonic() + 10
-            while True:
-                try:
-                    mode = db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
-                    break
-                except sqlite3.OperationalError as exc:
-                    if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.02)
-            if mode != "wal":
-                raise LedgerError(f"Database could not enter WAL mode: {self.db_path}")
-            db.executescript(_SCHEMA)
-            _ensure_runner_telemetry_columns(db)
-            _ensure_attempt_columns(db)
-            _ensure_incidents_columns(db)
-            _ensure_incidents_index(db)
+        with ledger_io_lock(self.db_path, exclusive=False):
+            with closing(self._connect()) as db:
+                # Switching a fresh DB to WAL can fail immediately during concurrent initialization.
+                deadline = time.monotonic() + 10
+                while True:
+                    try:
+                        mode = db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.02)
+                if mode != "wal":
+                    raise LedgerError(f"Database could not enter WAL mode: {self.db_path}")
+                db.executescript(_SCHEMA)
+                _ensure_runner_telemetry_columns(db)
+                _ensure_attempt_columns(db)
+                _ensure_incidents_columns(db)
+                _ensure_incidents_index(db)
 
     def _connect(self) -> sqlite3.Connection:
         if self._read_only:
@@ -828,9 +974,10 @@ class Ledger:
     def _write(self) -> Iterator[sqlite3.Connection]:
         if self._read_only:
             raise LedgerError("Ledger opened in read-only mode")
-        with closing(self._connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            yield db
+        with ledger_io_lock(self.db_path, exclusive=False):
+            with closing(self._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                yield db
 
     def _one(self, sql: str, params: tuple[Any, ...]) -> sqlite3.Row | None:
         with closing(self._connect()) as db:

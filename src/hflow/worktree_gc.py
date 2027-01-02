@@ -556,6 +556,7 @@ def apply_run_git_gc(
     *,
     prune_registrations: bool = True,
     extra_active_paths_fn: Callable[[], Sequence[str] | None] | None = None,
+    remove_guard: Callable[[Path], Any] | None = None,
 ) -> WorktreeGcReport:
     """Execute planned worktree removals, safe branch deletions, and stale registration prune."""
     report = WorktreeGcReport(dry_run=False, plans=list(plans))
@@ -566,7 +567,12 @@ def apply_run_git_gc(
             report.kept_paths.append(plan.worktree_path)
             continue
         try:
-            _apply_git_plan(plan, report, extra_active_paths_fn=extra_active_paths_fn)
+            _apply_git_plan(
+                plan,
+                report,
+                extra_active_paths_fn=extra_active_paths_fn,
+                remove_guard=remove_guard,
+            )
         except (OSError, ValueError) as exc:
             report.errors.append(str(exc))
     report.ok = not report.errors
@@ -578,6 +584,7 @@ def _apply_git_plan(
     report: WorktreeGcReport,
     *,
     extra_active_paths_fn: Callable[[], Sequence[str] | None] | None = None,
+    remove_guard: Callable[[Path], Any] | None = None,
 ) -> None:
     repo, path = Path(plan.repo_path), Path(plan.worktree_path)
     target, base = plan._git_refs
@@ -609,19 +616,28 @@ def _apply_git_plan(
     registrations = _registrations(repo)
     present = path.exists()
     if any(entry.path == path for entry in registrations[1:]):
-        # Final live reload right before git worktree remove (after full replan & registration
-        # query) so a promotion recorded during that interval can never be deleted.
-        if callable(extra_active_paths_fn):
-            final_extra = extra_active_paths_fn()
+        # Final live reload + removal serialized under remove_guard (when supplied) so no
+        # concurrent promotion can commit between reloading SQLite and executing git worktree remove.
+        from contextlib import nullcontext
+
+        guard_cm = remove_guard(path) if callable(remove_guard) else nullcontext(None)
+        with guard_cm as guarded_extra:
+            if callable(remove_guard):
+                final_extra = guarded_extra
+            elif callable(extra_active_paths_fn):
+                final_extra = extra_active_paths_fn()
+            else:
+                final_extra = ()
             if final_extra is None:
                 report.kept_paths.append(str(path))
                 raise OSError(f"{path}: unable to reload live protected paths before worktree removal")
-            final_active = tuple(_tree_path(repo, str(p)).resolve() for p in final_extra if str(p))
-            if any(_overlaps(path, protected) for protected in final_active):
-                report.kept_paths.append(str(path))
-                raise OSError(f"{path}: worktree gained protected path before removal (active_path)")
-        args = ["--force"] if plan.discard_unmerged else []
-        result = _git(repo, "worktree", "remove", *args, "--", str(path))
+            if final_extra:
+                final_active = tuple(_tree_path(repo, str(p)).resolve() for p in final_extra if str(p))
+                if any(_overlaps(path, protected) for protected in final_active):
+                    report.kept_paths.append(str(path))
+                    raise OSError(f"{path}: worktree gained protected path before removal (active_path)")
+            args = ["--force"] if plan.discard_unmerged else []
+            result = _git(repo, "worktree", "remove", *args, "--", str(path))
         if result.returncode:
             report.kept_paths.append(str(path))
             raise OSError(f"{path}: {result.stderr.strip() or 'git worktree remove failed'}")

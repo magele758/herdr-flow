@@ -6039,3 +6039,454 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             self.assertTrue(wt_ts.is_dir())
             self.assertTrue(ts_wt_file.is_file())
             self.assertEqual(ts_wt_file.read_bytes(), ts_wt_bytes)
+
+    def test_vrd_905d_all_six_defects(self):
+        import contextlib
+        import shutil
+        import sqlite3
+        import threading
+        from hflow import (
+            ledger as hflow_ledger,
+            prune as hflow_prune,
+            worktree_gc as hflow_wt_gc,
+        )
+
+        # P0 #1: Replacing an existing SUMMARY.md with an oversized (>16 MiB) SUMMARY.md whose
+        # frontmatter/heading match the previous row changes INDEX.md (because _scan_topics skips
+        # >16 MiB SUMMARY.md) and MUST fail closed BEFORE overwriting SUMMARY.md on unsupported FS!
+        big_topic = self.repo / "docs/research/2027-01-09-bigsum"
+        orig_sum_text = (
+            "---\nschema_version: 1\ntopic_id: 2027-01-09-bigsum\n"
+            "title: Original BigSum Title\ndate: 2027-01-09\nstatus: active\n"
+            "summary: Original concise summary.\n---\n# Original BigSum Title\n\nBody.\n"
+        )
+        big_sum_path = self.write(big_topic / "SUMMARY.md", orig_sum_text)
+        research.sync_index(self.repo)
+        idx = self.repo / "docs/research/INDEX.md"
+        self.assertIn("Original BigSum Title", idx.read_text(encoding="utf-8"))
+
+        huge_src = self.root / "huge-summary.md"
+        huge_payload = orig_sum_text + ("x" * (16 * 1024 * 1024 + 4096)) + "\n"
+        huge_src.write_text(huge_payload, encoding="utf-8")
+        self.assertGreater(huge_src.stat().st_size, research.MAX_TEXT_READ_BYTES)
+        with patch.object(research, "_rename_swap_at", return_value=False):
+            with self.assertRaisesRegex(research.ResearchPathError, "Atomic exchange unavailable"):
+                research.promote_research(
+                    self.repo,
+                    topic_ref="2027-01-09-bigsum",
+                    from_paths=[huge_src],
+                    target_name="SUMMARY.md",
+                    on_conflict="overwrite",
+                )
+        self.assertEqual(big_sum_path.read_text(encoding="utf-8"), orig_sum_text)
+
+        # P0 #2: (a) CODEX_HOME=~//docs/research resolves under HOME (NOT /docs/research);
+        # (b) HFLOW_HOME with significant trailing whitespace preserves whitespace when loading
+        # custom executor manifests!
+        ws_tilde = self.root / "ws-tilde-double"
+        (ws_tilde / "docs" / "research").mkdir(parents=True)
+        with self.assertRaisesRegex(research.ResearchPathError, "CODEX_HOME"):
+            research.init_topic(
+                ws_tilde, slug="dbl-slash", date="2027-01-09", dry_run=True,
+                env={**os.environ, "HOME": str(ws_tilde), "CODEX_HOME": "~//docs/research"},
+            )
+        with self.assertRaisesRegex(research.ResearchPathError, "CODEX_HOME"):
+            research.init_topic(
+                ws_tilde, slug="triple-slash", date="2027-01-09", dry_run=True,
+                env={**os.environ, "HOME": str(ws_tilde), "CODEX_HOME": "~///"},
+            )
+        if os.sep == "/":
+            spaced_hf = self.root / "hf-home-trail "
+            (spaced_hf / "executors").mkdir(parents=True)
+            (spaced_hf / "executors" / "codex.json").write_text(
+                json.dumps({"cli": "codex", "isolation": {"home_env": "MY_SPACED_HOME_ENV"}}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(research.ResearchPathError, "MY_SPACED_HOME_ENV"):
+                research.init_topic(
+                    self.repo, slug="spaced-hf-env", date="2027-01-09", dry_run=True,
+                    home=None,
+                    env={
+                        **os.environ,
+                        "HFLOW_HOME": str(spaced_hf),
+                        "MY_SPACED_HOME_ENV": str(self.repo / "docs/research"),
+                    },
+                )
+
+        # P0 #3: (a) Quiescent WAL snapshot detects a concurrent commit + WAL checkpoint between
+        # copying ledger.db and ledger.db-wal, retries cleanly, and returns the committed promotion!
+        ckpt_home = self.root / "ckpt-snap-home"
+        ckpt_ledger = Ledger(db_path=ckpt_home / "ledger.db", runs_root=ckpt_home / "runs")
+        ckpt_run = "run-ckpt-snap"
+        ckpt_ledger.create_run(self.spec, run_id=ckpt_run, base_sha=self.base)
+        ckpt_ledger.update_run_status(ckpt_run, "completed")
+        # Keep a WAL reader open so the -wal/-shm sidecars stay present for the checkpoint test
+        hold_con = sqlite3.connect(ckpt_ledger.db_path)
+        hold_con.execute("BEGIN")
+        hold_con.execute("SELECT COUNT(*) FROM runs").fetchall()
+        try:
+            real_copyfile = shutil.copyfile
+            triggered_ckpt = {"done": False}
+
+            def checkpoint_between_db_and_wal(src, dst, *args, **kwargs):
+                res = real_copyfile(src, dst, *args, **kwargs)
+                if str(src) == str(ckpt_ledger.db_path) and not triggered_ckpt["done"]:
+                    triggered_ckpt["done"] = True
+                    hold_con.rollback()
+                    hold_con.close()
+                    ckpt_ledger.append_event(
+                        ckpt_run, "research.promoted", "coordinator",
+                        payload={
+                            "repo_root": str(self.repo),
+                            "promoted_files": ["docs/research/2027-01-09-bigsum/SUMMARY.md"],
+                            "sha256s": [hashlib.sha256(orig_sum_text.encode("utf-8")).hexdigest()],
+                        },
+                    )
+                    with contextlib.closing(sqlite3.connect(ckpt_ledger.db_path)) as c2:
+                        c2.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                return res
+
+            with patch.object(shutil, "copyfile", side_effect=checkpoint_between_db_and_wal):
+                view, errs, blocked = hflow_prune._read_only_ledger(ckpt_ledger.db_path)
+            self.assertTrue(triggered_ckpt["done"])
+            self.assertFalse(blocked, errs)
+            self.assertIsNotNone(view)
+            self.assertIn(ckpt_run, view._promoted_targets)
+        finally:
+            try:
+                hold_con.close()
+            except Exception:
+                pass
+
+        # P0 #3 (b): Git worktree removal boundary serialization — LOCK_EX spans BOTH final reload
+        # AND git worktree remove, blocking a concurrent thread's research.promoted commit until
+        # git worktree remove finishes (and conversely waiting for an in-flight promotion before
+        # reloading and aborting removal!).
+        wt_ser = self._branch_worktree("hf-boundary-ser")
+        self.write(wt_ser / ".gitignore", "custom-ser/\n")
+        self.git("add", ".gitignore", cwd=wt_ser)
+        self.git("commit", "-qm", "Add custom-ser gitignore", cwd=wt_ser)
+        self.git("merge", "--ff-only", "hf-boundary-ser", cwd=self.repo)
+        ser_file = wt_ser / "custom-ser" / "note.md"
+        ser_file.parent.mkdir(parents=True, exist_ok=True)
+        ser_bytes = b"# Serialized Boundary Note\n"
+        ser_file.write_bytes(ser_bytes)
+
+        ser_home = self.root / "boundary-ser-home"
+        ser_ledger = Ledger(db_path=ser_home / "ledger.db", runs_root=ser_home / "runs")
+        ser_run = "run-boundary-ser"
+        ser_ledger.create_run(self.spec, run_id=ser_run, base_sha=self.base)
+        ser_ledger.register_attempt(
+            ser_run, "task-ser", "att-ser", runner="codex", role="worker",
+            work_dir=str(wt_ser), branch="hf-boundary-ser", status="completed",
+        )
+        ser_ledger.update_run_status(
+            ser_run, "completed",
+            summary={"work_dir": str(wt_ser), "work_branch": "hf-boundary-ser"},
+        )
+        ser_empty_tmp = self.root / "empty-tmp-for-ser"
+        ser_empty_tmp.mkdir()
+        ser_pol = hflow_prune.PrunePolicy(
+            max_age_days=0.0, max_total_mb=0.0, tmp_max_age_hours=0.0,
+            tmp_dirs=[ser_empty_tmp], runs_dir=ser_home / "runs",
+            include_media=False, include_tmp=True, include_scratch=False,
+            include_rule_evidence=False, include_terminals=False,
+            include_finished_terminals=False, include_evolve=False,
+        )
+        # Hold LOCK_SH in another thread simulating an in-flight promotion publication window,
+        # pause until prune hits remove_guard, commit research.promoted, release LOCK_SH ->
+        # prune MUST wait for LOCK_SH, reload live SQLite, and ABORT git worktree remove!
+        promo_holding_sh = threading.Event()
+        prune_waiting = threading.Event()
+        prune_done = threading.Event()
+        prune_rep_holder: list[Any] = []
+
+        real_apply_gc = hflow_wt_gc.apply_run_git_gc
+
+        def signal_before_apply(*args, **kwargs):
+            prune_waiting.set()
+            return real_apply_gc(*args, **kwargs)
+
+        def run_prune_bg():
+            with patch.object(hflow_wt_gc, "apply_run_git_gc", side_effect=signal_before_apply):
+                prune_rep_holder.append(hflow_prune.run_prune(ser_pol, ledger=None, apply=True))
+            prune_done.set()
+
+        def run_promo_inflight():
+            with hflow_ledger.ledger_io_lock(ser_ledger.db_path, exclusive=False):
+                promo_holding_sh.set()
+                self.assertTrue(prune_waiting.wait(timeout=5.0))
+                # Give prune time to reach remove_guard's LOCK_EX and confirm it stays blocked!
+                self.assertFalse(prune_done.wait(timeout=0.15))
+                ser_ledger.append_event(
+                    ser_run, "research.promoted", "coordinator",
+                    payload={
+                        "repo_root": str(wt_ser),
+                        "promoted_files": ["custom-ser/note.md"],
+                        "sha256s": [hashlib.sha256(ser_bytes).hexdigest()],
+                    },
+                )
+
+        t_promo = threading.Thread(target=run_promo_inflight)
+        t_promo.start()
+        self.assertTrue(promo_holding_sh.wait(timeout=5.0))
+        t_prune = threading.Thread(target=run_prune_bg)
+        t_prune.start()
+        t_promo.join(timeout=10.0)
+        t_prune.join(timeout=10.0)
+        self.assertEqual(len(prune_rep_holder), 1)
+        self.assertTrue(wt_ser.is_dir())
+        self.assertTrue(ser_file.is_file())
+        self.assertEqual(ser_file.read_bytes(), ser_bytes)
+        self.assertTrue(any("active_path" in e for e in prune_rep_holder[0].errors), prune_rep_holder[0].errors)
+
+        # Reverse direction: while remove_guard holds LOCK_EX during git worktree remove, a
+        # concurrent thread committing research.promoted BLOCKS until git worktree remove finishes!
+        wt_rev = self._branch_worktree("hf-boundary-rev")
+        self.git("merge", "--ff-only", "hf-boundary-rev", cwd=self.repo)
+        rev_home = self.root / "boundary-rev-home"
+        rev_ledger = Ledger(db_path=rev_home / "ledger.db", runs_root=rev_home / "runs")
+        rev_run = "run-boundary-rev"
+        rev_ledger.create_run(self.spec, run_id=rev_run, base_sha=self.base)
+        rev_ledger.register_attempt(
+            rev_run, "task-rev", "att-rev", runner="codex", role="worker",
+            work_dir=str(wt_rev), branch="hf-boundary-rev", status="completed",
+        )
+        rev_ledger.update_run_status(
+            rev_run, "completed",
+            summary={"work_dir": str(wt_rev), "work_branch": "hf-boundary-rev"},
+        )
+        rev_empty = self.root / "empty-tmp-for-rev"
+        rev_empty.mkdir()
+        rev_pol = hflow_prune.PrunePolicy(
+            max_age_days=0.0, max_total_mb=0.0, tmp_max_age_hours=0.0,
+            tmp_dirs=[rev_empty], runs_dir=rev_home / "runs",
+            include_media=False, include_tmp=True, include_scratch=False,
+            include_rule_evidence=False, include_terminals=False,
+            include_finished_terminals=False, include_evolve=False,
+        )
+        at_git_remove = threading.Event()
+        allow_git_remove = threading.Event()
+        rev_promo_done = threading.Event()
+        real_wt_git = hflow_wt_gc._git
+
+        def pause_inside_git_remove(repo_arg, *gargs):
+            if len(gargs) >= 2 and gargs[0] == "worktree" and gargs[1] == "remove":
+                at_git_remove.set()
+                allow_git_remove.wait(timeout=5.0)
+            return real_wt_git(repo_arg, *gargs)
+
+        def concurrent_promo_at_remove():
+            rev_ledger.append_event(
+                rev_run, "research.promoted", "coordinator",
+                payload={
+                    "repo_root": str(self.repo),
+                    "promoted_files": ["docs/research/2027-01-09-bigsum/SUMMARY.md"],
+                    "sha256s": [hashlib.sha256(orig_sum_text.encode("utf-8")).hexdigest()],
+                },
+            )
+            rev_promo_done.set()
+
+        rev_rep_holder: list[Any] = []
+
+        def run_rev_prune():
+            with patch.object(hflow_wt_gc, "_git", side_effect=pause_inside_git_remove):
+                rev_rep_holder.append(hflow_prune.run_prune(rev_pol, ledger=None, apply=True))
+
+        t_rev_p = threading.Thread(target=run_rev_prune)
+        t_rev_p.start()
+        self.assertTrue(at_git_remove.wait(timeout=5.0))
+        t_rev_w = threading.Thread(target=concurrent_promo_at_remove)
+        t_rev_w.start()
+        # Concurrent research.promoted MUST stay blocked while remove_guard holds LOCK_EX!
+        self.assertFalse(rev_promo_done.wait(timeout=0.15))
+        allow_git_remove.set()
+        t_rev_p.join(timeout=10.0)
+        t_rev_w.join(timeout=10.0)
+        self.assertTrue(rev_promo_done.is_set())
+        self.assertTrue(rev_rep_holder[0].ok, rev_rep_holder[0].errors)
+
+        # P0 #4: Non-Git prune apply reloads live promoted destinations under LOCK_EX right before
+        # deleting (a) orphaned tmp entries and (b) aged ui_scratch directories!
+        ng_scan = self.root / "nongit-late-tmp"
+        ng_dir = ng_scan / "hflow-late-nongit"
+        ng_file = ng_dir / "findings.md"
+        ng_file.parent.mkdir(parents=True)
+        ng_bytes = b"# Non-Git Late Promoted Destination\n"
+        ng_file.write_bytes(ng_bytes)
+        old_ts_ng = time.time() - 72 * 3600
+        os.utime(ng_file, (old_ts_ng, old_ts_ng))
+        os.utime(ng_dir, (old_ts_ng, old_ts_ng))
+
+        ng_home = self.root / "nongit-late-home"
+        ng_ledger = Ledger(db_path=ng_home / "ledger.db", runs_root=ng_home / "runs")
+        ng_run = "run-nongit-late"
+        ng_ledger.create_run(self.spec, run_id=ng_run, base_sha=self.base)
+        ng_ledger.update_run_status(ng_run, "completed")
+        # Also create an aged ui-verify dir for _apply_run_items late-promotion coverage
+        ng_scratch = ng_home / "runs" / ng_run / "ui-verify"
+        ng_scratch_file = ng_scratch / "promoted-note.md"
+        ng_scratch_file.parent.mkdir(parents=True)
+        ng_scratch_bytes = b"# Late Promoted Inside Scratch\n"
+        ng_scratch_file.write_bytes(ng_scratch_bytes)
+        os.utime(ng_scratch_file, (old_ts_ng, old_ts_ng))
+        os.utime(ng_scratch, (old_ts_ng, old_ts_ng))
+
+        ng_pol = hflow_prune.PrunePolicy(
+            max_age_days=0.0, max_total_mb=0.0, tmp_max_age_hours=0.0,
+            tmp_dirs=[ng_scan], runs_dir=ng_home / "runs",
+            include_media=False, include_tmp=True, include_scratch=True,
+            include_rule_evidence=False, include_terminals=False,
+            include_finished_terminals=False, include_evolve=False,
+        )
+        real_scan_once = hflow_prune._scan_tree_once
+        ng_injected = {"done": False}
+
+        def inject_nongit_promotions_after_initial_snapshot(path_arg):
+            res = real_scan_once(path_arg)
+            if path_arg == ng_dir and not ng_injected["done"]:
+                ng_injected["done"] = True
+                ng_ledger.append_event(
+                    ng_run, "research.promoted", "coordinator",
+                    payload={
+                        "repo_root": str(ng_dir),
+                        "promoted_files": ["findings.md"],
+                        "sha256s": [hashlib.sha256(ng_bytes).hexdigest()],
+                    },
+                )
+                ng_ledger.append_event(
+                    ng_run, "research.promoted", "coordinator",
+                    payload={
+                        "repo_root": str(ng_scratch),
+                        "promoted_files": ["promoted-note.md"],
+                        "sha256s": [hashlib.sha256(ng_scratch_bytes).hexdigest()],
+                    },
+                )
+            return res
+
+        with patch.object(hflow_prune, "_scan_tree_once", side_effect=inject_nongit_promotions_after_initial_snapshot):
+            ng_rep = hflow_prune.run_prune(ng_pol, ledger=None, apply=True)
+        self.assertTrue(ng_injected["done"])
+        self.assertTrue(ng_dir.is_dir())
+        self.assertEqual(ng_file.read_bytes(), ng_bytes)
+        self.assertTrue(ng_scratch.is_dir())
+        self.assertEqual(ng_scratch_file.read_bytes(), ng_scratch_bytes)
+        self.assertTrue(any("active_research" in e for e in ng_rep.errors), ng_rep.errors)
+
+        # P1 #5: init_topic --reuse explicitly listing an existing hidden document (.hidden.md)
+        # MUST NOT mismatch _scan_topics (which skips hidden docs) and MUST succeed on unsupported FS!
+        self.write(
+            self.repo / "docs/research/2027-01-09-hiddoc/SUMMARY.md",
+            "---\nschema_version: 1\ntopic_id: 2027-01-09-hiddoc\ntitle: Hidden Doc Topic\n"
+            "date: 2027-01-09\nstatus: active\nsummary: Hidden doc summary.\n---\n# Hidden Doc Topic\n",
+        )
+        self.write(self.repo / "docs/research/2027-01-09-hiddoc/.hidden.md", "# Secret Scratch\n")
+        research.sync_index(self.repo)
+        with patch.object(research, "_rename_swap_at", return_value=False):
+            hid_res = research.init_topic(
+                self.repo, slug="hiddoc", date="2027-01-09", reuse=True, docs=[".hidden.md"],
+            )
+            self.assertTrue(hid_res["ok"])
+
+        # P1 #6: (a) Late promotion of a trailing-space Git worktree ('hf-trail-late ') arriving
+        # AFTER planning AND _registrations (proving final reload preserves trailing whitespace!);
+        if os.sep == "/":
+            wt_tl = self.root / "hf-trail-late "
+            self.git("worktree", "add", "-b", "hf-trail-late", str(wt_tl), "HEAD")
+            self.write(wt_tl / ".gitignore", "custom-tl/\n")
+            self.git("add", ".gitignore", cwd=wt_tl)
+            self.git("commit", "-qm", "Add custom-tl gitignore", cwd=wt_tl)
+            self.git("merge", "--ff-only", "hf-trail-late", cwd=self.repo)
+            tl_file = wt_tl / "custom-tl" / "final.md"
+            tl_file.parent.mkdir(parents=True, exist_ok=True)
+            tl_bytes = b"# Late Trailing-Space Final Reload\n"
+            tl_file.write_bytes(tl_bytes)
+
+            tl_home = self.root / "tl-final-home"
+            tl_ledger = Ledger(db_path=tl_home / "ledger.db", runs_root=tl_home / "runs")
+            tl_run = "run-tl-final"
+            tl_ledger.create_run(self.spec, run_id=tl_run, base_sha=self.base)
+            tl_ledger.register_attempt(
+                tl_run, "task-tl", "att-tl", runner="codex", role="worker",
+                work_dir=str(wt_tl), branch="hf-trail-late", status="completed",
+            )
+            tl_ledger.update_run_status(
+                tl_run, "completed",
+                summary={"work_dir": str(wt_tl), "work_branch": "hf-trail-late"},
+            )
+            tl_pol = hflow_prune.PrunePolicy(
+                max_age_days=0.0, max_total_mb=0.0, tmp_max_age_hours=0.0,
+                tmp_dirs=[self.root], runs_dir=tl_home / "runs",
+                include_media=False, include_tmp=True, include_scratch=False,
+                include_rule_evidence=False, include_terminals=False,
+                include_finished_terminals=False, include_evolve=False,
+            )
+            real_regs_tl = hflow_wt_gc._registrations
+            tl_state = {"in_apply": False, "calls": 0, "injected": False}
+
+            def wrap_apply_tl(*args, **kwargs):
+                tl_state["in_apply"] = True
+                try:
+                    return real_apply_gc(*args, **kwargs)
+                finally:
+                    tl_state["in_apply"] = False
+
+            def wrap_regs_tl(repo_arg):
+                res = real_regs_tl(repo_arg)
+                if tl_state["in_apply"]:
+                    tl_state["calls"] += 1
+                    if tl_state["calls"] == 2 and not tl_state["injected"]:
+                        tl_state["injected"] = True
+                        tl_ledger.append_event(
+                            tl_run, "research.promoted", "coordinator",
+                            payload={
+                                "repo_root": str(wt_tl),
+                                "promoted_files": ["custom-tl/final.md"],
+                                "sha256s": [hashlib.sha256(tl_bytes).hexdigest()],
+                            },
+                        )
+                return res
+
+            with (
+                patch.object(hflow_wt_gc, "apply_run_git_gc", side_effect=wrap_apply_tl),
+                patch.object(hflow_wt_gc, "_registrations", side_effect=wrap_regs_tl),
+            ):
+                tl_rep = hflow_prune.run_prune(tl_pol, ledger=None, apply=True)
+            self.assertTrue(tl_state["injected"])
+            self.assertTrue(wt_tl.is_dir())
+            self.assertEqual(tl_file.read_bytes(), tl_bytes)
+            self.assertTrue(any("active_path" in e for e in tl_rep.errors), tl_rep.errors)
+
+        # P1 #6 (b): CommonMark 0.31.2 §4.7 NBSP-only link label ([\u00a0]: /url IS valid, so ===
+        # is a paragraph, <custom-widget> does NOT open Type 7, and top-level sentinels ARE updated)
+        # contrasted with ASCII-whitespace-only link label ([ ]: /url is NOT valid, so === forms a
+        # Setext heading, <custom-widget> DOES open Type 7, and sentinels inside ARE preserved!).
+        idx.write_text(
+            "[\u00a0]: /url\n"
+            "===\n"
+            "<custom-widget>\n"
+            f"{research.INDEX_START_MARKER}\n"
+            "stale-nbsp-link-label\n"
+            f"{research.INDEX_END_MARKER}\n"
+            "</custom-widget>\n",
+            encoding="utf-8",
+        )
+        research.sync_index(self.repo)
+        out_nbsp_lbl = idx.read_text(encoding="utf-8")
+        self.assertNotIn("stale-nbsp-link-label", out_nbsp_lbl)
+        self.assertIn("2027-01-09-hiddoc", out_nbsp_lbl)
+
+        idx.write_text(
+            "[ ]: /url\n"
+            "===\n"
+            "<custom-widget>\n"
+            f"{research.INDEX_START_MARKER}\n"
+            "keep-ascii-ws-link-label\n"
+            f"{research.INDEX_END_MARKER}\n"
+            "</custom-widget>\n",
+            encoding="utf-8",
+        )
+        research.sync_index(self.repo)
+        out_ascii_lbl = idx.read_text(encoding="utf-8")
+        self.assertIn("keep-ascii-ws-link-label", out_ascii_lbl)
+        self.assertIn("2027-01-09-hiddoc", out_ascii_lbl)

@@ -812,8 +812,8 @@ def _resolve_repo_lock_path(workspace_root: Path, eff_home: Path | None) -> Path
     if eff_home is not None:
         base_dir = Path(eff_home).expanduser().resolve() / "locks"
     else:
-        raw_env_home = str(os.environ.get(ENV_HFLOW_HOME) or "").strip()
-        if raw_env_home:
+        raw_env_home = os.environ.get(ENV_HFLOW_HOME)
+        if isinstance(raw_env_home, str) and raw_env_home.strip() and "\0" not in raw_env_home:
             base_dir = Path(raw_env_home).expanduser().resolve() / "locks"
         else:
             base_dir = Path.home() / ".herdr" / "hflow" / "locks"
@@ -1535,12 +1535,30 @@ def _is_sensitive_source_path(rel_or_name: str | Path) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _expand_path_with_env(raw: str, environ: Mapping[str, str]) -> Path:
+    """Expand ``~`` / ``~/...`` (including ``~//...``) against ``environ['HOME']`` without trimming spaces."""
+    if raw == "~" or raw.startswith("~/"):
+        raw_home = environ.get("HOME")
+        if isinstance(raw_home, str) and raw_home != "" and "\0" not in raw_home:
+            try:
+                user_home = Path(raw_home).expanduser()
+            except (OSError, ValueError):
+                user_home = Path.home()
+        else:
+            user_home = Path.home()
+        if raw == "~":
+            return user_home
+        rel_tail = raw[2:].lstrip("/")
+        return (user_home / rel_tail) if rel_tail else user_home
+    return Path(raw).expanduser()
+
+
 def _effective_home(home: Path | None, environ: Mapping[str, str]) -> Path | None:
     if home is not None:
-        return Path(home).expanduser().resolve()
-    raw = str(environ.get(ENV_HFLOW_HOME) or "").strip()
-    if raw:
-        return Path(raw).expanduser().resolve()
+        return _expand_path_with_env(str(home), environ).resolve()
+    raw = environ.get(ENV_HFLOW_HOME)
+    if isinstance(raw, str) and raw.strip() and "\0" not in raw:
+        return _expand_path_with_env(raw, environ).resolve()
     return None
 
 
@@ -2052,12 +2070,7 @@ def _assert_not_host_cli_home(
         if not isinstance(raw_val, str) or raw_val == "" or "\0" in raw_val:
             continue
         try:
-            if raw_val == "~":
-                cand = user_home
-            elif raw_val.startswith("~/"):
-                cand = (user_home / raw_val[2:]).resolve(strict=False)
-            else:
-                cand = Path(raw_val).expanduser().resolve(strict=False)
+            cand = _expand_path_with_env(raw_val, environ).resolve(strict=False)
         except (OSError, ValueError):
             continue
         candidates.append((env_key, cand))
@@ -4117,11 +4130,18 @@ def init_topic(
 
     if existing_index_raw is not None:
         cur_topics, _ = _scan_topics(resolution)
+        prosp_init_docs = [
+            d for d in planned_doc_rels
+            if not any(part.startswith(".") for part in d.split("/"))
+        ]
+        prosp_init_summary_readable = len(summary_content.encode("utf-8")) <= MAX_TEXT_READ_BYTES
         prosp_init_derived_title, prosp_init_derived_summary = (
-            _extract_markdown_heading_and_excerpt(body) if body else ("", "")
+            _extract_markdown_heading_and_excerpt(body)
+            if prosp_init_summary_readable and body
+            else ("", "")
         )
         if not prosp_init_derived_title:
-            first_md = next((d for d in planned_doc_rels if d.lower().endswith(".md")), "")
+            first_md = next((d for d in prosp_init_docs if d.lower().endswith(".md")), "")
             if first_md:
                 try:
                     raw_md = read_regular_contained(
@@ -4137,9 +4157,17 @@ def init_topic(
                         prosp_init_derived_title, fallback_sum = _extract_markdown_heading_and_excerpt(md_body)
                         if not prosp_init_derived_summary:
                             prosp_init_derived_summary = fallback_sum
-        prosp_init_summary = eff_summary or prosp_init_derived_summary
+        if not prosp_init_derived_title:
+            prosp_init_derived_title = norm_slug.replace("-", " ").replace("_", " ").title()
+        prosp_init_summary = (
+            (eff_summary or prosp_init_derived_summary)
+            if prosp_init_summary_readable
+            else prosp_init_derived_summary
+        )
         prosp_init_title = _clean_single_line(
-            _scalar_str(meta.get("title")) or prosp_init_derived_title or norm_slug.replace("-", " ").title(),
+            (_scalar_str(meta.get("title")) if prosp_init_summary_readable else "")
+            or prosp_init_derived_title
+            or norm_slug.replace("-", " ").title(),
             max_len=160,
         )
         prospective_init_topic = TopicRecord(
@@ -4147,17 +4175,17 @@ def init_topic(
             slug=norm_slug,
             date=date_str,
             title=prosp_init_title,
-            status=norm_status,
+            status=norm_status if prosp_init_summary_readable else "active",
             summary=prosp_init_summary,
-            tags=merged_tags,
-            run_ids=merged_runs,
-            base_sha=base_sha,
-            formation=eff_formation,
-            documents=planned_doc_rels,
-            updated_at=_scalar_str(meta.get("updated_at")),
+            tags=merged_tags if prosp_init_summary_readable else [],
+            run_ids=merged_runs if prosp_init_summary_readable else [],
+            base_sha=base_sha if prosp_init_summary_readable else "",
+            formation=eff_formation if prosp_init_summary_readable else "",
+            documents=prosp_init_docs,
+            updated_at=_scalar_str(meta.get("updated_at")) if prosp_init_summary_readable else "",
             relative_path=f"{resolution.relative_dir}/{topic_id}",
-            has_summary=True,
-            has_frontmatter=True,
+            has_summary=prosp_init_summary_readable,
+            has_frontmatter=prosp_init_summary_readable,
         )
         prosp_topics = [t for t in cur_topics if t.topic_id != topic_id]
         prosp_topics.append(prospective_init_topic)
@@ -5540,18 +5568,22 @@ def _execute_promote_phases_2_and_3(
         if not prospective_summary.endswith("\n"):
             prospective_summary += "\n"
 
+    prosp_summary_readable = bool(
+        (has_sum or topic_created)
+        and len(prospective_summary.encode("utf-8")) <= MAX_TEXT_READ_BYTES
+    )
     prosp_status = (
         _scalar_str(updated_fm.get("status")).lower()
-        if (has_sum or topic_created)
-        else (existing_topic.status if existing_topic else "active")
+        if prosp_summary_readable
+        else "active"
     ) or "active"
     if prosp_status not in VALID_TOPIC_STATUSES:
         prosp_status = "active"
-    prosp_fm_title = _scalar_str(updated_fm.get("title")) if (has_sum or topic_created) else ""
-    prosp_fm_summary = _scalar_str(updated_fm.get("summary")) if (has_sum or topic_created) else ""
+    prosp_fm_title = _scalar_str(updated_fm.get("title")) if prosp_summary_readable else ""
+    prosp_fm_summary = _scalar_str(updated_fm.get("summary")) if prosp_summary_readable else ""
     prosp_derived_title, prosp_derived_summary = (
         _extract_markdown_heading_and_excerpt(summary_body)
-        if (has_sum or topic_created) and summary_body
+        if prosp_summary_readable and summary_body
         else ("", "")
     )
     if not prosp_derived_title:
@@ -5584,28 +5616,33 @@ def _execute_promote_phases_2_and_3(
                         prosp_derived_summary = fallback_sum
     if not prosp_derived_title:
         prosp_derived_title = topic_slug.replace("-", " ").replace("_", " ").title()
-    prosp_title = _clean_single_line(prosp_fm_title or prosp_derived_title or topic_title_str, max_len=160)
+    prosp_title = _clean_single_line(
+        (prosp_fm_title or prosp_derived_title or topic_title_str)
+        if prosp_summary_readable
+        else prosp_derived_title,
+        max_len=160,
+    )
     prosp_summary = _clean_single_line(prosp_fm_summary) if prosp_fm_summary else prosp_derived_summary
     prosp_tags = _dedup_str_list(
-        updated_fm.get("tags") if (has_sum or topic_created) else (existing_topic.tags if existing_topic else ()),
+        updated_fm.get("tags") if prosp_summary_readable else (),
         lowercase=True,
     )
     prospective_topic = TopicRecord(
         topic_id=topic_id,
         slug=topic_slug,
-        date=(_scalar_str(updated_fm.get("date")) if (has_sum or topic_created) else "") or topic_date,
+        date=(_scalar_str(updated_fm.get("date")) if prosp_summary_readable else "") or topic_date,
         title=prosp_title,
         status=prosp_status,
         summary=prosp_summary,
         tags=prosp_tags,
-        run_ids=merged_runs if (has_sum or topic_created) else (existing_topic.run_ids if existing_topic else []),
-        base_sha=_scalar_str(updated_fm.get("base_sha")) if (has_sum or topic_created) else "",
-        formation=_scalar_str(updated_fm.get("formation")) if (has_sum or topic_created) else "",
+        run_ids=merged_runs if prosp_summary_readable else [],
+        base_sha=_scalar_str(updated_fm.get("base_sha")) if prosp_summary_readable else "",
+        formation=_scalar_str(updated_fm.get("formation")) if prosp_summary_readable else "",
         documents=prospective_docs,
-        updated_at=_scalar_str(updated_fm.get("updated_at")) if (has_sum or topic_created) else "",
+        updated_at=_scalar_str(updated_fm.get("updated_at")) if prosp_summary_readable else "",
         relative_path=f"{resolution.relative_dir}/{topic_id}",
-        has_summary=bool(has_sum or topic_created),
-        has_frontmatter=bool(updated_fm),
+        has_summary=prosp_summary_readable,
+        has_frontmatter=bool(updated_fm) if prosp_summary_readable else False,
     )
     prospective_all_topics = [t for t in topics if t.topic_id != topic_id]
     prospective_all_topics.append(prospective_topic)
@@ -5782,46 +5819,65 @@ def _execute_promote_phases_2_and_3(
         )
 
     will_write_summary = (has_sum or topic_created) and (meta_changed or not has_sum_on_disk)
-    for plan in planned_writes:
-        if plan.superseded or plan.status == "unchanged":
-            continue
-        dest_key = plan.dest_rel.casefold()
-        if will_write_summary and dest_key == SUMMARY_FILENAME.casefold():
-            continue
-        if disk_shas.get(dest_key) == plan.cand.sha256:
-            continue
-        atomic_write_contained(
-            resolution.workspace_root,
-            (*topic_parts, *plan.dest_rel.split("/")),
-            plan.cand.data,
-            exclusive=(on_conflict != "overwrite" and plan.status in ("created", "renamed")),
-        )
+    # Hold the shared ledger I/O lock across file publication + research.promoted SQLite commits
+    # so concurrent prune --apply (which holds LOCK_EX around its final live check + delete) can
+    # never race between writing destination files and committing their SQLite protection events.
+    from contextlib import nullcontext
 
-    if will_write_summary:
-        summary_exclusive = (not has_sum_on_disk) and (on_conflict != "overwrite")
-        atomic_write_contained(
-            resolution.workspace_root,
-            summary_parts,
-            prospective_summary,
-            exclusive=summary_exclusive,
-        )
-
-    # Record research.promoted events IMMEDIATELY after topic files are published (and BEFORE
-    # sync_index) so any subsequent index-sync conflict/error can never leave written files
-    # without ledger prune-protection records.
-    event_ids: list[str] = []
+    promo_lock_cm: Any = nullcontext()
     if run_id_clean:
-        for payload_obj in promotion_payloads:
-            eid = _emit_research_event(
-                active_ledger,
-                run_id_clean,
-                "research.promoted",
-                payload_obj,
-                home=eff_home,
-                reject_truncated=True,
+        from . import ledger as ledger_mod
+
+        lock_db_path: Path | None = None
+        if active_ledger is not None and getattr(active_ledger, "db_path", None):
+            lock_db_path = Path(active_ledger.db_path)
+        elif eff_home is not None:
+            lock_db_path = Path(eff_home).expanduser().resolve() / "ledger.db"
+        else:
+            lock_db_path = ledger_mod.default_ledger_path()
+        if lock_db_path is not None and lock_db_path.parent.is_dir():
+            promo_lock_cm = ledger_mod.ledger_io_lock(lock_db_path, exclusive=False)
+
+    event_ids: list[str] = []
+    with promo_lock_cm:
+        for plan in planned_writes:
+            if plan.superseded or plan.status == "unchanged":
+                continue
+            dest_key = plan.dest_rel.casefold()
+            if will_write_summary and dest_key == SUMMARY_FILENAME.casefold():
+                continue
+            if disk_shas.get(dest_key) == plan.cand.sha256:
+                continue
+            atomic_write_contained(
+                resolution.workspace_root,
+                (*topic_parts, *plan.dest_rel.split("/")),
+                plan.cand.data,
+                exclusive=(on_conflict != "overwrite" and plan.status in ("created", "renamed")),
             )
-            if eid:
-                event_ids.append(eid)
+
+        if will_write_summary:
+            summary_exclusive = (not has_sum_on_disk) and (on_conflict != "overwrite")
+            atomic_write_contained(
+                resolution.workspace_root,
+                summary_parts,
+                prospective_summary,
+                exclusive=summary_exclusive,
+            )
+
+        # Record research.promoted events IMMEDIATELY after topic files are published (and BEFORE
+        # sync_index) while still holding the shared ledger lock so prune cannot delete written files.
+        if run_id_clean:
+            for payload_obj in promotion_payloads:
+                eid = _emit_research_event(
+                    active_ledger,
+                    run_id_clean,
+                    "research.promoted",
+                    payload_obj,
+                    home=eff_home,
+                    reject_truncated=True,
+                )
+                if eid:
+                    event_ids.append(eid)
 
     index_res = sync_index(
         resolution.workspace_root,

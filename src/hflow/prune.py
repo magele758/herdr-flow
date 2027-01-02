@@ -31,6 +31,7 @@ terminal. Ownership is re-read from SQLite immediately before ``hc rm``.
 
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -45,7 +46,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Iterable, NamedTuple, Sequence
+from typing import Any, Callable, Iterable, Iterator, NamedTuple, Sequence
 
 from .contracts import (
     DEFAULT_DELIVERY_STALE_JUDGING_SECS,
@@ -2148,6 +2149,7 @@ def cleanup_orphaned_tmp(
     max_age_hours: float = 24.0,
     dry_run: bool = True,
     active_paths: set[str] | None = None,
+    delete_guard: Callable[[Path], Any] | None = None,
 ) -> dict[str, Any]:
     """Delete aged direct children of the temp roots that use an hflow prefix.
 
@@ -2238,9 +2240,16 @@ def cleanup_orphaned_tmp(
                 )
                 if not dry_run:
                     try:
-                        _delete_ephemeral_tree(child)
-                        if child.exists():
-                            raise OSError("path still exists")
+                        guard_cm = delete_guard(child) if callable(delete_guard) else nullcontext(None)
+                        with guard_cm as refusal:
+                            if refusal is not None:
+                                if refusal != "active_research":
+                                    errors.append(f"delete blocked ({refusal}): {child}")
+                                skipped.append({"path": str(child), "reason": "active"})
+                                continue
+                            _delete_ephemeral_tree(child)
+                            if child.exists():
+                                raise OSError("path still exists")
                     except OSError as exc:
                         errors.append(f"delete failed: {child}: {exc}")
                         skipped.append({"path": str(child), "reason": "delete"})
@@ -2282,12 +2291,19 @@ def cleanup_orphaned_tmp(
             )
             if not dry_run:
                 try:
-                    if child.is_file():
-                        child.unlink()
-                    else:
-                        _delete_tree(child)
-                    if child.exists():
-                        raise OSError("path still exists")
+                    guard_cm = delete_guard(child) if callable(delete_guard) else nullcontext(None)
+                    with guard_cm as refusal:
+                        if refusal is not None:
+                            if refusal != "active_research":
+                                errors.append(f"delete blocked ({refusal}): {child}")
+                            skipped.append({"path": str(child), "reason": "active"})
+                            continue
+                        if child.is_file():
+                            child.unlink()
+                        else:
+                            _delete_tree(child)
+                        if child.exists():
+                            raise OSError("path still exists")
                 except OSError as exc:
                     errors.append(f"delete failed: {child}: {exc}")
                     skipped.append({"path": str(child), "reason": "delete"})
@@ -2356,6 +2372,49 @@ def _resolve_layout(policy: PrunePolicy) -> tuple[list[Path], list[Path]]:
     return runs_dirs, db_paths
 
 
+class _SymlinkLedgerError(OSError):
+    """Raised when a ledger database or WAL/SHM sidecar is a symlink."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(f"skip symlink: {path}")
+        self.symlink_path = path
+
+
+def _read_head_tail(path: Path, head_len: int, tail_len: int = 0) -> tuple[bytes, bytes]:
+    with open(path, "rb") as fh:
+        head = fh.read(head_len)
+        tail = b""
+        if tail_len > 0:
+            fh.seek(0, os.SEEK_END)
+            end = fh.tell()
+            if end > 0:
+                fh.seek(max(0, end - tail_len))
+                tail = fh.read(tail_len)
+    return head, tail
+
+
+def _db_sidecar_sig(
+    db_path: Path,
+) -> tuple[tuple[int, int, int, int, int, bytes, bytes] | None, ...]:
+    """Capture a read-only quiescent fingerprint across ``db``, ``-wal``, and ``-shm``."""
+    specs = (("", 100, 0), ("-wal", 32, 32), ("-shm", 136, 0))
+    entries: list[tuple[int, int, int, int, int, bytes, bytes] | None] = []
+    for suffix, head_len, tail_len in specs:
+        p = Path(str(db_path) + suffix)
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            entries.append(None)
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise _SymlinkLedgerError(p)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"ledger open failed: {p}: not a file")
+        head, tail = _read_head_tail(p, head_len, tail_len)
+        entries.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, head, tail))
+    return tuple(entries)
+
+
 class _LedgerView:
     """In-memory run index loaded from a read-only SQLite snapshot.
 
@@ -2370,12 +2429,14 @@ class _LedgerView:
         sources: tuple[str, ...] = (),
         manifests: dict[str, _ManifestIndex] | None = None,
         promoted_targets: dict[str, _ShaDestinations] | None = None,
+        source_sigs: dict[str, Any] | None = None,
     ) -> None:
         self._runs = runs
         self._attempts = attempts
         self._manifests = manifests or {}
         self._promoted_targets = promoted_targets or {}
         self.sources = sources
+        self._source_sigs: dict[str, Any] = dict(source_sigs or {})
 
     def list_runs(self, limit: int | None = None, **_kwargs: Any) -> list[dict[str, Any]]:
         if limit is None:
@@ -2385,12 +2446,27 @@ class _LedgerView:
     def list_attempts(self, run_id: str, **_kwargs: Any) -> list[dict[str, Any]]:
         return list(self._attempts.get(run_id, []))
 
-    def reload_from_disk(self) -> tuple[list[str], bool]:
+    def reload_from_disk(self, *, if_changed: bool = False) -> tuple[list[str], bool]:
         """Replace this snapshot with a new read of ``sources``. Does not write."""
         if not self.sources:
             return [], False
+        if if_changed and self._source_sigs:
+            unchanged = True
+            for raw in self.sources:
+                try:
+                    cur_sig = _db_sidecar_sig(Path(raw))
+                except _SymlinkLedgerError as exc:
+                    return [str(exc)], True
+                except OSError as exc:
+                    return [f"ledger open failed: {raw}: {exc}"], True
+                if cur_sig != self._source_sigs.get(raw):
+                    unchanged = False
+                    break
+            if unchanged:
+                return [], False
         loaded: list[_LedgerView] = []
         errors: list[str] = []
+        new_sigs: dict[str, Any] = {}
         for raw in self.sources:
             view, open_errors, blocked = _read_only_ledger(Path(raw))
             errors.extend(open_errors)
@@ -2398,39 +2474,101 @@ class _LedgerView:
                 return errors, True
             if isinstance(view, _LedgerView):
                 loaded.append(view)
+                new_sigs.update(view._source_sigs)
+            else:
+                new_sigs[raw] = (None, None, None)
+        if not loaded:
+            self._runs = []
+            self._attempts = {}
+            self._manifests = {}
+            self._promoted_targets = {}
+            self._source_sigs = new_sigs
+            return errors, False
         merged = loaded[0] if len(loaded) == 1 else _combine_ledger_views(loaded)
         self._runs = merged._runs
         self._attempts = merged._attempts
         self._manifests = merged._manifests
         self._promoted_targets = merged._promoted_targets
+        self._source_sigs = new_sigs
         return errors, False
 
 
 def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
     """Load runs, attempts and research evidence without touching the source database.
 
-    A missing database is not an error. A present database that cannot be
-    read blocks deletion so active runs cannot be guessed.
+    Verifies that ``ledger.db``, ``-wal``, and ``-shm`` remain quiescent across the copy
+    so a concurrent WAL checkpoint can never produce a torn or stale snapshot. A missing
+    database is not an error; a present database that cannot be stably read blocks deletion.
     """
-    if db_path.is_symlink():
-        return None, [f"skip symlink: {db_path}"], True
-    if not db_path.exists():
+    try:
+        initial_sig = _db_sidecar_sig(db_path)
+    except _SymlinkLedgerError as exc:
+        return None, [str(exc)], True
+    except OSError as exc:
+        return None, [f"ledger open failed: {db_path}: {exc}"], True
+    if initial_sig[0] is None:
         return None, [], False
-    if not db_path.is_file():
-        return None, [f"ledger open failed: {db_path}: not a file"], True
-    # Copy db plus any WAL sidecars into a private temp dir. Opening that copy
-    # cannot create runs directories, switch journal mode, or write the original.
+    # Copy db plus any WAL sidecars into a private temp dir with pre/post quiescent
+    # verification so opening cannot touch the original AND checkpoints cannot tear the copy.
     scratch = Path(tempfile.mkdtemp(prefix="hflow-prune-ledger-"))
     connection: sqlite3.Connection | None = None
+    stable_sig: Any = None
     try:
         target = scratch / "ledger.db"
-        shutil.copyfile(db_path, target)
-        for suffix in ("-wal", "-shm"):
-            extra = Path(str(db_path) + suffix)
-            if extra.is_symlink():
-                return None, [f"skip symlink: {extra}"], True
-            if extra.is_file():
-                shutil.copyfile(extra, scratch / f"ledger.db{suffix}")
+        specs = (("", 100, 0), ("-wal", 32, 32), ("-shm", 136, 0))
+        for attempt in range(8):
+            try:
+                sig_before = _db_sidecar_sig(db_path)
+            except _SymlinkLedgerError as exc:
+                return None, [str(exc)], True
+            if sig_before[0] is None:
+                return None, [], False
+            for suffix, _hl, _tl in specs:
+                dst = scratch / f"ledger.db{suffix}"
+                if dst.exists():
+                    dst.unlink()
+            for idx, (suffix, _hl, _tl) in enumerate(specs):
+                if sig_before[idx] is None:
+                    continue
+                src = Path(str(db_path) + suffix)
+                if src.is_symlink():
+                    return None, [f"skip symlink: {src}"], True
+                try:
+                    shutil.copyfile(src, scratch / f"ledger.db{suffix}")
+                except FileNotFoundError:
+                    # Disappeared mid-copy (e.g. checkpoint removed -wal/-shm) -> retry
+                    break
+            try:
+                sig_after = _db_sidecar_sig(db_path)
+            except _SymlinkLedgerError as exc:
+                return None, [str(exc)], True
+            if sig_after[0] is None:
+                return None, [], False
+            if sig_before == sig_after:
+                copy_matches = True
+                for idx, (suffix, head_len, tail_len) in enumerate(specs):
+                    expected = sig_after[idx]
+                    dst = scratch / f"ledger.db{suffix}"
+                    if expected is None:
+                        if dst.exists():
+                            copy_matches = False
+                            break
+                    else:
+                        try:
+                            dst_st = os.lstat(dst)
+                            d_head, d_tail = _read_head_tail(dst, head_len, tail_len)
+                        except OSError:
+                            copy_matches = False
+                            break
+                        if dst_st.st_size != expected[2] or d_head != expected[5] or d_tail != expected[6]:
+                            copy_matches = False
+                            break
+                if copy_matches:
+                    stable_sig = sig_after
+                    break
+            time.sleep(0.005 * (attempt + 1))
+        if stable_sig is None:
+            return None, [f"ledger snapshot unstable during concurrent checkpoint: {db_path}"], True
         uri = f"{target.resolve().as_uri()}?mode=ro"
         connection = sqlite3.connect(uri, uri=True, timeout=5)
         connection.row_factory = sqlite3.Row
@@ -2520,6 +2658,7 @@ def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
         attempts,
         manifests=manifests,
         promoted_targets=promoted_targets,
+        source_sigs={_path_key(db_path): stable_sig},
     ), [], False
 
 
@@ -2604,15 +2743,19 @@ def _open_ledgers(db_paths: list[Path], ledger: Any) -> tuple[Any, list[str], bo
         if isinstance(view, _LedgerView):
             loaded.append((db_path, view))
     sources = tuple(_path_key(path) for path in db_paths)
+    source_sigs: dict[str, Any] = {src: (None, None, None) for src in sources}
+    for _path, view in loaded:
+        source_sigs.update(view._source_sigs)
     if not loaded:
         if not sources:
             return None, errors, False
-        return _LedgerView([], {}, sources=sources), errors, False
+        return _LedgerView([], {}, sources=sources, source_sigs=source_sigs), errors, False
     if len(loaded) == 1:
         chosen = loaded[0][1]
     else:
         chosen = _combine_ledger_views([view for _path, view in loaded])
     chosen.sources = sources
+    chosen._source_sigs = source_sigs
     return chosen, errors, False
 
 
@@ -3570,6 +3713,43 @@ def _overlaps_protected_research(
     return False
 
 
+def _make_research_delete_guard(
+    lock_db_paths: Sequence[Path],
+    opened: Any,
+    errors: list[str],
+) -> Callable[[Path], Any]:
+    """Build a per-target context manager holding ``LOCK_EX`` over live reload + overlap check + delete."""
+    from . import ledger as ledger_mod
+
+    @contextmanager
+    def _guard(target_path: Path) -> Iterator[str | None]:
+        try:
+            lock_cm = ledger_mod.ledger_io_lock(lock_db_paths, exclusive=True)
+            lock_cm.__enter__()
+        except OSError as exc:
+            errors.append(f"ledger lock failed before delete ({target_path}): {exc}")
+            yield "lock_failed"
+            return
+        try:
+            if isinstance(opened, _LedgerView):
+                reload_errs, blocked = opened.reload_from_disk(if_changed=True)
+                errors.extend(reload_errs)
+                if blocked:
+                    yield "reload_blocked"
+                    return
+            live_paths, live_inodes = _collect_protected_research_destinations(opened, {})
+            if (live_paths or live_inodes) and _overlaps_protected_research(
+                target_path, live_paths, live_inodes,
+            ):
+                yield "active_research"
+                return
+            yield None
+        finally:
+            lock_cm.__exit__(None, None, None)
+
+    return _guard
+
+
 def _apply_run_items(
     items: list[PruneItem], *, evolve_homes: tuple[Path, ...] = (),
     policy: PrunePolicy | None = None,
@@ -3577,6 +3757,7 @@ def _apply_run_items(
     research_destinations: dict[str, list[tuple[str, str]]] | None = None,
     protected_dest_paths: set[Path] | None = None,
     protected_dest_inodes: set[tuple[int, int]] | None = None,
+    delete_guard: Callable[[Path], Any] | None = None,
 ) -> tuple[int, int, list[str]]:
     deleted = 0
     reclaimed = 0
@@ -3611,9 +3792,13 @@ def _apply_run_items(
                     and _overlaps_protected_research(path, protected_dest_paths, protected_dest_inodes)
                 ):
                     raise OSError(f"refused deleting {item.kind} containing promoted research destination")
-                _delete_tree(path)
-                if path.exists():
-                    raise OSError("directory still exists")
+                guard_cm = delete_guard(path) if callable(delete_guard) else nullcontext(None)
+                with guard_cm as refusal:
+                    if refusal is not None:
+                        raise OSError(f"refused deleting {item.kind} containing promoted research destination ({refusal})")
+                    _delete_tree(path)
+                    if path.exists():
+                        raise OSError("directory still exists")
                 if backup:
                     from . import evolve_loop
 
@@ -3624,10 +3809,13 @@ def _apply_run_items(
                             queue_path, protected_dest_paths, protected_dest_inodes,
                         )
                     ):
-                        try:
-                            evolve_loop.mark_backup_pruned(home, path.name)
-                        except Exception as exc:
-                            errors.append(f"backup history update failed: {path}: {exc}")
+                        q_guard = delete_guard(queue_path) if callable(delete_guard) else nullcontext(None)
+                        with q_guard as q_refusal:
+                            if q_refusal is None:
+                                try:
+                                    evolve_loop.mark_backup_pruned(home, path.name)
+                                except Exception as exc:
+                                    errors.append(f"backup history update failed: {path}: {exc}")
             elif item.kind == "evolve_queue":
                 home = path.parent.parent
                 if home not in evolve_homes:
@@ -3637,10 +3825,14 @@ def _apply_run_items(
                     and _overlaps_protected_research(path, protected_dest_paths, protected_dest_inodes)
                 ):
                     raise OSError("refused modifying evolve_queue overlapping promoted research destination")
-                if not _apply_evolve_queue_item(
-                    home, item, policy=policy or PrunePolicy(), errors=errors,
-                ):
-                    continue
+                guard_cm = delete_guard(path) if callable(delete_guard) else nullcontext(None)
+                with guard_cm as refusal:
+                    if refusal is not None:
+                        raise OSError(f"refused modifying evolve_queue overlapping promoted research destination ({refusal})")
+                    if not _apply_evolve_queue_item(
+                        home, item, policy=policy or PrunePolicy(), errors=errors,
+                    ):
+                        continue
             elif path.is_symlink():
                 errors.append(f"skip symlink: {path}")
                 continue
@@ -3664,9 +3856,13 @@ def _apply_run_items(
                     and _overlaps_protected_research(path, protected_dest_paths, protected_dest_inodes)
                 ):
                     raise OSError("refused deleting directory containing promoted research destination")
-                _delete_tree(path)
-                if path.exists():
-                    raise OSError("directory still exists")
+                guard_cm = delete_guard(path) if callable(delete_guard) else nullcontext(None)
+                with guard_cm as refusal:
+                    if refusal is not None:
+                        raise OSError(f"refused deleting directory containing promoted research destination ({refusal})")
+                    _delete_tree(path)
+                    if path.exists():
+                        raise OSError("directory still exists")
             elif item.kind == "media":
                 if path.suffix.lower() not in MEDIA_SUFFIXES or path.name.lower() in PROTECTED_JSON_NAMES:
                     raise OSError("refused non-media path")
@@ -3677,17 +3873,21 @@ def _apply_run_items(
                     and _overlaps_protected_research(path, protected_dest_paths, protected_dest_inodes)
                 ):
                     raise OSError("refused deleting live promoted research destination")
-                if research_digests and item.path in research_digests:
-                    expected_sha = research_digests[item.path]
-                    dests = (research_destinations or {}).get(item.path) or []
-                    _verify_and_unlink_research_media(
-                        path,
-                        expected_sha,
-                        dests,
-                        require_dest=not (policy is not None and policy.include_research_artifacts),
-                    )
-                else:
-                    path.unlink()
+                guard_cm = delete_guard(path) if callable(delete_guard) else nullcontext(None)
+                with guard_cm as refusal:
+                    if refusal is not None:
+                        raise OSError(f"refused deleting live promoted research destination ({refusal})")
+                    if research_digests and item.path in research_digests:
+                        expected_sha = research_digests[item.path]
+                        dests = (research_destinations or {}).get(item.path) or []
+                        _verify_and_unlink_research_media(
+                            path,
+                            expected_sha,
+                            dests,
+                            require_dest=not (policy is not None and policy.include_research_artifacts),
+                        )
+                    else:
+                        path.unlink()
                 note_dir = _note_dir(path)
                 notes.setdefault(note_dir, []).append(path.name)
             elif item.kind in ("rule_evidence", "rule_evidence_scratch"):
@@ -3704,14 +3904,18 @@ def _apply_run_items(
                     and _overlaps_protected_research(path, protected_dest_paths, protected_dest_inodes)
                 ):
                     raise OSError("refused deleting rule evidence containing promoted research destination")
-                if not path.exists():
-                    continue
-                if path.is_file():
-                    path.unlink()
-                else:
-                    _delete_ephemeral_tree(path)
-                if path.exists():
-                    raise OSError("directory still exists")
+                guard_cm = delete_guard(path) if callable(delete_guard) else nullcontext(None)
+                with guard_cm as refusal:
+                    if refusal is not None:
+                        raise OSError(f"refused deleting rule evidence containing promoted research destination ({refusal})")
+                    if not path.exists():
+                        continue
+                    if path.is_file():
+                        path.unlink()
+                    else:
+                        _delete_ephemeral_tree(path)
+                    if path.exists():
+                        raise OSError("directory still exists")
             else:
                 continue
         except OSError as exc:
@@ -3720,17 +3924,22 @@ def _apply_run_items(
         deleted += 1
         reclaimed += max(0, int(item.size_bytes))
     for directory, names in notes.items():
+        pruned_note_path = directory / "pruned.json"
         if (
             not (policy is not None and policy.include_research_artifacts)
             and _overlaps_protected_research(
-                directory / "pruned.json", protected_dest_paths, protected_dest_inodes,
+                pruned_note_path, protected_dest_paths, protected_dest_inodes,
             )
         ):
             continue
-        try:
-            _write_pruned_note(directory, names)
-        except OSError as exc:
-            errors.append(f"pruned.json update failed: {directory}: {exc}")
+        p_guard = delete_guard(pruned_note_path) if callable(delete_guard) else nullcontext(None)
+        with p_guard as p_refusal:
+            if p_refusal is not None:
+                continue
+            try:
+                _write_pruned_note(directory, names)
+            except OSError as exc:
+                errors.append(f"pruned.json update failed: {directory}: {exc}")
     return deleted, reclaimed, errors
 
 
@@ -4356,29 +4565,51 @@ def _apply_git_gc(
     *,
     opened: Any = None,
     include_research_artifacts: bool = False,
+    db_paths: Sequence[Path] = (),
 ) -> int:
     """Remove planned worktrees, delete merged branches, and prune stale registrations.
 
-    Re-reads live promoted research destinations from the ledger immediately before each worktree
-    removal so a promotion recorded after planning can never be deleted.
+    Re-reads live promoted research destinations from the ledger under ``ledger_io_lock(LOCK_EX)``
+    immediately before and across each ``git worktree remove`` so no concurrent promotion can
+    commit between the final check and worktree removal.
     """
-    from . import worktree_gc
+    from . import ledger as ledger_mod, worktree_gc
 
     removed: set[str] = set()
     if plans:
         extra_active_fn = None
+        remove_guard = None
         if not include_research_artifacts and opened is not None:
             def _live_protected_research_paths() -> tuple[str, ...] | None:
                 if isinstance(opened, _LedgerView):
-                    reload_errs, blocked = opened.reload_from_disk()
+                    reload_errs, blocked = opened.reload_from_disk(if_changed=True)
                     errors.extend(reload_errs)
                     if blocked:
                         return None
                 live_paths, _live_inodes = _collect_protected_research_destinations(opened, {})
                 return tuple(str(p) for p in live_paths)
 
+            @contextmanager
+            def _guarded_worktree_remove(_wt_path: Path) -> Iterator[tuple[str, ...] | None]:
+                try:
+                    lock_cm = ledger_mod.ledger_io_lock(db_paths, exclusive=True)
+                    lock_cm.__enter__()
+                except OSError as exc:
+                    errors.append(f"ledger lock failed before worktree removal: {exc}")
+                    yield None
+                    return
+                try:
+                    yield _live_protected_research_paths()
+                finally:
+                    lock_cm.__exit__(None, None, None)
+
             extra_active_fn = _live_protected_research_paths
-        report = worktree_gc.apply_run_git_gc(plans, extra_active_paths_fn=extra_active_fn)
+            remove_guard = _guarded_worktree_remove
+        report = worktree_gc.apply_run_git_gc(
+            plans,
+            extra_active_paths_fn=extra_active_fn,
+            remove_guard=remove_guard,
+        )
         errors.extend(str(item) for item in report.errors)
         removed.update(str(path) for path in report.removed_worktrees)
         removed.update(str(path) for path in report.pruned_registrations)
@@ -4623,6 +4854,18 @@ def _collect(
         if _protected_path(prot_research):
             protected.add(str(prot_research))
 
+    lock_db_paths: list[Path] = list(db_paths)
+    injected_db = getattr(ledger, "db_path", None)
+    if injected_db is not None:
+        injected_p = Path(injected_db)
+        if injected_p not in lock_db_paths:
+            lock_db_paths.append(injected_p)
+    live_delete_guard = (
+        _make_research_delete_guard(lock_db_paths, opened, errors)
+        if (apply and not policy.include_research_artifacts and opened is not None)
+        else None
+    )
+
     git_plans: list[Any] = []
     git_repos: list[str] = []
     if policy.include_tmp:
@@ -4631,6 +4874,7 @@ def _collect(
             max_age_hours=policy.tmp_max_age_hours,
             dry_run=not apply,
             active_paths=protected,
+            delete_guard=live_delete_guard,
         )
         errors.extend(str(item) for item in tmp_result.get("errors") or [])
         for raw in tmp_result.get("items") or []:
@@ -4734,6 +4978,7 @@ def _collect(
             },
             protected_dest_paths=protected_dest_paths,
             protected_dest_inodes=protected_dest_inodes,
+            delete_guard=live_delete_guard,
         )
         errors.extend(apply_errors)
         tmp_items = [item for item in items if item.kind == "tmp"]
@@ -4789,6 +5034,7 @@ def _collect(
             errors,
             opened=opened,
             include_research_artifacts=bool(policy.include_research_artifacts),
+            db_paths=lock_db_paths,
         )
         finished_items = [item for item in items if item.kind == "finished_terminal"]
         if finished_items:
