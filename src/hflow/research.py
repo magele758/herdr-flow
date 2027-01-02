@@ -690,7 +690,7 @@ _REPO_LOCKS: dict[tuple[int, int] | str, threading.RLock] = {}
 _REPO_LOCK_DEPTH = threading.local()
 
 _CAS_LOCKS_GUARD = threading.Lock()
-_CAS_LOCKS: dict[tuple[int, int, str], threading.Lock] = {}
+_CAS_LOCKS: dict[tuple[int, int], threading.Lock] = {}
 _CAS_ACTIVE = threading.local()
 
 
@@ -893,47 +893,53 @@ def _target_cas_lock(
     *,
     eff_home: Path | None = None,
 ) -> Iterator[None]:
-    """Strictly serialize conflict-checked swaps/rollbacks on the same ``(dir_fd, leaf)`` across threads & processes.
+    """Strictly serialize conflict-checked swaps/rollbacks on ``dir_fd`` across ALL threads & processes.
 
-    Always acquires the cross-process repo flock BEFORE the per-target CAS lock (strict lock
-    hierarchy matching ``promote_research``) and FAILS CLOSED (raises ``ResearchError``) if the
-    cross-process file lock cannot be acquired, preventing uncoordinated multi-process writes.
-    Also rejects same-thread reentrant nested writes on the same target with ``ResearchConflictError``.
+    Locks the target directory's kernel vnode directly via ``fcntl.flock(dir_fd, LOCK_EX)`` (after
+    acquiring the in-process per-directory ``threading.Lock``), making cross-process serialization
+    100% independent of ``HFLOW_HOME``, ``TMPDIR``, Git vs non-Git workspaces, and APFS case
+    aliases. Fails closed (raises ``ResearchError``) if the directory flock cannot be acquired,
+    and rejects same-thread reentrant nested writes on the same target with ``ResearchConflictError``.
     """
+    _ = eff_home
     try:
         dst = os.fstat(dir_fd)
+        dir_key = (dst.st_dev, dst.st_ino)
         cas_key = (dst.st_dev, dst.st_ino, leaf_name.casefold())
-    except OSError:
-        cas_key = (0, 0, f"{root_resolved}/{leaf_name}".casefold())
+    except OSError as exc:
+        raise ResearchError(f"Unable to stat target directory for CAS lock ({root_resolved}/{leaf_name}): {exc}") from exc
     active_set = getattr(_CAS_ACTIVE, "keys", None)
     if active_set is None:
         active_set = set()
         _CAS_ACTIVE.keys = active_set
     if cas_key in active_set:
         raise ResearchConflictError(f"Concurrent nested update on research target: {leaf_name}")
-    # Acquire outer cross-process repo lock FIRST (fail closed on ResearchError — never silently
-    # downgrade to a process-local-only lock!).
-    repo_lock_cm = None
-    if fcntl is not None:
-        cm = _research_repo_lock(root_resolved, eff_home=eff_home, acquire_file_lock=True)
-        cm.__enter__()
-        repo_lock_cm = cm
+    with _CAS_LOCKS_GUARD:
+        lock = _CAS_LOCKS.get(dir_key)
+        if lock is None:
+            lock = threading.Lock()
+            _CAS_LOCKS[dir_key] = lock
+    lock.acquire()
+    active_set.add(cas_key)
+    flocked = False
     try:
-        with _CAS_LOCKS_GUARD:
-            lock = _CAS_LOCKS.get(cas_key)
-            if lock is None:
-                lock = threading.Lock()
-                _CAS_LOCKS[cas_key] = lock
-        lock.acquire()
-        active_set.add(cas_key)
-        try:
-            yield
-        finally:
-            active_set.discard(cas_key)
-            lock.release()
+        if fcntl is not None:
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_EX)
+                flocked = True
+            except OSError as exc:
+                raise ResearchError(
+                    f"Unable to acquire cross-process directory lock for {leaf_name}: {exc}"
+                ) from exc
+        yield
     finally:
-        if repo_lock_cm is not None:
-            repo_lock_cm.__exit__(None, None, None)
+        if flocked and fcntl is not None:
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        active_set.discard(cas_key)
+        lock.release()
 
 
 def _probe_atomic_exchange_supported(root_resolved: Path, parent_parts: tuple[str, ...]) -> bool:
@@ -2005,25 +2011,53 @@ def _paths_overlap_fs(a: Path, b: Path) -> bool:
     return False
 
 
-def _assert_not_host_cli_home(research_root: Path, environ: Mapping[str, str]) -> None:
-    """Reject any research root overlapping a host coding-CLI home or config directory."""
+def _assert_not_host_cli_home(
+    research_root: Path,
+    environ: Mapping[str, str],
+    *,
+    eff_home: Path | None = None,
+) -> None:
+    """Reject any research root overlapping a host coding-CLI home or config directory.
+
+    Preserves significant leading/trailing spaces in POSIX environment paths (never calling
+    ``.strip()`` on non-empty values) and unions built-in CLI home env vars with any custom
+    executor-manifest ``isolation.home_env`` overrides via ``shadow_sandbox``.
+    """
     resolved_target = research_root.resolve(strict=False)
     candidates: list[tuple[str, Path]] = []
 
-    raw_home = str(environ.get("HOME") or "").strip()
-    try:
-        user_home = Path(raw_home).expanduser().resolve(strict=False) if raw_home else Path.home().resolve(strict=False)
-    except (OSError, ValueError):
+    raw_home = environ.get("HOME")
+    if isinstance(raw_home, str) and raw_home != "" and "\0" not in raw_home:
+        try:
+            user_home = Path(raw_home).expanduser().resolve(strict=False)
+        except (OSError, ValueError):
+            user_home = Path.home().resolve(strict=False)
+    else:
         user_home = Path.home().resolve(strict=False)
     for marker in _HOST_CLI_HOME_MARKERS:
         candidates.append((f"~/{marker}", (user_home / marker).resolve(strict=False)))
 
-    for env_key in _HOST_CLI_HOME_ENV_VARS:
-        raw_val = str(environ.get(env_key) or "").strip()
-        if not raw_val or "\0" in raw_val:
+    env_keys: list[str] = list(_HOST_CLI_HOME_ENV_VARS)
+    try:
+        from . import shadow_sandbox
+
+        for extra_var in shadow_sandbox._protected_home_env_vars(hflow_home=eff_home):
+            if extra_var not in env_keys:
+                env_keys.append(extra_var)
+    except Exception:
+        pass
+
+    for env_key in env_keys:
+        raw_val = environ.get(env_key)
+        if not isinstance(raw_val, str) or raw_val == "" or "\0" in raw_val:
             continue
         try:
-            cand = Path(raw_val).expanduser().resolve(strict=False)
+            if raw_val == "~":
+                cand = user_home
+            elif raw_val.startswith("~/"):
+                cand = (user_home / raw_val[2:]).resolve(strict=False)
+            else:
+                cand = Path(raw_val).expanduser().resolve(strict=False)
         except (OSError, ValueError):
             continue
         candidates.append((env_key, cand))
@@ -2258,7 +2292,7 @@ def resolve_research_root(
         effective_policy["warnings"] = warnings
 
     research_root = verify_contained_dir_nofollow(workspace_root, tuple(relative_dir.split("/")))
-    _assert_not_host_cli_home(research_root, environ)
+    _assert_not_host_cli_home(research_root, environ, eff_home=eff_home)
     return ResearchRootResolution(
         workspace_root=workspace_root,
         canonical_repo_root=canonical_repo_root,
@@ -3141,7 +3175,7 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
                     label_ok = label_has_nonws
                     pos += 1
                     break
-                if not ch.isspace():
+                if ch not in " \t\r\n\v\f":
                     label_has_nonws = True
                 pos += 1
             if not label_ok or pos >= n or text[pos] != ":":
@@ -3356,14 +3390,16 @@ def _validate_index_sentinels(existing: str) -> tuple[int, int] | None:
     container_para_lines: list[str] = []
 
     def _has_active_paragraph() -> bool:
+        # CommonMark 0.31.2 §2.2: only ASCII spaces/tabs/line-endings are blank — a line
+        # containing only NBSP (U+00A0) IS non-blank paragraph text (so a following === is a Setext heading).
         if containers:
             if not container_para_lines:
                 return False
-            return bool(_strip_leading_link_ref_defs("".join(container_para_lines)).strip())
+            return bool(_strip_leading_link_ref_defs("".join(container_para_lines)).strip(" \t\r\n"))
         if not paragraph_lines:
             return False
         raw_para = "".join(raw for _, raw, _ in paragraph_lines)
-        return bool(_strip_leading_link_ref_defs(raw_para).strip())
+        return bool(_strip_leading_link_ref_defs(raw_para).strip(" \t\r\n"))
 
     for raw_line in (m.group(0) for m in re.finditer(r"[^\r\n]*(?:\r\n|\r|\n|$)", existing) if m.group(0)):
         line = raw_line.rstrip("\r\n")
@@ -4081,13 +4117,38 @@ def init_topic(
 
     if existing_index_raw is not None:
         cur_topics, _ = _scan_topics(resolution)
+        prosp_init_derived_title, prosp_init_derived_summary = (
+            _extract_markdown_heading_and_excerpt(body) if body else ("", "")
+        )
+        if not prosp_init_derived_title:
+            first_md = next((d for d in planned_doc_rels if d.lower().endswith(".md")), "")
+            if first_md:
+                try:
+                    raw_md = read_regular_contained(
+                        resolution.workspace_root, (*topic_parts, *first_md.split("/")),
+                        max_bytes=256 * 1024,
+                    ).decode("utf-8", errors="replace")
+                except (FileNotFoundError, ResearchPathError):
+                    raw_md = ""
+                if raw_md:
+                    md_fm, md_body = parse_frontmatter(raw_md)
+                    prosp_init_derived_title = _clean_single_line(_scalar_str(md_fm.get("title")), max_len=160)
+                    if not prosp_init_derived_title:
+                        prosp_init_derived_title, fallback_sum = _extract_markdown_heading_and_excerpt(md_body)
+                        if not prosp_init_derived_summary:
+                            prosp_init_derived_summary = fallback_sum
+        prosp_init_summary = eff_summary or prosp_init_derived_summary
+        prosp_init_title = _clean_single_line(
+            _scalar_str(meta.get("title")) or prosp_init_derived_title or norm_slug.replace("-", " ").title(),
+            max_len=160,
+        )
         prospective_init_topic = TopicRecord(
             topic_id=topic_id,
             slug=norm_slug,
             date=date_str,
-            title=topic_title,
+            title=prosp_init_title,
             status=norm_status,
-            summary=eff_summary,
+            summary=prosp_init_summary,
             tags=merged_tags,
             run_ids=merged_runs,
             base_sha=base_sha,
@@ -4103,7 +4164,7 @@ def init_topic(
         prosp_topics.sort(key=lambda t: t.topic_id)
         prosp_topics.sort(key=lambda t: t.date, reverse=True)
         prosp_rendered = _splice_index_document(existing_index_raw, _render_index_block(prosp_topics), [])
-        if existing_index_raw != prosp_rendered:
+        if existing_index_raw.encode("utf-8", errors="surrogateescape") != prosp_rendered.encode("utf-8", errors="surrogateescape"):
             if not _probe_atomic_exchange_supported(resolution.workspace_root, research_parts):
                 raise ResearchPathError(
                     f"Atomic exchange unavailable for conflict-checked update of {resolution.relative_dir}/{preflight_index_leaf}"
@@ -5502,7 +5563,10 @@ def _execute_promote_phases_2_and_3(
             )
             raw_md = ""
             if planned_first is not None:
-                raw_md = planned_first.cand.data.decode("utf-8", errors="replace")
+                # Match _scan_topics' exact 256 KiB read cap so preflight never predicts a derived
+                # title/summary that _scan_topics will skip on oversized replacement notes.
+                if len(planned_first.cand.data) <= 256 * 1024:
+                    raw_md = planned_first.cand.data.decode("utf-8", errors="replace")
             else:
                 try:
                     raw_md = read_regular_contained(
@@ -5534,7 +5598,7 @@ def _execute_promote_phases_2_and_3(
         status=prosp_status,
         summary=prosp_summary,
         tags=prosp_tags,
-        run_ids=merged_runs,
+        run_ids=merged_runs if (has_sum or topic_created) else (existing_topic.run_ids if existing_topic else []),
         base_sha=_scalar_str(updated_fm.get("base_sha")) if (has_sum or topic_created) else "",
         formation=_scalar_str(updated_fm.get("formation")) if (has_sum or topic_created) else "",
         documents=prospective_docs,
@@ -5695,7 +5759,7 @@ def _execute_promote_phases_2_and_3(
     # existing INDEX.md will actually be rewritten (idempotent no-op promotions do not rewrite it).
     if existing_index_raw is not None:
         prospective_index_rendered = _splice_index_document(existing_index_raw, prospective_index_block, [])
-        if existing_index_raw != prospective_index_rendered:
+        if existing_index_raw.encode("utf-8", errors="surrogateescape") != prospective_index_rendered.encode("utf-8", errors="surrogateescape"):
             if not _probe_atomic_exchange_supported(resolution.workspace_root, research_parts):
                 raise ResearchPathError(
                     f"Atomic exchange unavailable for conflict-checked update of {resolution.relative_dir}/{preflight_index_leaf}"

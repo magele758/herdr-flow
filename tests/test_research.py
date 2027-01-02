@@ -5407,37 +5407,62 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             self.assertEqual(idx.read_text(encoding="utf-8"), "# Brand New Concurrent Creation\n")
             self.assertEqual([p.name for p in idx.parent.iterdir() if p.name.startswith(".hflow-research-")], [])
 
-            # P0 #3: (a) Fail closed when cross-process repo file lock raises ResearchError (never
-            # fall back to a process-local-only lock!); (b) genuine serialization test proving W2
-            # blocks while W1 is paused mid-recovery with W1_staged at INDEX.md.
+            # P0 #3: (a) Fail closed when cross-process directory flock raises OSError (never
+            # fall back to a process-local-only lock!), including on rollback while written_stat is
+            # STILL valid (unmodified on disk!), then verify rollback succeeds once flock works;
+            # (b) genuine serialization test proving W2 reaches _target_cas_lock and blocks while
+            # W1 is paused mid-recovery with W1_staged at INDEX.md.
             idx.write_text("# Lock Fail Closed\n", encoding="utf-8")
             snap_lfc: dict[str, Any] = {}
             research.sync_index(self.repo, snapshot_out=snap_lfc)
             synced_bytes = idx.read_bytes()
-            with patch.object(research, "_resolve_repo_lock_path", side_effect=research.ResearchError("flock denied")):
-                # Force an actual update so sync_index enters _atomic_write_contained_with_stat
-                idx.write_text("# Dirty Under Denied Lock\n", encoding="utf-8")
-                with self.assertRaisesRegex(research.ResearchError, "flock denied"):
-                    research.sync_index(self.repo)
-                self.assertEqual(idx.read_text(encoding="utf-8"), "# Dirty Under Denied Lock\n")
-                # Rollback also fails closed (returns False, leaves file intact) when flock raises ResearchError
-                idx.write_bytes(synced_bytes)
+            # First test rollback fail-closed while idx still has exact written_stat!
+            with patch.object(research.fcntl, "flock", side_effect=OSError("flock denied")):
                 self.assertFalse(research._rollback_index_if_unchanged(
                     self.repo, "docs/research",
                     written_stat=snap_lfc["written_stat"], written_sha256=snap_lfc["written_sha256"],
                     had_before=True, prior_bytes=snap_lfc["prior_bytes"],
                 ))
+                self.assertEqual(idx.read_bytes(), synced_bytes)
+            # Once flock is healthy, the exact same written_stat rolls back cleanly!
+            self.assertTrue(research._rollback_index_if_unchanged(
+                self.repo, "docs/research",
+                written_stat=snap_lfc["written_stat"], written_sha256=snap_lfc["written_sha256"],
+                had_before=True, prior_bytes=snap_lfc["prior_bytes"],
+            ))
+            self.assertEqual(idx.read_bytes(), snap_lfc["prior_bytes"])
+            # sync_index also fails closed when flock is denied
+            with patch.object(research.fcntl, "flock", side_effect=OSError("flock denied")):
+                idx.write_text("# Dirty Under Denied Lock\n", encoding="utf-8")
+                with self.assertRaisesRegex(research.ResearchError, "flock denied"):
+                    research.sync_index(self.repo)
+                self.assertEqual(idx.read_text(encoding="utf-8"), "# Dirty Under Denied Lock\n")
 
             # Genuine serialization proof: pause W1 mid-recovery (after Swap 1 placed W1_staged at INDEX.md!)
+            import contextlib
+
             idx.write_text("# Shared Ancestor\n", encoding="utf-8")
             sa_st = idx.stat()
             sa_stat5 = (sa_st.st_dev, sa_st.st_ino, sa_st.st_size, sa_st.st_mtime_ns, sa_st.st_ctime_ns)
             sa_sha = hashlib.sha256(idx.read_bytes()).hexdigest()
             w1_mid_recovery = threading.Event()
             allow_w1_finish = threading.Event()
+            w2_at_lock = threading.Event()
+            w2_entered_cs = threading.Event()
             w2_finished = threading.Event()
             w_outcomes: list[str] = []
             w1_swap1 = {"done": False}
+            real_cas_lock = research._target_cas_lock
+
+            @contextlib.contextmanager
+            def spy_cas_lock(*args, **kwargs):
+                is_w2 = threading.current_thread().name == "w2-cas"
+                if is_w2:
+                    w2_at_lock.set()
+                with real_cas_lock(*args, **kwargs):
+                    if is_w2:
+                        w2_entered_cs.set()
+                    yield
 
             def pause_w1_after_swap1(dfd, src, dst):
                 if dst == "INDEX.md" and not w1_swap1["done"]:
@@ -5481,17 +5506,23 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
                 finally:
                     w2_finished.set()
 
-            with patch.object(research, "_rename_swap_at", side_effect=pause_w1_after_swap1):
-                t1 = threading.Thread(target=run_w1)
+            with (
+                patch.object(research, "_rename_swap_at", side_effect=pause_w1_after_swap1),
+                patch.object(research, "_target_cas_lock", side_effect=spy_cas_lock),
+            ):
+                t1 = threading.Thread(target=run_w1, name="w1-cas")
                 t1.start()
                 self.assertTrue(w1_mid_recovery.wait(timeout=5.0))
-                t2 = threading.Thread(target=run_w2)
+                t2 = threading.Thread(target=run_w2, name="w2-cas")
                 t2.start()
-                # W2 MUST remain blocked on _target_cas_lock while W1 is mid-recovery!
-                self.assertFalse(w2_finished.wait(timeout=0.15))
+                # Deterministically prove W2 actually reached _target_cas_lock and stayed blocked!
+                self.assertTrue(w2_at_lock.wait(timeout=2.0))
+                self.assertFalse(w2_entered_cs.wait(timeout=0.15))
+                self.assertFalse(w2_finished.is_set())
                 allow_w1_finish.set()
                 t1.join(timeout=5.0)
                 t2.join(timeout=5.0)
+            self.assertTrue(w2_entered_cs.is_set())
             self.assertCountEqual(w_outcomes, ["W1:conflict", "W2:conflict"])
             self.assertEqual(idx.read_text(encoding="utf-8"), "# External Writer 3 Save\n")
             self.assertEqual([p.name for p in idx.parent.iterdir() if p.name.startswith(".hflow-research-")], [])
@@ -5665,3 +5696,346 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
             "docs/research/2027-01-07-ed87/idem-note.md",
             recorded_after_sync_fail[0].payload.get("promoted_files", []),
         )
+
+    def test_vrd_3bc5_all_eight_defects(self):
+        from hflow import (
+            memory as hflow_memory,
+            prune as hflow_prune,
+            shadow_sandbox as hflow_shadow,
+            worktree_gc as hflow_wt_gc,
+        )
+
+        # P0 #1: Replacing a summary-less topic's sole note (<256 KiB) with an oversized (>256 KiB)
+        # note changes INDEX.md (since _scan_topics skips >256 KiB excerpts) and MUST fail closed
+        # BEFORE overwriting note.md when atomic exchange is unsupported!
+        os_topic = self.repo / "docs/research/2027-01-08-oversize"
+        os_note = self.write(os_topic / "note.md", "# Old Heading\nOld excerpt paragraph.\n")
+        research.sync_index(self.repo)
+        idx = self.repo / "docs/research/INDEX.md"
+        idx_before_os = idx.read_text(encoding="utf-8")
+        self.assertIn("Old Heading", idx_before_os)
+        self.assertIn("Old excerpt paragraph.", idx_before_os)
+
+        big_src = self.write(
+            self.root / "oversize-replacement.md",
+            "# Old Heading\nOld excerpt paragraph.\n" + ("padding-data " * 25000) + "\n",
+        )
+        self.assertGreater(big_src.stat().st_size, 256 * 1024)
+        with patch.object(research, "_rename_swap_at", return_value=False):
+            with self.assertRaisesRegex(research.ResearchPathError, "Atomic exchange unavailable"):
+                research.promote_research(
+                    self.repo,
+                    topic_ref="2027-01-08-oversize",
+                    from_paths=[big_src],
+                    target_name="note.md",
+                    on_conflict="overwrite",
+                )
+        self.assertEqual(os_note.read_text(encoding="utf-8"), "# Old Heading\nOld excerpt paragraph.\n")
+
+        # P0 #2: Late promotion recorded AFTER _apply_git_plan's plan_run_git_gc replan AND AFTER
+        # _registrations(repo) (right before git worktree remove) MUST still be caught by the final
+        # live SQLite reload and block git worktree remove!
+        wt_reg = self._branch_worktree("hf-late-reg-wt")
+        self.write(wt_reg / ".gitignore", "custom-late/\n")
+        self.git("add", ".gitignore", cwd=wt_reg)
+        self.git("commit", "-qm", "Add custom-late gitignore", cwd=wt_reg)
+        self.git("merge", "--ff-only", "hf-late-reg-wt", cwd=self.repo)
+        reg_file = wt_reg / "custom-late" / "findings.md"
+        reg_file.parent.mkdir(parents=True, exist_ok=True)
+        reg_bytes = b"# Late Reg-Window Promoted Findings\n"
+        reg_file.write_bytes(reg_bytes)
+
+        reg_home = self.root / "late-reg-home"
+        reg_ledger = Ledger(db_path=reg_home / "ledger.db", runs_root=reg_home / "runs")
+        reg_run = "run-late-reg"
+        reg_ledger.create_run(self.spec, run_id=reg_run, base_sha=self.base)
+        reg_ledger.register_attempt(
+            reg_run, "task-reg", "att-reg", runner="codex", role="worker",
+            work_dir=str(wt_reg), branch="hf-late-reg-wt", status="completed",
+        )
+        reg_ledger.update_run_status(
+            reg_run, "completed",
+            summary={"work_dir": str(wt_reg), "work_branch": "hf-late-reg-wt"},
+        )
+        reg_pol = hflow_prune.PrunePolicy(
+            max_age_days=0.0, max_total_mb=0.0, tmp_max_age_hours=0.0,
+            tmp_dirs=[self.root], runs_dir=reg_home / "runs",
+            include_media=False, include_tmp=True, include_scratch=False,
+            include_rule_evidence=False, include_terminals=False,
+            include_finished_terminals=False, include_evolve=False,
+        )
+        real_apply_gc = hflow_wt_gc.apply_run_git_gc
+        real_regs = hflow_wt_gc._registrations
+        apply_state = {"in_apply": False, "reg_calls": 0, "injected": False}
+
+        def wrapped_apply_gc(*args, **kwargs):
+            apply_state["in_apply"] = True
+            try:
+                return real_apply_gc(*args, **kwargs)
+            finally:
+                apply_state["in_apply"] = False
+
+        def wrapped_regs(repo_arg):
+            res = real_regs(repo_arg)
+            if apply_state["in_apply"]:
+                apply_state["reg_calls"] += 1
+                # Call #1 is inside _apply_git_plan's plan_run_git_gc; call #2 is right before
+                # git worktree remove — inject the promotion right after call #2!
+                if apply_state["reg_calls"] == 2 and not apply_state["injected"]:
+                    apply_state["injected"] = True
+                    reg_ledger.append_event(
+                        reg_run, "research.promoted", "coordinator",
+                        payload={
+                            "repo_root": str(wt_reg),
+                            "promoted_files": ["custom-late/findings.md"],
+                            "sha256s": [hashlib.sha256(reg_bytes).hexdigest()],
+                        },
+                    )
+            return res
+
+        with (
+            patch.object(hflow_wt_gc, "apply_run_git_gc", side_effect=wrapped_apply_gc),
+            patch.object(hflow_wt_gc, "_registrations", side_effect=wrapped_regs),
+        ):
+            reg_rep = hflow_prune.run_prune(reg_pol, ledger=None, apply=True)
+        self.assertTrue(apply_state["injected"])
+        self.assertTrue(wt_reg.is_dir())
+        self.assertTrue(reg_file.is_file())
+        self.assertEqual(reg_file.read_bytes(), reg_bytes)
+        self.assertTrue(any("active_path" in e for e in reg_rep.errors), reg_rep.errors)
+
+        # P0 #3: Non-Git workspace cross-process flock(dir_fd) serializes across completely
+        # different HFLOW_HOME and TMPDIR values (and APFS case-variant path aliases on macOS).
+        if os.sep == "/" and research.fcntl is not None:
+            nongit_ws = self.root / "nongit-cas-ws"
+            nongit_res = nongit_ws / "docs" / "research"
+            nongit_res.mkdir(parents=True)
+            child_script = (
+                "import fcntl, os, sys\n"
+                "fd = os.open(sys.argv[1], os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))\n"
+                "try:\n"
+                "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                "    fcntl.flock(fd, fcntl.LOCK_UN)\n"
+                "    sys.exit(0)\n"
+                "except BlockingIOError:\n"
+                "    sys.exit(42)\n"
+                "finally:\n"
+                "    os.close(fd)\n"
+            )
+            child_env = {
+                **os.environ,
+                "HFLOW_HOME": str(self.root / "different-hflow-home-b"),
+                "TMPDIR": str(self.root / "different-tmpdir-b"),
+            }
+            dfd = os.open(nongit_res, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                with research._target_cas_lock(
+                    dfd, "INDEX.md", nongit_ws, eff_home=self.root / "different-hflow-home-a",
+                ):
+                    proc = subprocess.run(
+                        [sys.executable, "-c", child_script, str(nongit_res)],
+                        env=child_env, capture_output=True, text=True,
+                        stdin=subprocess.DEVNULL, timeout=15,
+                    )
+                    self.assertEqual(proc.returncode, 42, proc.stderr)
+                    if sys.platform == "darwin":
+                        alias_path = nongit_ws / "DOCS" / "RESEARCH"
+                        try:
+                            if alias_path.exists() and os.path.samestat(os.stat(alias_path), os.stat(nongit_res)):
+                                proc_alias = subprocess.run(
+                                    [sys.executable, "-c", child_script, str(alias_path)],
+                                    env=child_env, capture_output=True, text=True,
+                                    stdin=subprocess.DEVNULL, timeout=15,
+                                )
+                                self.assertEqual(proc_alias.returncode, 42, proc_alias.stderr)
+                        except OSError:
+                            pass
+                # Released after context exit -> subprocess acquires cleanly
+                proc_after = subprocess.run(
+                    [sys.executable, "-c", child_script, str(nongit_res)],
+                    env=child_env, capture_output=True, text=True,
+                    stdin=subprocess.DEVNULL, timeout=15,
+                )
+                self.assertEqual(proc_after.returncode, 0, proc_after.stderr)
+            finally:
+                os.close(dfd)
+
+        # P0 #4: NBSP-only line (U+00A0) is non-blank in CommonMark §2.2, so a following === forms
+        # a Setext heading and <custom-widget> opens a Type 7 HTML block protecting sentinels inside!
+        idx.write_text(
+            "\u00a0\n"
+            "===\n"
+            "<custom-widget>\n"
+            f"{research.INDEX_START_MARKER}\n"
+            "keep-nbsp-setext-prose\n"
+            f"{research.INDEX_END_MARKER}\n"
+            "</custom-widget>\n",
+            encoding="utf-8",
+        )
+        research.sync_index(self.repo)
+        out_nbsp_setext = idx.read_text(encoding="utf-8")
+        self.assertIn("keep-nbsp-setext-prose", out_nbsp_setext)
+        self.assertIn("2027-01-08-oversize", out_nbsp_setext)
+
+        # P0 #5: Trailing-space CODEX_HOME / HOME paths are preserved verbatim (never .strip()ped)
+        # AND custom executor-manifest isolation.home_env overrides are also blocked!
+        if os.sep == "/":
+            ws_sp = self.root / "ws-trail "
+            (ws_sp / "docs" / "research").mkdir(parents=True)
+            with self.assertRaisesRegex(research.ResearchPathError, "CODEX_HOME"):
+                research.init_topic(
+                    ws_sp, slug="trail-codex", date="2027-01-08", dry_run=True,
+                    env={**os.environ, "CODEX_HOME": str(ws_sp)},
+                )
+            with self.assertRaisesRegex(research.ResearchPathError, "CODEX_HOME"):
+                research.init_topic(
+                    ws_sp, slug="trail-tilde", date="2027-01-08", dry_run=True,
+                    env={**os.environ, "HOME": str(ws_sp), "CODEX_HOME": "~/docs/research"},
+                )
+
+        custom_home = self.root / "custom-exec-manifest-home"
+        (custom_home / "executors").mkdir(parents=True)
+        (custom_home / "executors" / "codex.json").write_text(
+            json.dumps({"cli": "codex", "isolation": {"home_env": "MY_CUSTOM_EXEC_HOME"}}),
+            encoding="utf-8",
+        )
+        self.assertIn(
+            "MY_CUSTOM_EXEC_HOME",
+            hflow_shadow._protected_home_env_vars(hflow_home=custom_home),
+        )
+        with self.assertRaisesRegex(research.ResearchPathError, "MY_CUSTOM_EXEC_HOME"):
+            research.init_topic(
+                self.repo, slug="custom-env-home", date="2027-01-08", dry_run=True,
+                home=custom_home,
+                env={**os.environ, "MY_CUSTOM_EXEC_HOME": str(self.repo / "docs/research")},
+            )
+
+        # P1 #6: Valid no-ops on unsupported atomic-exchange FS MUST succeed without false failure:
+        # (a) init_topic --reuse on a topic whose SUMMARY.md has empty frontmatter summary & body excerpt;
+        # (b) run-backed idempotent promote on an existing summary-less topic!
+        self.write(
+            self.repo / "docs/research/2027-01-08-body-sum/SUMMARY.md",
+            "---\nschema_version: 1\ntopic_id: 2027-01-08-body-sum\ntitle: Body Sum\n"
+            "date: 2027-01-08\nstatus: active\nsummary: \"\"\n---\n"
+            "# Body Sum\n\nDerived body summary paragraph.\n",
+        )
+        nosum_note = self.write(
+            self.repo / "docs/research/2027-01-08-nosum-idem/note.md",
+            "# NoSum Idem\nIdempotent summary-less note.\n",
+        )
+        research.sync_index(self.repo)
+        self.assertIn("Derived body summary paragraph.", idx.read_text(encoding="utf-8"))
+
+        with patch.object(research, "_rename_swap_at", return_value=False):
+            reuse_body_res = research.init_topic(
+                self.repo, slug="body-sum", date="2027-01-08", reuse=True,
+            )
+            self.assertTrue(reuse_body_res["ok"])
+
+        ev_home2 = self.root / "nosum-idem-home"
+        ev_ledger2 = Ledger(db_path=ev_home2 / "ledger.db", runs_root=ev_home2 / "runs")
+        ev_mem2 = hflow_memory.SharedMemory(ev_ledger2)
+        ev_run2 = "run-nosum-idem"
+        ev_ledger2.create_run(self.spec, run_id=ev_run2, base_sha=self.base)
+        ev_ledger2.update_run_status(ev_run2, "completed")
+        idem_art = ev_ledger2.run_dir(ev_run2) / "note.md"
+        idem_art.parent.mkdir(parents=True, exist_ok=True)
+        idem_art.write_bytes(nosum_note.read_bytes())
+        ev_mem2.publish_artifact(
+            ev_run2, "task-ni", "att-ni", base_sha=self.base, subject_sha=self.base,
+            files=[("report", idem_art)],
+        )
+        with patch.object(research, "_rename_swap_at", return_value=False):
+            nosum_res = research.promote_research(
+                self.repo, topic_ref="2027-01-08-nosum-idem",
+                from_run=ev_run2, ledger=ev_ledger2, home=ev_home2,
+            )
+            self.assertTrue(nosum_res["ok"])
+
+        # P1 #7: (a) Rollback unlink (had_before=False) when an intervening save replaces INDEX.md
+        # AFTER _matches_written() (before moving to trash_name) AND a concurrent writer creates
+        # INDEX.md before restoring trash_name -> INDEX.md (FileExistsError): brand-new INDEX.md
+        # survives and zero trash files remain!
+        if os.sep == "/":
+            idx.unlink()
+            snap_u: dict[str, Any] = {}
+            research.sync_index(self.repo, snapshot_out=snap_u)
+            self.assertFalse(snap_u["had_before"])
+
+            real_excl = research._rename_exclusive_at
+            raced_trash = {"moved": False, "restored": False}
+
+            def race_on_trash_restore(dfd, src, dst):
+                if src == "INDEX.md" and dst.startswith(".hflow-rollback-trash-") and not raced_trash["moved"]:
+                    raced_trash["moved"] = True
+                    # Intervening external save replaces INDEX.md right after _matches_written()
+                    tmp_ext = idx.with_name(".ext-save.md")
+                    tmp_ext.write_text("# Intervening External Save\n", encoding="utf-8")
+                    os.replace(tmp_ext, idx)
+                elif src.startswith(".hflow-rollback-trash-") and dst == "INDEX.md" and not raced_trash["restored"]:
+                    raced_trash["restored"] = True
+                    # Another concurrent writer creates INDEX.md right before trash restore -> FileExistsError!
+                    idx.write_text("# Brand New Concurrent Save\n", encoding="utf-8")
+                return real_excl(dfd, src, dst)
+
+            with patch.object(research, "_rename_exclusive_at", side_effect=race_on_trash_restore):
+                self.assertFalse(research._rollback_index_if_unchanged(
+                    self.repo, "docs/research",
+                    written_stat=snap_u["written_stat"],
+                    written_sha256=snap_u["written_sha256"],
+                    had_before=False,
+                    prior_bytes=b"",
+                ))
+            self.assertTrue(raced_trash["moved"])
+            self.assertTrue(raced_trash["restored"])
+            self.assertEqual(idx.read_text(encoding="utf-8"), "# Brand New Concurrent Save\n")
+            self.assertEqual(
+                [p.name for p in idx.parent.iterdir() if p.name.startswith(".hflow-rollback-trash-")],
+                [],
+            )
+
+            # (b) Full Git worktree whose directory basename ends in a trailing space ('hf-trailspace ')
+            # survives run_prune(..., include_tmp=True, apply=True) with promoted file intact!
+            wt_ts = self.root / "hf-trailspace "
+            self.git("worktree", "add", "-b", "hf-trailspace", str(wt_ts), "HEAD")
+            self.write(wt_ts / ".gitignore", "custom-ts/\n")
+            self.git("add", ".gitignore", cwd=wt_ts)
+            self.git("commit", "-qm", "Add custom-ts gitignore", cwd=wt_ts)
+            self.git("merge", "--ff-only", "hf-trailspace", cwd=self.repo)
+            ts_wt_file = wt_ts / "custom-ts" / "report.md"
+            ts_wt_file.parent.mkdir(parents=True, exist_ok=True)
+            ts_wt_bytes = b"# Trailing-Space Git Worktree Promoted Report\n"
+            ts_wt_file.write_bytes(ts_wt_bytes)
+
+            ts_wt_home = self.root / "ts-git-wt-home"
+            ts_wt_ledger = Ledger(db_path=ts_wt_home / "ledger.db", runs_root=ts_wt_home / "runs")
+            ts_wt_run = "run-ts-git-wt"
+            ts_wt_ledger.create_run(self.spec, run_id=ts_wt_run, base_sha=self.base)
+            ts_wt_ledger.register_attempt(
+                ts_wt_run, "task-tswt", "att-tswt", runner="codex", role="worker",
+                work_dir=str(wt_ts), branch="hf-trailspace", status="completed",
+            )
+            ts_wt_ledger.update_run_status(
+                ts_wt_run, "completed",
+                summary={"work_dir": str(wt_ts), "work_branch": "hf-trailspace"},
+            )
+            ts_wt_ledger.append_event(
+                ts_wt_run, "research.promoted", "coordinator",
+                payload={
+                    "repo_root": str(wt_ts),
+                    "promoted_files": ["custom-ts/report.md"],
+                    "sha256s": [hashlib.sha256(ts_wt_bytes).hexdigest()],
+                },
+            )
+            ts_wt_pol = hflow_prune.PrunePolicy(
+                max_age_days=0.0, max_total_mb=0.0, tmp_max_age_hours=0.0,
+                tmp_dirs=[self.root], runs_dir=ts_wt_home / "runs",
+                include_media=False, include_tmp=True, include_scratch=False,
+                include_rule_evidence=False, include_terminals=False,
+                include_finished_terminals=False, include_evolve=False,
+            )
+            ts_wt_rep = hflow_prune.run_prune(ts_wt_pol, ledger=None, apply=True)
+            self.assertTrue(ts_wt_rep.ok, ts_wt_rep.errors)
+            self.assertTrue(wt_ts.is_dir())
+            self.assertTrue(ts_wt_file.is_file())
+            self.assertEqual(ts_wt_file.read_bytes(), ts_wt_bytes)

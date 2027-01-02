@@ -587,7 +587,7 @@ def _apply_git_plan(
         if fetched is None:
             report.kept_paths.append(str(path))
             raise OSError(f"{path}: unable to reload live protected paths before worktree removal")
-        live_extra = tuple(str(p) for p in fetched if str(p).strip())
+        live_extra = tuple(str(p) for p in fetched if str(p))
     recheck_active = tuple(dict.fromkeys((
         *(p.worktree_path for p in report.plans if p.reason == "active_path"),
         *plan._active_paths,
@@ -609,6 +609,17 @@ def _apply_git_plan(
     registrations = _registrations(repo)
     present = path.exists()
     if any(entry.path == path for entry in registrations[1:]):
+        # Final live reload right before git worktree remove (after full replan & registration
+        # query) so a promotion recorded during that interval can never be deleted.
+        if callable(extra_active_paths_fn):
+            final_extra = extra_active_paths_fn()
+            if final_extra is None:
+                report.kept_paths.append(str(path))
+                raise OSError(f"{path}: unable to reload live protected paths before worktree removal")
+            final_active = tuple(_tree_path(repo, str(p)).resolve() for p in final_extra if str(p))
+            if any(_overlaps(path, protected) for protected in final_active):
+                report.kept_paths.append(str(path))
+                raise OSError(f"{path}: worktree gained protected path before removal (active_path)")
         args = ["--force"] if plan.discard_unmerged else []
         result = _git(repo, "worktree", "remove", *args, "--", str(path))
         if result.returncode:
