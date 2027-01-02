@@ -24,7 +24,7 @@ import time
 
 if not __package__:  # Support invoking the legacy driver as a script.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from hflow import contracts, executor_manifest, model_stack
+from hflow import contracts, executor_manifest, model_stack, worktree_gc
 from hflow.workspace_hydration import hydrate_workspace, resolve_hydration_policy
 
 
@@ -5578,37 +5578,34 @@ def close_batch(repo_root: str, bid: str, state: dict, *, force: bool = False) -
                             file=sys.stderr,
                         )
                 if wt.exists() and not skip_worktree:
-                    if not force:
-                        from hflow import prune as _prune_mod
-
-                        try:
-                            with _prune_mod.guarded_worktree_remove_lock(wt, ledger=None) as (
-                                allowed_rm,
-                                _block_reason,
-                            ):
-                                if not allowed_rm:
-                                    skip_worktree = True
-                                    preserved.append(str(wt))
-                                    print(
-                                        f"[hflow] 拒绝删除含已沉淀研究目标的 worktree: {wt}。"
-                                        "如需强制删除请使用 hflow close --force。",
-                                        file=sys.stderr,
-                                    )
-                                else:
-                                    rm_res = run_cmd(["git", "worktree", "remove", "--force", str(wt)], cwd=repo_root)
-                                    if rm_res.returncode != 0 and wt.exists():
-                                        shutil.rmtree(wt, ignore_errors=True)
-                        except OSError as exc:
-                            skip_worktree = True
-                            preserved.append(str(wt))
+                    rm_res = worktree_gc.safe_remove_worktree(
+                        repo_root,
+                        wt,
+                        force=True,
+                        ledger=None,
+                        skip_promoted_guard=bool(force),
+                        rmtree_fallback=True,
+                        run_cmd=lambda argv: run_cmd(argv, cwd=repo_root),
+                    )
+                    if not rm_res.removed and rm_res.blocked and not force:
+                        skip_worktree = True
+                        preserved.append(str(wt))
+                        if rm_res.reason == "promoted_research_check_failed":
                             print(
-                                f"[hflow] 已沉淀研究校验失败，保留 worktree {wt}: {exc}",
+                                f"[hflow] 已沉淀研究校验失败，保留 worktree {wt}: {rm_res.error}",
                                 file=sys.stderr,
                             )
-                    else:
-                        rm_res = run_cmd(["git", "worktree", "remove", "--force", str(wt)], cwd=repo_root)
-                        if rm_res.returncode != 0 and wt.exists():
-                            shutil.rmtree(wt, ignore_errors=True)
+                        elif rm_res.reason == "main_worktree":
+                            print(
+                                f"[hflow] 拒绝删除仓库根或祖先目录 worktree: {wt}。",
+                                file=sys.stderr,
+                            )
+                        else:
+                            print(
+                                f"[hflow] 拒绝删除含已沉淀研究目标的 worktree: {wt}。"
+                                "如需强制删除请使用 hflow close --force。",
+                                file=sys.stderr,
+                            )
         if w.get("branch") and not skip_worktree:
             run_cmd(["git", "branch", "-D", w["branch"]], cwd=repo_root)
 

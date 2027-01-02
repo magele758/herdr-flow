@@ -15,7 +15,6 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -23,7 +22,7 @@ import tempfile
 from typing import Any
 import uuid
 
-from . import model_stack, qa_closeout, selftest, v1_driver
+from . import model_stack, qa_closeout, selftest, v1_driver, worktree_gc
 from .contracts import (
     ENV_HFLOW_ACTOR,
     ENV_HFLOW_ATTEMPT_ID,
@@ -2187,12 +2186,21 @@ def _git_has_identity(repo: Path) -> bool:
 
 
 def _cleanup_worktree(source_repo: Path, worktree_dir: Path, *, delete_branch: str = "") -> None:
-    _git_run(source_repo, "worktree", "remove", "--force", "--", str(worktree_dir))
-    if worktree_dir.exists():
-        shutil.rmtree(worktree_dir, ignore_errors=True)
-    _git_run(source_repo, "worktree", "prune")
-    if delete_branch:
-        _git_run(source_repo, "branch", "-D", "--", delete_branch)
+    def _run(argv: list[str]) -> Any:
+        if argv and argv[0] == "git":
+            return _git_run(source_repo, *argv[1:])
+        return subprocess.run(argv, cwd=source_repo, capture_output=True, text=True, check=False)
+
+    worktree_gc.safe_remove_worktree(
+        source_repo,
+        worktree_dir,
+        force=True,
+        ledger=None,
+        rmtree_fallback=True,
+        prune_after=True,
+        delete_branch=delete_branch,
+        run_cmd=_run,
+    )
 
 
 def _clean_agent_env(
