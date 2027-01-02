@@ -2189,7 +2189,7 @@ def _cleanup_worktree(source_repo: Path, worktree_dir: Path, *, delete_branch: s
     def _run(argv: list[str]) -> Any:
         if argv and argv[0] == "git":
             return _git_run(source_repo, *argv[1:])
-        return subprocess.run(argv, cwd=source_repo, capture_output=True, text=True, check=False)
+        return subprocess.run(argv, cwd=source_repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
 
     worktree_gc.safe_remove_worktree(
         source_repo,
