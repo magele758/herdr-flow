@@ -2054,12 +2054,22 @@ class FormationOrchestrator:
 
         def gc() -> None:
             try:
-                plans = worktree_gc.plan_run_git_gc(
-                    self.repo, self.ledger.list_attempts(self.run_id), run_id=self.run_id,
-                    target_branch=self.spec.target_branch or "HEAD", base_sha=self.base_sha,
-                    discard_unmerged=False, run={"spec": self.spec.to_dict()},
+                attempts = self.ledger.list_attempts(self.run_id)
+                raw_run = self.ledger.get_run(self.run_id)
+                run_row = dict(raw_run) if isinstance(raw_run, dict) else {}
+                run_row.update({
+                    "run_id": self.run_id,
+                    "repo_path": self.repo,
+                    "base_sha": self.base_sha,
+                    "target_ref": self.spec.target_branch or "HEAD",
+                    "spec": self.spec.to_dict(),
+                })
+                plans = worktree_gc._stop_git_plans(
+                    self.ledger, run_row, attempts, discard_unmerged=False,
                 )
-                worktree_gc.apply_run_git_gc(plans)
+                gc_errors: list[str] = []
+                remove_guard = worktree_gc._make_stop_remove_guard(self.ledger, gc_errors)
+                worktree_gc.apply_run_git_gc(plans, remove_guard=remove_guard)
             except Exception:
                 pass
 
@@ -6287,7 +6297,12 @@ class FormationOrchestrator:
                     if callable(remove_worktree):
                         remove_worktree(work_dir, self.repo)
                     elif _is_repository(work_dir):
-                        _git(self.repo, "worktree", "remove", "--force", "--", work_dir)
+                        with prune.guarded_worktree_remove_lock(work_dir, ledger=self.ledger) as (
+                            allowed_rm,
+                            _block_reason,
+                        ):
+                            if allowed_rm:
+                                _git(self.repo, "worktree", "remove", "--force", "--", work_dir)
                 except (OSError, RuntimeError, subprocess.SubprocessError):
                     pass
 

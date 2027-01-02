@@ -3974,7 +3974,7 @@ def _fs_is_case_insensitive(path: Path) -> bool:
     try:
         dir_st = os.lstat(probe_dir)
     except OSError:
-        return sys.platform in ("darwin", "win32")
+        return True
     # First inspect child entries directly inside probe_dir (guaranteed same st_dev mount).
     try:
         for name in sorted(os.listdir(probe_dir)):
@@ -4023,7 +4023,52 @@ def _fs_is_case_insensitive(path: Path) -> bool:
             return False
         except OSError:
             continue
-    return sys.platform in ("darwin", "win32")
+    # Linux mount metadata fallback for empty child mountpoints: read /proc/self/mountinfo
+    # and FS_IOC_GETFLAGS (FS_CASEFOLD_FL) without mutating the directory.
+    if sys.platform.startswith("linux"):
+        try:
+            dev_key = f"{os.major(dir_st.st_dev)}:{os.minor(dir_st.st_dev)}"
+            fs_type = ""
+            with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if " - " not in line:
+                        continue
+                    left, right = line.split(" - ", 1)
+                    lfields = left.split()
+                    rfields = right.split()
+                    if len(lfields) >= 3 and rfields and lfields[2] == dev_key:
+                        fs_type = rfields[0].strip().lower()
+                        break
+            if fs_type in {
+                "vfat", "msdos", "exfat", "ntfs", "ntfs3", "cifs", "smb3", "smbfs",
+                "hfs", "hfsplus", "apfs", "9p", "drvfs", "fuseblk", "virtiofs",
+            }:
+                return True
+            if fs_type in {"tmpfs", "ramfs"}:
+                return False
+            if fs_type in {
+                "ext4", "ext3", "ext2", "xfs", "btrfs", "f2fs", "zfs", "jfs", "reiserfs", "overlay",
+            } and fcntl is not None:
+                import struct
+                fs_casefold_fl = 0x40000000
+                dir_fd = os.open(str(probe_dir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    for req, fmt in ((0x80086601, "L"), (0x80046601, "I")):
+                        try:
+                            buf = bytearray(struct.calcsize(fmt))
+                            fcntl.ioctl(dir_fd, req, buf, True)
+                            flags = struct.unpack(fmt, buf)[0]
+                            return bool(flags & fs_casefold_fl)
+                        except OSError:
+                            continue
+                finally:
+                    os.close(dir_fd)
+        except OSError:
+            pass
+    # Fail closed when case-sensitivity cannot be empirically proven (e.g., an empty child
+    # mountpoint on an unrecognized/FUSE/synthetic mount, or macOS/Windows): treating the
+    # mount as case-insensitive prevents partial-topic failures on case-insensitive mounts.
+    return True
 
 
 def _fs_rel_key(rel: str, *, ci_fs: bool) -> str:
@@ -4399,25 +4444,36 @@ def _init_topic_locked(
             os.close(rroot_fd)
     else:
         mkdir_contained_nofollow(resolution.workspace_root, topic_parts)
-    atomic_write_contained(
-        resolution.workspace_root,
-        (*topic_parts, SUMMARY_FILENAME),
-        summary_content,
-        exclusive=(not reuse),
-    )
-    for doc_parts in effective_validated_docs:
-        full_doc_parts = (*topic_parts, *doc_parts)
-        try:
-            fd, _ = open_regular_contained_nofollow(resolution.workspace_root, full_doc_parts)
-            os.close(fd)
-        except FileNotFoundError:
-            stem_title = Path(doc_parts[-1]).stem.replace("-", " ").replace("_", " ").title()
+    try:
+        atomic_write_contained(
+            resolution.workspace_root,
+            (*topic_parts, SUMMARY_FILENAME),
+            summary_content,
+            exclusive=(not reuse),
+        )
+        for doc_parts in effective_validated_docs:
+            full_doc_parts = (*topic_parts, *doc_parts)
             try:
-                atomic_write_contained(
-                    resolution.workspace_root, full_doc_parts, f"# {stem_title}\n", exclusive=True,
-                )
-            except ResearchConflictError:
+                fd, _ = open_regular_contained_nofollow(resolution.workspace_root, full_doc_parts)
+                os.close(fd)
+            except FileNotFoundError:
+                stem_title = Path(doc_parts[-1]).stem.replace("-", " ").replace("_", " ").title()
+                try:
+                    atomic_write_contained(
+                        resolution.workspace_root, full_doc_parts, f"# {stem_title}\n", exclusive=True,
+                    )
+                except ResearchConflictError:
+                    if not reuse:
+                        raise
+    except BaseException:
+        if not reuse:
+            try:
+                created_topic = resolution.workspace_root.joinpath(*topic_parts)
+                if created_topic.is_dir() and not created_topic.is_symlink():
+                    shutil.rmtree(created_topic, ignore_errors=True)
+            except OSError:
                 pass
+        raise
 
     index_res = sync_index(
         resolution.workspace_root,

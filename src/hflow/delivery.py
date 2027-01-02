@@ -358,7 +358,41 @@ def _normalize_rel_posix(path_str: str) -> str:
     return cleaned.rstrip("/")
 
 
-def _path_in_allowed(rel_path: str, allowed_paths: list[str]) -> bool:
+def _is_existing_literal_scope(
+    pat: str,
+    *,
+    work_dir: Path | str | None = None,
+    known_paths: set[str] | frozenset[str] | None = None,
+) -> bool:
+    """Return True when a bracket-only pattern exists literally in ``work_dir`` or ``known_paths``."""
+    stripped = pat.rstrip("/")
+    if known_paths and (pat in known_paths or stripped in known_paths):
+        return True
+    if work_dir is not None and stripped:
+        try:
+            os.lstat(Path(work_dir) / stripped)
+            return True
+        except OSError:
+            pass
+    return False
+
+
+def _path_in_allowed(
+    rel_path: str,
+    allowed_paths: list[str],
+    *,
+    work_dir: Path | str | None = None,
+    known_paths: set[str] | frozenset[str] | None = None,
+) -> bool:
+    """Match a changed Git path against ``allowed_paths`` with worktree-aware literal bracket disambiguation.
+
+    Literal paths always match via ``Path.is_relative_to``. Patterns containing ``*`` or ``?``
+    (without backslashes) also match as repository globs. Bracket-only patterns (containing ``[``
+    without ``*``, ``?``, or ``\\``) match strictly literally when the path exists in ``work_dir``
+    or ``known_paths`` (protecting dynamic routes like ``web/[id].tsx`` from authorizing sibling
+    files like ``web/i.tsx``), and otherwise preserve baseline bracket-glob matching (e.g.
+    ``pkg/feature-[ab].py``).
+    """
     norm_path = _normalize_rel_posix(rel_path)
     if not norm_path:
         return True
@@ -381,8 +415,13 @@ def _path_in_allowed(rel_path: str, allowed_paths: list[str]) -> bool:
             or ".." in Path(pat).parts
         ):
             return False
-        if "\\" not in pat and any(ch in pat for ch in "*?["):
-            glob_patterns.append(pat)
+        if "\\" not in pat:
+            if any(ch in pat for ch in "*?"):
+                glob_patterns.append(pat)
+            elif "[" in pat and not _is_existing_literal_scope(
+                pat, work_dir=work_dir, known_paths=known_paths,
+            ):
+                glob_patterns.append(pat)
         literal_patterns.append(pat)
     from . import memory
     if glob_patterns:
@@ -1403,15 +1442,20 @@ def enforce_delivery_guardrails(
     if not dirty_conflict and dirty_files and allowed_paths:
         if out.dirty_tree_isolation != "safe_selective":
             dirty_paths = list(dirty_files.keys()) if isinstance(dirty_files, dict) else list(dirty_files)
+            dirty_known = frozenset(_normalize_rel_posix(str(p)) for p in dirty_paths if str(p))
             work_path_obj = Path(work_dir) if work_dir else None
             for path in dirty_paths:
                 norm = _normalize_rel_posix(str(path))
                 if not norm or norm == ".hflow" or norm.startswith(".hflow/"):
                     continue
-                in_allowed = _path_in_allowed(norm, allowed_paths)
+                in_allowed = _path_in_allowed(
+                    norm, allowed_paths, work_dir=work_path_obj, known_paths=dirty_known,
+                )
                 if not in_allowed and work_path_obj is not None and research_dir:
                     aliased = qa_closeout._normalize_research_alias_path(work_path_obj, research_dir, norm)
-                    in_allowed = _path_in_allowed(aliased, allowed_paths)
+                    in_allowed = _path_in_allowed(
+                        aliased, allowed_paths, work_dir=work_path_obj, known_paths=dirty_known,
+                    )
                 if not in_allowed:
                     dirty_conflict = True
                     break
@@ -2516,15 +2560,18 @@ class DeliveryEngine:
         research_dir, research_enabled, _ = qa_closeout._research_root_and_policy(Path(work), spec)
         work_path_obj = Path(work)
         index_protected = False
+        dirty_known = frozenset(dirty.keys())
         outside: list[str] = []
         if spec.paths:
             outside = [
                 p for p in dirty
                 if not (
-                    _path_in_allowed(p, spec.paths)
+                    _path_in_allowed(p, spec.paths, work_dir=work_path_obj, known_paths=dirty_known)
                     or _path_in_allowed(
                         qa_closeout._normalize_research_alias_path(work_path_obj, research_dir, p),
                         spec.paths,
+                        work_dir=work_path_obj,
+                        known_paths=dirty_known,
                     )
                 )
             ]
@@ -2561,7 +2608,9 @@ class DeliveryEngine:
                 generated = qa_closeout._sync_research_index(
                     work_path, spec, research_dir, dirty,
                     base=diff_base,
-                    in_scope=lambda p: not spec.paths or _path_in_allowed(p, spec.paths),
+                    in_scope=lambda p: not spec.paths or _path_in_allowed(
+                        p, spec.paths, work_dir=work_path_obj, known_paths=dirty_known,
+                    ),
                     git=lambda *args: self._cmd(list(args), cwd=work, timeout=15),
                     note=lambda text: _append_delivery_note(result, text), run_id=result.run_id, ledger=self.ledger,
                     excluded_dirty=outside,

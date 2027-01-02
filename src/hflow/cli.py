@@ -2881,21 +2881,14 @@ def _build_run_cleanup_fn(
                         continue
                     if message:
                         research_notes.append(message)
-                    from contextlib import nullcontext
-                    from . import ledger as _ledger_mod, prune as _prune_mod, worktree_gc as _wt_gc
+                    from . import prune as _prune_mod
 
-                    lock_db = getattr(ledger, "db_path", None)
-                    lock_cm = (
-                        _ledger_mod.ledger_io_lock([Path(lock_db)], exclusive=True)
-                        if lock_db is not None
-                        else nullcontext()
-                    )
                     try:
-                        with lock_cm:
-                            prot_paths, _ = _prune_mod._collect_protected_research_destinations(
-                                ledger, {}, raise_on_error=True,
-                            )
-                            if any(_wt_gc._overlaps(worktree, p) for p in prot_paths):
+                        with _prune_mod.guarded_worktree_remove_lock(worktree, ledger=ledger) as (
+                            allowed_rm,
+                            _block_reason,
+                        ):
+                            if not allowed_rm:
                                 msg = f"工作树 {worktree} 含已沉淀研究目标，已保留"
                                 research_notes.append(msg)
                                 preserved_worktrees.append(str(worktree))

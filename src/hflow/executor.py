@@ -38,6 +38,10 @@ _REAL_POPEN = subprocess.Popen
 _FAST_ABORT_CLOSE_WORKERS = 8
 
 
+class _PromotedWorktreeProtectedError(RuntimeError):
+    """Raised when a worktree holds a ledger-recorded promoted research destination."""
+
+
 def _wait_or_sleep(stop_event: threading.Event | None, seconds: float) -> bool:
     """Sleep up to ``seconds``, waking immediately on abort while preserving patched ``time.sleep`` tests."""
     if stop_event is not None and stop_event.is_set():
@@ -3142,15 +3146,25 @@ class HerdrFleetWorkerExecutor:
         return out or "", err or ""
 
     def _remove_worktree(self, path: str, repo: str) -> None:
+        from . import prune as _prune_mod
+
         with self._lock:
             if path not in self._worktrees:
                 return
             saved_repo = self._worktrees.pop(path)
             saved_meta = self._worktree_meta.pop(path, None)
         try:
-            registered = _git_output(repo, "worktree", "list", "--porcelain", "-z").split("\0")
-            if f"worktree {path}" in registered:
-                _git_output(repo, "worktree", "remove", "--force", "--", path)
+            with _prune_mod.guarded_worktree_remove_lock(path, ledger=self.ledger) as (
+                allowed_rm,
+                block_reason,
+            ):
+                if not allowed_rm:
+                    raise _PromotedWorktreeProtectedError(
+                        f"Preserved worktree {path}: {block_reason}"
+                    )
+                registered = _git_output(repo, "worktree", "list", "--porcelain", "-z").split("\0")
+                if f"worktree {path}" in registered:
+                    _git_output(repo, "worktree", "remove", "--force", "--", path)
         except BaseException:
             with self._lock:
                 self._worktrees.setdefault(path, saved_repo)
@@ -3196,7 +3210,10 @@ class HerdrFleetWorkerExecutor:
         repo, branch, base_sha = meta
         if not self._is_unmodified_worktree(path, base_sha):
             return
-        self._remove_worktree(path, repo)
+        try:
+            self._remove_worktree(path, repo)
+        except (_PromotedWorktreeProtectedError, OSError):
+            return
         if branch and branch.startswith(("hf-", "opc/")):
             _git(repo, "branch", "-D", "--", branch)
 
@@ -3518,12 +3535,23 @@ class HerdrFleetWorkerExecutor:
         return {"ok": not errors, "errors": errors}
 
     def _fast_abort_prune_worktrees(self) -> list[str]:
-        """Prune empty/clean ancestor checkouts. Keep dirty trees and unique commits."""
-        from . import worktree_gc
+        """Prune empty/clean ancestor checkouts. Keep dirty trees, unique commits, and promoted destinations."""
+        from . import prune as _prune_mod, worktree_gc
 
         errors: list[str] = []
         with self._lock:
             meta_items = list(self._worktree_meta.items())
+        if not meta_items:
+            return errors
+        try:
+            prot_paths, _ = _prune_mod._collect_protected_research_from_ledger_or_default(
+                self.ledger, raise_on_error=True,
+            )
+        except OSError as exc:
+            errors.append(f"fast-abort research protection check failed: {exc}")
+            return errors
+        active_paths = tuple(str(p) for p in prot_paths)
+        remove_guard = worktree_gc._make_stop_remove_guard(self.ledger, errors)
         target = str(getattr(self.spec, "target_branch", "") or "main")
         run_id = str(self.spec.run_id or "")
         removed: list[str] = []
@@ -3541,9 +3569,10 @@ class HerdrFleetWorkerExecutor:
                 target_branch=target,
                 base_sha=str(base or ""),
                 discard_unmerged=False,
+                active_paths=active_paths,
                 run=run_payload,
             )
-            report = worktree_gc.apply_run_git_gc(plans)
+            report = worktree_gc.apply_run_git_gc(plans, remove_guard=remove_guard)
             errors.extend(report.errors)
             removed_set = set(report.removed_worktrees)
             if path in removed_set or str(Path(path)) in removed_set:
@@ -3585,6 +3614,8 @@ class HerdrFleetWorkerExecutor:
                         errors.append(self._warn_incomplete_research_salvage(path, salvage))
                         continue
                     self._remove_worktree(path, repo)
+                except _PromotedWorktreeProtectedError:
+                    preserved_worktrees.append(resolved_path)
                 except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                     preserved_worktrees.append(resolved_path)
                     errors.append(str(exc))

@@ -1387,7 +1387,7 @@ def _allowed_research_path(rel_path: str, allowed_paths: list[str]) -> bool:
             or ".." in Path(pat).parts
         ):
             return False
-        if "\\" not in pat and any(ch in pat for ch in "*?["):
+        if "\\" not in pat and any(ch in pat for ch in "*?"):
             glob_patterns.append(pat)
         literal_patterns.append(pat)
     from . import memory
@@ -1739,32 +1739,19 @@ def run_closeout(
             elif not _primary_worktree_safe_to_remove():
                 result.cleaned_worktrees = False
             else:
-                from contextlib import nullcontext
-                from . import ledger as _ledger_mod, prune as _prune_mod, worktree_gc as _wt_gc
+                from . import prune as _prune_mod
 
-                lock_db = getattr(eff_ledger, "db_path", None) if eff_ledger is not None else None
-                lock_cm = (
-                    _ledger_mod.ledger_io_lock([Path(lock_db)], exclusive=True)
-                    if lock_db is not None
-                    else nullcontext()
-                )
                 try:
-                    with lock_cm:
-                        if eff_ledger is not None:
-                            prot_paths, _ = _prune_mod._collect_protected_research_destinations(
-                                eff_ledger, {}, raise_on_error=True,
+                    with _prune_mod.guarded_worktree_remove_lock(work, ledger=eff_ledger) as (
+                        allowed_rm,
+                        block_reason,
+                    ):
+                        if not allowed_rm:
+                            record_research_note(
+                                f"Preserved primary worktree {work}: {block_reason}"
                             )
-                            if any(_wt_gc._overlaps(work, p) for p in prot_paths):
-                                record_research_note(
-                                    f"Preserved primary worktree {work}: contains ledger-recorded promoted research destination"
-                                )
-                                result.cleaned_worktrees = False
-                                prot_blocked = True
-                            else:
-                                prot_blocked = False
+                            result.cleaned_worktrees = False
                         else:
-                            prot_blocked = False
-                        if not prot_blocked:
                             force = ["--force"] if allowed_paths is None else []
                             require("git", "worktree", "remove", *force, str(work))
                             result.cleaned_worktrees = True

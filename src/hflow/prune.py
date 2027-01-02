@@ -186,6 +186,66 @@ _PromotionTarget = tuple[str, str, str]  # (repo_root, dest_rel, sha256)
 _ShaDestinations = dict[str, list[tuple[str, str]]]  # sha256 -> [(repo_root, dest_rel), ...]
 
 
+def _parse_promotion_payload_strict(
+    payload: Any,
+    fallback_repo: str = "",
+) -> tuple[list[_PromotionTarget], bool]:
+    """Validate and parse a ``research.promoted`` payload strictly.
+
+    Returns ``(targets, is_valid)``. Digest-only, truncated, empty, or structurally
+    malformed payloads return ``([], False)`` so strict destructive guards fail closed
+    instead of mistaking damaged promotion evidence for an empty protection set.
+    """
+    if not isinstance(payload, dict) or payload.get("truncated"):
+        return [], False
+    values = payload.get("sha256s")
+    if (
+        not isinstance(values, list)
+        or not values
+        or not all(isinstance(v, str) and _SHA256.fullmatch(v) for v in values)
+    ):
+        return [], False
+    files = payload.get("promoted_files")
+    if not isinstance(files, list) or len(files) != len(values):
+        return [], False
+    if not all(isinstance(f, str) and f.strip() for f in files):
+        return [], False
+    if len({f.replace("\\", "/").strip("/").casefold() for f in files}) != len(files):
+        return [], False
+    raw_repo = payload.get("repo_root")
+    if not isinstance(raw_repo, str) or not raw_repo.strip():
+        raw_repo = fallback_repo if isinstance(fallback_repo, str) else ""
+    if not raw_repo.strip():
+        return [], False
+    return [(raw_repo, f.replace("\\", "/").strip("/"), sha) for f, sha in zip(files, values)], True
+
+
+def _decode_promotion_event_row(
+    row_run_id: str,
+    raw_env: Any,
+    *,
+    fallback_repo: str = "",
+) -> tuple[list[_PromotionTarget], bool]:
+    """Decode and strictly validate one ``events`` row of type ``research.promoted``.
+
+    Shared by both snapshot (``_read_only_ledger``) and live (``_collect_protected_research_destinations``)
+    readers so both agree identically on malformed JSON, mismatched ``type`` or ``run_id``,
+    and truncated/malformed promotion payloads.
+    """
+    try:
+        event = json.loads(raw_env)
+    except (TypeError, ValueError, RecursionError):
+        return [], False
+    if not isinstance(event, dict):
+        return [], False
+    if event.get("type") != "research.promoted":
+        return [], False
+    env_run_id = event.get("run_id")
+    if not isinstance(env_run_id, str) or (row_run_id and env_run_id != row_run_id):
+        return [], False
+    return _parse_promotion_payload_strict(event.get("payload"), fallback_repo=fallback_repo)
+
+
 def _parse_promotion_payload(
     payload: Any,
     fallback_repo: str = "",
@@ -195,24 +255,8 @@ def _parse_promotion_payload(
     Digest-only records without concrete destinations are rejected fail-closed so
     prune never authorizes deletion without verifying a live copy on disk.
     """
-    if not isinstance(payload, dict) or payload.get("truncated"):
-        return []
-    values = payload.get("sha256s")
-    if not isinstance(values, list) or not all(isinstance(v, str) and _SHA256.fullmatch(v) for v in values):
-        return []
-    files = payload.get("promoted_files")
-    if not isinstance(files, list) or len(files) != len(values):
-        return []
-    if not all(isinstance(f, str) and f.strip() for f in files):
-        return []
-    if len({f.replace("\\", "/").strip("/").casefold() for f in files}) != len(files):
-        return []
-    raw_repo = payload.get("repo_root")
-    if not isinstance(raw_repo, str) or not raw_repo.strip():
-        raw_repo = fallback_repo if isinstance(fallback_repo, str) else ""
-    if not raw_repo.strip():
-        return []
-    return [(raw_repo, f.replace("\\", "/").strip("/"), sha) for f, sha in zip(files, values)]
+    targets, _valid = _parse_promotion_payload_strict(payload, fallback_repo=fallback_repo)
+    return targets
 
 
 def _promotion_digests(payload: Any) -> list[str]:
@@ -2640,20 +2684,14 @@ def _read_only_ledger(db_path: Path) -> tuple[Any, list[str], bool]:
                 "SELECT run_id, envelope FROM events WHERE type='research.promoted'"
             ):
                 run_id = str(run_id or "")
-                try:
-                    event = json.loads(raw)
-                except (TypeError, ValueError, RecursionError):
+                targets, valid = _decode_promotion_event_row(
+                    run_id, raw, fallback_repo=run_repo_by_id.get(run_id, ""),
+                )
+                if not valid:
                     corrupt_promotions += 1
                     continue
-                if not isinstance(event, dict) or event.get("run_id", run_id) != run_id:
-                    corrupt_promotions += 1
-                    continue
-                if event.get("type", "research.promoted") == "research.promoted":
-                    targets = _parse_promotion_payload(
-                        event.get("payload"), fallback_repo=run_repo_by_id.get(run_id, ""),
-                    )
-                    if targets:
-                        _record_promoted_targets(promoted_targets.setdefault(run_id, {}), targets)
+                if targets:
+                    _record_promoted_targets(promoted_targets.setdefault(run_id, {}), targets)
     except (OSError, sqlite3.Error) as exc:
         return None, [f"ledger open failed: {db_path}: {exc}"], True
     finally:
@@ -3634,14 +3672,6 @@ def _collect_protected_research_destinations(
                 except (KeyError, IndexError, TypeError):
                     malformed_envelopes += 1
                     continue
-                try:
-                    event = json.loads(raw_env)
-                except (TypeError, ValueError, RecursionError):
-                    malformed_envelopes += 1
-                    continue
-                if not isinstance(event, dict) or event.get("type", "research.promoted") != "research.promoted":
-                    malformed_envelopes += 1
-                    continue
                 fallback_repo = run_repo_by_id.get(rid, "")
                 if not fallback_repo.strip() and hasattr(opened, "get_run"):
                     try:
@@ -3652,9 +3682,11 @@ def _collect_protected_research_destinations(
                         if raise_on_error:
                             raise OSError(f"failed reading run metadata for {rid}: {exc}") from exc
                         fallback_repo = ""
-                for raw_repo, raw_dest, _sha in _parse_promotion_payload(
-                    event.get("payload"), fallback_repo=fallback_repo,
-                ):
+                targets, valid = _decode_promotion_event_row(rid, raw_env, fallback_repo=fallback_repo)
+                if not valid:
+                    malformed_envelopes += 1
+                    continue
+                for raw_repo, raw_dest, _sha in targets:
                     pair = (str(raw_repo or ""), str(raw_dest or "").replace("\\", "/").strip("/"))
                     if pair[0].strip() and pair[1]:
                         raw_pairs.add(pair)
@@ -3680,11 +3712,18 @@ def _collect_protected_research_destinations(
                         raise OSError(f"failed reading promoted research events for {rid}: {exc}") from exc
                     continue
                 for event in evts or ():
-                    if getattr(event, "type", "") != "research.promoted":
+                    ev_type = getattr(event, "type", None)
+                    ev_rid = getattr(event, "run_id", None)
+                    if ev_type != "research.promoted" or (rid and ev_rid is not None and str(ev_rid) != rid):
+                        malformed_envelopes += 1
                         continue
-                    for raw_repo, raw_dest, _sha in _parse_promotion_payload(
+                    targets, valid = _parse_promotion_payload_strict(
                         getattr(event, "payload", None), fallback_repo=fallback_repo,
-                    ):
+                    )
+                    if not valid:
+                        malformed_envelopes += 1
+                        continue
+                    for raw_repo, raw_dest, _sha in targets:
                         pair = (str(raw_repo or ""), str(raw_dest or "").replace("\\", "/").strip("/"))
                         if pair[0].strip() and pair[1]:
                             raw_pairs.add(pair)
@@ -3744,6 +3783,66 @@ def _collect_protected_research_destinations(
                     break
                 cur = cur.parent
     return protected_paths, protected_inodes
+
+
+def _collect_protected_research_from_ledger_or_default(
+    ledger: Any = None,
+    *,
+    db_paths: Sequence[Path] | None = None,
+    raise_on_error: bool = True,
+) -> tuple[set[Path], set[tuple[int, int]]]:
+    """Collect protected promoted destinations from ``ledger``, or default on-disk DB when ``ledger is None``."""
+    if ledger is not None:
+        return _collect_protected_research_destinations(ledger, {}, raise_on_error=raise_on_error)
+    targets = [Path(p) for p in db_paths] if db_paths is not None else [_default_db_path()]
+    protected_paths: set[Path] = set()
+    protected_inodes: set[tuple[int, int]] = set()
+    for db_p in targets:
+        view, open_errs, blocked = _read_only_ledger(db_p)
+        if blocked:
+            if raise_on_error:
+                raise OSError("; ".join(open_errs) or f"ledger snapshot blocked: {db_p}")
+            continue
+        if view is not None:
+            paths, inodes = _collect_protected_research_destinations(view, {}, raise_on_error=raise_on_error)
+            protected_paths.update(paths)
+            protected_inodes.update(inodes)
+    return protected_paths, protected_inodes
+
+
+@contextmanager
+def guarded_worktree_remove_lock(
+    worktree: Path | str,
+    *,
+    ledger: Any = None,
+    db_paths: Sequence[Path] | None = None,
+) -> Iterator[tuple[bool, str]]:
+    """Hold ``ledger_io_lock(LOCK_EX)`` across live promoted-research check and worktree removal.
+
+    Works for both ledger-backed callers (run-scoped closeout, formation cleanup, stop) and
+    standalone callers where ``ledger is None`` (falling back to ``_default_db_path()`` via
+    read-only quiescent snapshot). Raises ``OSError`` fail-closed on lock/SQLite/corrupt-row errors.
+    """
+    from . import ledger as ledger_mod, worktree_gc
+
+    if db_paths is not None:
+        lock_paths = [Path(p) for p in db_paths]
+    elif ledger is not None:
+        raw_db = getattr(ledger, "db_path", None)
+        lock_paths = [Path(raw_db)] if raw_db is not None else []
+    else:
+        lock_paths = [_default_db_path()]
+
+    lock_cm = ledger_mod.ledger_io_lock(lock_paths, exclusive=True) if lock_paths else nullcontext()
+    with lock_cm:
+        prot_paths, _ = _collect_protected_research_from_ledger_or_default(
+            ledger, db_paths=lock_paths if ledger is None else None, raise_on_error=True,
+        )
+        wt_path = Path(worktree)
+        if any(worktree_gc._overlaps(wt_path, p) for p in prot_paths):
+            yield False, "contains ledger-recorded promoted research destination"
+            return
+        yield True, ""
 
 
 def _overlaps_protected_research(

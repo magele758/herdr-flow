@@ -2539,22 +2539,22 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         from hflow import delivery, qa_closeout, repo_rules, v1_driver
         from hflow.executor import HerdrFleetWorkerExecutor
 
-        # P0 #1: Literal paths containing brackets (e.g. 'web/[id].tsx') match literally,
-        # bracket-only globs (e.g. 'pkg/feature-[ab].py') match their character class (matching
-        # baseline delivery and memory.path_matches_scope), and outside paths are rejected.
+        # P0 #1: Literal paths containing brackets (e.g. 'web/[id].tsx') match literally in
+        # qa_closeout (rejecting sibling 'web/i.tsx' and 'web/d.tsx' unconditionally, matching
+        # baseline qa_closeout); delivery preserves baseline bracket-only globs ('pkg/feature-[ab].py')
+        # when no literal file exists while rejecting sibling 'web/i.tsx'/'web/d.tsx' whenever the
+        # literal path exists in work_dir.
         self.assertTrue(qa_closeout._allowed_research_path("web/[id].tsx", ["web/[id].tsx"]))
-        self.assertFalse(qa_closeout._allowed_research_path("web/z.tsx", ["web/[id].tsx"]))
-        self.assertTrue(qa_closeout._allowed_research_path("pkg/feature-a.py", ["pkg/feature-[ab].py"]))
-        self.assertFalse(qa_closeout._allowed_research_path("pkg/feature-c.py", ["pkg/feature-[ab].py"]))
+        self.assertFalse(qa_closeout._allowed_research_path("web/i.tsx", ["web/[id].tsx"]))
+        self.assertFalse(qa_closeout._allowed_research_path("web/d.tsx", ["web/[id].tsx"]))
         self.assertTrue(delivery._path_in_allowed("web/[id].tsx", ["web/[id].tsx"]))
-        self.assertFalse(delivery._path_in_allowed("web/z.tsx", ["web/[id].tsx"]))
         self.assertTrue(delivery._path_in_allowed("pkg/feature-a.py", ["pkg/feature-[ab].py"]))
         self.assertFalse(delivery._path_in_allowed("pkg/feature-c.py", ["pkg/feature-[ab].py"]))
 
         wt_br = self._branch_worktree("hf-bracket-literal")
-        self.write(wt_br / "web/z.tsx", "export const x = 1;\n")
+        self.write(wt_br / "web/i.tsx", "export const x = 1;\n")
         br_spec = ExecutionSpec(
-            self.spec.task_id, self.spec.project, str(self.repo), "Bracket literal scope", "Reject web/z.tsx",
+            self.spec.task_id, self.spec.project, str(self.repo), "Bracket literal scope", "Reject web/i.tsx",
             closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=False),
             target_branch="main",
         )
@@ -7762,12 +7762,14 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         )
 
         # P0 #5: Bracket-only glob scope ('pkg/feature-[ab].py') matches 'pkg/feature-a.py'
-        # (and rejects 'pkg/feature-c.py') across delivery._path_in_allowed, qa_closeout, AND
-        # DeliveryEngine._commit_worktree selective staging!
+        # (and rejects 'pkg/feature-c.py') in delivery._path_in_allowed AND
+        # DeliveryEngine._commit_worktree selective staging (matching baseline delivery),
+        # while qa_closeout keeps literal bracket semantics!
         self.assertTrue(hflow_delivery._path_in_allowed("pkg/feature-a.py", ["pkg/feature-[ab].py"]))
         self.assertFalse(hflow_delivery._path_in_allowed("pkg/feature-c.py", ["pkg/feature-[ab].py"]))
-        self.assertTrue(hflow_qa._allowed_research_path("pkg/feature-a.py", ["pkg/feature-[ab].py"]))
-        self.assertFalse(hflow_qa._allowed_research_path("pkg/feature-c.py", ["pkg/feature-[ab].py"]))
+        self.assertTrue(hflow_qa._allowed_research_path("web/[id].tsx", ["web/[id].tsx"]))
+        self.assertFalse(hflow_qa._allowed_research_path("web/i.tsx", ["web/[id].tsx"]))
+        self.assertFalse(hflow_qa._allowed_research_path("web/d.tsx", ["web/[id].tsx"]))
 
         wt_bg = self._branch_worktree("hf-bracket-glob-deliv")
         base_bg = self.git("rev-parse", "HEAD", cwd=wt_bg).strip()
@@ -7796,3 +7798,287 @@ class AuditVrd6aa9RegressionTests(ResearchLifecycleFixture):
         repo_root = Path(__file__).resolve().parent.parent
         self.assertIn("`DG-05`", (repo_root / "README.md").read_text(encoding="utf-8"))
         self.assertIn("`DG-05`", (repo_root / "README.zh-CN.md").read_text(encoding="utf-8"))
+
+    def test_vrd_f3436_all_five_p0_defects(self):
+        import contextlib
+        import hashlib
+        import sqlite3
+        import threading
+        from hflow import delivery as hflow_delivery, executor as hflow_exec, formations as hflow_form
+        from hflow import memory as hflow_memory, prune as hflow_prune, qa_closeout as hflow_qa
+        from hflow import worktree_gc as hflow_wt_gc
+        from hflow.contracts import CloseoutPolicy, ExecutionSpec
+
+        # P0 #1: Literal bracket path 'web/[id].tsx' MUST NOT authorize sibling 'web/i.tsx' or
+        # 'web/d.tsx' in qa_closeout (unconditionally) or in delivery when 'web/[id].tsx' exists!
+        self.assertTrue(hflow_qa._allowed_research_path("web/[id].tsx", ["web/[id].tsx"]))
+        self.assertFalse(hflow_qa._allowed_research_path("web/i.tsx", ["web/[id].tsx"]))
+        self.assertFalse(hflow_qa._allowed_research_path("web/d.tsx", ["web/[id].tsx"]))
+
+        wt_lit = self._branch_worktree("hf-lit-bracket-deliv")
+        self.write(wt_lit / "web/[id].tsx", "export default function Page() { return 1; }\n")
+        self.git("add", "web/[id].tsx", cwd=wt_lit)
+        self.git("commit", "-qm", "Add literal Next.js bracket route", cwd=wt_lit)
+        base_lit = self.git("rev-parse", "HEAD", cwd=wt_lit).strip()
+        self.write(wt_lit / "web/[id].tsx", "export default function Page() { return 2; }\n")
+        self.write(wt_lit / "web/i.tsx", "export const leak = 'i';\n")
+        self.write(wt_lit / "web/d.tsx", "export const leak = 'd';\n")
+        self.assertTrue(
+            hflow_delivery._path_in_allowed("web/[id].tsx", ["web/[id].tsx"], work_dir=wt_lit)
+        )
+        self.assertFalse(
+            hflow_delivery._path_in_allowed("web/i.tsx", ["web/[id].tsx"], work_dir=wt_lit)
+        )
+        self.assertFalse(
+            hflow_delivery._path_in_allowed("web/d.tsx", ["web/[id].tsx"], work_dir=wt_lit)
+        )
+        lit_home = self.root / "lit-bracket-home"
+        lit_ledger = Ledger(db_path=lit_home / "ledger.db", runs_root=lit_home / "runs")
+        lit_eng = hflow_delivery.DeliveryEngine(ledger=lit_ledger)
+        lit_spec = ExecutionSpec(
+            "task-lit", self.spec.project, str(self.repo), "Literal bracket delivery", "Test",
+            paths=["web/[id].tsx"], target_branch="main",
+        )
+        lit_res = hflow_delivery.DeliveryResult(
+            delivery_id="dlv-lit", run_id="run-lit", repo_path=str(self.repo),
+        )
+        lit_ok, lit_err = lit_eng._commit_worktree(lit_spec, str(wt_lit), lit_res, selective=True)
+        self.assertTrue(lit_ok, lit_err)
+        lit_sha = self.git("rev-parse", "HEAD", cwd=wt_lit).strip()
+        self.assertEqual(
+            self.git("diff", "--name-only", base_lit, lit_sha, cwd=wt_lit).splitlines(),
+            ["web/[id].tsx"],
+        )
+        lit_porc = self.git("status", "--porcelain", cwd=wt_lit)
+        self.assertIn("web/i.tsx", lit_porc)
+        self.assertIn("web/d.tsx", lit_porc)
+
+        # P0 #2: Valid JSON with malformed/truncated payloads or mismatched envelope type/run_id
+        # MUST fail closed identically across BOTH live Ledger and read-only _LedgerView!
+        bad_cases = [
+            ("truncated", json.dumps({"run_id": "run-bad", "type": "research.promoted", "payload": {"truncated": True}})),
+            ("non_dict_payload", json.dumps({"run_id": "run-bad", "type": "research.promoted", "payload": "corrupt"})),
+            ("empty_payload", json.dumps({"run_id": "run-bad", "type": "research.promoted", "payload": {}})),
+            ("mismatched_type", json.dumps({"run_id": "run-bad", "type": "other.event", "payload": {"repo_root": str(self.repo), "promoted_files": ["a.md"], "sha256s": ["0" * 64]}})),
+            ("mismatched_run_id", json.dumps({"run_id": "run-other", "type": "research.promoted", "payload": {"repo_root": str(self.repo), "promoted_files": ["a.md"], "sha256s": ["0" * 64]}})),
+        ]
+        for label, bad_env in bad_cases:
+            bhome = self.root / f"strict-promo-{label}"
+            bledger = Ledger(db_path=bhome / "ledger.db", runs_root=bhome / "runs")
+            bledger.create_run(self.spec, run_id="run-bad", base_sha=self.base)
+            with contextlib.closing(sqlite3.connect(str(bhome / "ledger.db"))) as con:
+                con.execute(
+                    "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("run-bad", 99, f"evt-bad-{label}", "research.promoted", "", "", "", bad_env),
+                )
+                con.commit()
+            with self.assertRaisesRegex(OSError, "corrupt research.promoted", msg=f"live {label}"):
+                hflow_prune._collect_protected_research_destinations(bledger, {}, raise_on_error=True)
+            ro_v, ro_e, ro_blk = hflow_prune._read_only_ledger(bhome / "ledger.db")
+            self.assertFalse(ro_blk, ro_e)
+            self.assertGreaterEqual(getattr(ro_v, "_corrupt_promotions", 0), 1, f"ro {label}")
+            with self.assertRaisesRegex(OSError, "corrupt research.promoted", msg=f"ro {label}"):
+                hflow_prune._collect_protected_research_destinations(ro_v, {}, raise_on_error=True)
+
+        # P0 #3(a): Standalone closeout (ledger=None) checks default/env ledger DB and preserves
+        # primary worktree holding a Git-ignored ledger-recorded promoted destination!
+        wt_sa = self._branch_worktree("hf-standalone-close-promo")
+        self.write(wt_sa / ".gitignore", "custom-sa/\n")
+        self.write(wt_sa / "app_sa.txt", "standalone change\n")
+        self.git("add", ".gitignore", "app_sa.txt", cwd=wt_sa)
+        self.git("commit", "-qm", "Standalone closeout fixture", cwd=wt_sa)
+        sa_home = self.root / "standalone-close-home"
+        sa_ledger = Ledger(db_path=sa_home / "ledger.db", runs_root=sa_home / "runs")
+        sa_run = "run-standalone-promo"
+        sa_ledger.create_run(self.spec, run_id=sa_run, base_sha=self.base)
+        sa_dest = wt_sa / "custom-sa" / "kept.md"
+        sa_dest.parent.mkdir(parents=True, exist_ok=True)
+        sa_bytes = b"# Standalone Closeout Protected\n"
+        sa_dest.write_bytes(sa_bytes)
+        sa_ledger.append_event(
+            sa_run, "research.promoted", "coordinator",
+            payload={
+                "repo_root": str(wt_sa),
+                "promoted_files": ["custom-sa/kept.md"],
+                "sha256s": [hashlib.sha256(sa_bytes).hexdigest()],
+            },
+        )
+        sa_dest.write_text("# Standalone Edited After Promotion\n", encoding="utf-8")
+        sa_spec = ExecutionSpec(
+            "task-sa", self.spec.project, str(self.repo), "Standalone closeout shield", "Test",
+            closeout_policy=CloseoutPolicy(mode="auto_merge", cleanup_all=True),
+            target_branch="main",
+        )
+        with patch.dict(os.environ, {"HFLOW_LEDGER_DB": str(sa_home / "ledger.db")}):
+            sa_res = run_closeout(
+                sa_spec, repo_path=str(self.repo), work_dir=str(wt_sa),
+                work_branch="hf-standalone-close-promo", target_branch="main",
+                apply=True, ledger=None,
+            )
+        self.assertTrue(sa_res.ok, sa_res.summary)
+        self.assertFalse(sa_res.cleaned_worktrees)
+        self.assertTrue(wt_sa.is_dir())
+        self.assertEqual(sa_dest.read_text(encoding="utf-8"), "# Standalone Edited After Promotion\n")
+
+        # P0 #3(b): Formation auto-closeout / HerdrFleetWorkerExecutor.cleanup() and
+        # _fast_abort_prune_worktrees() preserve secondary worktrees with promoted Git-ignored files!
+        wt_ex = self._branch_worktree("hf-exec-cleanup-promo")
+        self.write(wt_ex / ".gitignore", "custom-ex/\n")
+        self.git("add", ".gitignore", cwd=wt_ex)
+        self.git("commit", "-qm", "Executor cleanup fixture", cwd=wt_ex)
+        self.git("merge", "--ff-only", "hf-exec-cleanup-promo", cwd=self.repo)
+        ex_base = self.git("rev-parse", "HEAD", cwd=wt_ex).strip()
+        ex_home = self.root / "exec-cleanup-home"
+        ex_ledger = Ledger(db_path=ex_home / "ledger.db", runs_root=ex_home / "runs")
+        ex_run = "run-exec-promo"
+        ex_ledger.create_run(self.spec, run_id=ex_run, base_sha=ex_base)
+        ex_dest = wt_ex / "custom-ex" / "kept.md"
+        ex_dest.parent.mkdir(parents=True, exist_ok=True)
+        ex_bytes = b"# Executor Protected\n"
+        ex_dest.write_bytes(ex_bytes)
+        ex_ledger.append_event(
+            ex_run, "research.promoted", "coordinator",
+            payload={
+                "repo_root": str(wt_ex),
+                "promoted_files": ["custom-ex/kept.md"],
+                "sha256s": [hashlib.sha256(ex_bytes).hexdigest()],
+            },
+        )
+        ex_dest.write_text("# Executor Edited After Promotion\n", encoding="utf-8")
+        ex_spec = ExecutionSpec(
+            "task-ex", self.spec.project, str(self.repo), "Executor cleanup shield", "Test",
+            run_id=ex_run, target_branch="main",
+        )
+        ex_inst = hflow_exec.HerdrFleetWorkerExecutor(
+            ex_spec, ledger=ex_ledger, memory=hflow_memory.SharedMemory(ex_ledger),
+        )
+        ex_inst._worktrees[str(wt_ex)] = str(self.repo)
+        ex_inst._worktree_meta[str(wt_ex)] = (str(self.repo), "hf-exec-cleanup-promo", ex_base)
+        ex_fast_errs = ex_inst._fast_abort_prune_worktrees()
+        self.assertEqual(ex_fast_errs, [])
+        self.assertTrue(wt_ex.is_dir())
+        ex_clean = ex_inst.cleanup()
+        self.assertTrue(ex_clean["ok"], ex_clean)
+        self.assertIn(str(wt_ex.resolve()), ex_clean["preserved_worktrees"])
+        self.assertTrue(wt_ex.is_dir())
+        self.assertEqual(ex_dest.read_text(encoding="utf-8"), "# Executor Edited After Promotion\n")
+
+        # P0 #4: Live coordinator abort handler (_cleanup_aborted_scratch) preserves worktrees
+        # holding ledger-recorded promoted Git-ignored research destinations!
+        wt_ab = self._branch_worktree("hf-coord-abort-promo")
+        self.write(wt_ab / ".gitignore", "custom-ab/\n")
+        self.git("add", ".gitignore", cwd=wt_ab)
+        self.git("commit", "-qm", "Coordinator abort fixture", cwd=wt_ab)
+        self.git("merge", "--ff-only", "hf-coord-abort-promo", cwd=self.repo)
+        ab_base = self.git("rev-parse", "HEAD", cwd=wt_ab).strip()
+        ab_home = self.root / "coord-abort-home"
+        ab_ledger = Ledger(db_path=ab_home / "ledger.db", runs_root=ab_home / "runs")
+        ab_run = "run-coord-abort-promo"
+        ab_spec = ExecutionSpec(
+            "task-ab", self.spec.project, str(self.repo), "Abort GC shield", "Test",
+            run_id=ab_run, target_branch="main",
+        )
+        ab_ledger.create_run(ab_spec, run_id=ab_run, base_sha=ab_base)
+        ab_ledger.register_attempt(
+            ab_run, "task-ab", "att-ab", runner="codex", role="worker",
+            work_dir=str(wt_ab), branch="hf-coord-abort-promo", status="running",
+        )
+        ab_dest = wt_ab / "custom-ab" / "kept.md"
+        ab_dest.parent.mkdir(parents=True, exist_ok=True)
+        ab_bytes = b"# Coordinator Abort Protected\n"
+        ab_dest.write_bytes(ab_bytes)
+        ab_ledger.append_event(
+            ab_run, "research.promoted", "coordinator",
+            payload={
+                "repo_root": str(wt_ab),
+                "promoted_files": ["custom-ab/kept.md"],
+                "sha256s": [hashlib.sha256(ab_bytes).hexdigest()],
+            },
+        )
+        orch = object.__new__(hflow_form.FormationOrchestrator)
+        orch.repo = str(self.repo)
+        orch.ledger = ab_ledger
+        orch.run_id = ab_run
+        orch.spec = ab_spec
+        orch.base_sha = ab_base
+        ab_done = threading.Event()
+        ab_observed: dict[str, Any] = {}
+        real_apply_ab = hflow_wt_gc.apply_run_git_gc
+
+        def spy_apply_ab(plans_arg, **kwargs):
+            ab_observed["plans"] = list(plans_arg)
+            ab_observed["has_guard"] = kwargs.get("remove_guard") is not None
+            try:
+                return real_apply_ab(plans_arg, **kwargs)
+            finally:
+                ab_done.set()
+
+        with patch.object(hflow_wt_gc, "apply_run_git_gc", side_effect=spy_apply_ab):
+            orch._cleanup_aborted_scratch()
+            self.assertTrue(ab_done.wait(timeout=10.0), "abort GC thread did not complete")
+        self.assertTrue(ab_observed.get("has_guard"))
+        self.assertTrue(
+            any(p.worktree_path == str(wt_ab.resolve()) and p.action == "keep" for p in ab_observed.get("plans", [])),
+            [p.to_dict() for p in ab_observed.get("plans", [])],
+        )
+        self.assertTrue(wt_ab.is_dir())
+        self.assertEqual(ab_dest.read_bytes(), ab_bytes)
+
+        # P0 #5: Empty child mountpoint on Linux fails closed as case-insensitive (rejecting
+        # 'Notes' vs 'notes/details.md' on BOTH dry_run and apply without partial topic), AND
+        # mid-stub failure during apply rolls back the newly created topic cleanly!
+        linux_repo = self.root / "linux-empty-mount-repo"
+        linux_res = linux_repo / "docs" / "research"
+        linux_res.mkdir(parents=True)
+        real_lstat_lnx = os.lstat
+        linux_res_str = str(linux_res.resolve())
+        lnx_probed: list[str] = []
+
+        def spy_linux_mount_lstat(p, *args, **kwargs):
+            ps = str(p)
+            lnx_probed.append(ps)
+            st = real_lstat_lnx(p, *args, **kwargs)
+            if ps == linux_res_str:
+                return os.stat_result((st.st_mode, st.st_ino, 77777, st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+            return st
+
+        with (
+            patch.object(sys, "platform", "linux"),
+            patch.object(os, "lstat", side_effect=spy_linux_mount_lstat),
+        ):
+            self.assertTrue(research._fs_is_case_insensitive(linux_res))
+            for dry_flag in (True, False):
+                with self.assertRaisesRegex(research.ResearchPathError, "Conflicting file and directory stub paths"):
+                    research.init_topic(
+                        linux_repo, slug="lnx-ci-mount", date="2027-01-14",
+                        docs=["Notes", "notes/details.md"], dry_run=dry_flag,
+                    )
+        self.assertFalse(any(p.endswith("/docs/RESEARCH") for p in lnx_probed), lnx_probed)
+        self.assertFalse((linux_res / "2027-01-14-lnx-ci-mount").exists())
+
+        # Atomic rollback on unexpected mid-stub error during non-reuse apply:
+        real_atomic_write = research.atomic_write_contained
+        write_calls = {"n": 0}
+
+        def fail_second_stub(ws, parts, content, **kwargs):
+            write_calls["n"] += 1
+            if write_calls["n"] == 3:
+                raise OSError("simulated mid-stub write failure")
+            return real_atomic_write(ws, parts, content, **kwargs)
+
+        with patch.object(research, "atomic_write_contained", side_effect=fail_second_stub):
+            with self.assertRaisesRegex(OSError, "simulated mid-stub write failure"):
+                research.init_topic(
+                    self.repo, slug="atomic-rollback", date="2027-01-14",
+                    docs=["first.md", "second.md"], dry_run=False,
+                )
+        self.assertFalse((self.repo / "docs/research/2027-01-14-atomic-rollback").exists())
+
+        # P2 #6: Both READMEs document SUMMARY.md/* rejection and closeout/abort promoted retention!
+        repo_root = Path(__file__).resolve().parent.parent
+        en_readme = (repo_root / "README.md").read_text(encoding="utf-8")
+        zh_readme = (repo_root / "README.zh-CN.md").read_text(encoding="utf-8")
+        self.assertIn("SUMMARY.md/*", en_readme)
+        self.assertIn("SUMMARY.md/*", zh_readme)
+        self.assertIn("live-coordinator abort", en_readme)
+        self.assertIn("活跃协调器中止清理", zh_readme)

@@ -1106,8 +1106,8 @@ def _stop_git_plans(
     if not discard_unmerged:
         from . import prune as _prune_mod
 
-        prot_paths, _prot_inodes = _prune_mod._collect_protected_research_destinations(
-            ledger, {}, raise_on_error=True,
+        prot_paths, _prot_inodes = _prune_mod._collect_protected_research_from_ledger_or_default(
+            ledger, raise_on_error=True,
         )
         for prot_p in prot_paths:
             active.add(str(prot_p))
@@ -1161,6 +1161,45 @@ def plan_stop_run(
     return report
 
 
+def _make_stop_remove_guard(ledger: Any, errors: list[str]) -> Callable[[Path], Any]:
+    """Build a ``remove_guard`` context manager holding ``LOCK_EX`` across live promotion checks."""
+    from contextlib import contextmanager
+    from . import ledger as _ledger_mod, prune as _prune_mod
+
+    @contextmanager
+    def _stop_remove_guard(_wt_path: Path):
+        if ledger is not None:
+            raw_db = getattr(ledger, "db_path", None)
+            lock_paths = [Path(raw_db)] if raw_db is not None else []
+        else:
+            lock_paths = [_prune_mod._default_db_path()]
+        if lock_paths:
+            try:
+                lcm = _ledger_mod.ledger_io_lock(lock_paths, exclusive=True)
+                lcm.__enter__()
+            except OSError as exc:
+                errors.append(f"ledger lock failed before stop worktree removal: {exc}")
+                yield None
+                return
+        else:
+            lcm = None
+        try:
+            try:
+                live_paths, _ = _prune_mod._collect_protected_research_from_ledger_or_default(
+                    ledger, db_paths=lock_paths if ledger is None else None, raise_on_error=True,
+                )
+            except OSError as exc:
+                errors.append(f"live research protection check failed before stop removal: {exc}")
+                yield None
+                return
+            yield tuple(str(p) for p in live_paths)
+        finally:
+            if lcm is not None:
+                lcm.__exit__(None, None, None)
+
+    return _stop_remove_guard
+
+
 def execute_stop_run(
     ledger: Any,
     run_id: str,
@@ -1210,41 +1249,7 @@ def execute_stop_run(
                             f"Discarded unpromoted research in {plan.worktree_path}: "
                             + ", ".join(plan._research_paths)
                         )
-                remove_guard = None
-                if not discard_unmerged:
-                    from contextlib import contextmanager
-                    from . import ledger as _ledger_mod, prune as _prune_mod
-
-                    db_path = getattr(ledger, "db_path", None)
-
-                    @contextmanager
-                    def _stop_remove_guard(_wt_path: Path):
-                        lock_paths = [Path(db_path)] if db_path is not None else []
-                        if lock_paths:
-                            try:
-                                lcm = _ledger_mod.ledger_io_lock(lock_paths, exclusive=True)
-                                lcm.__enter__()
-                            except OSError as exc:
-                                report.errors.append(f"ledger lock failed before stop worktree removal: {exc}")
-                                yield None
-                                return
-                        else:
-                            lcm = None
-                        try:
-                            try:
-                                live_paths, _ = _prune_mod._collect_protected_research_destinations(
-                                    ledger, {}, raise_on_error=True,
-                                )
-                            except OSError as exc:
-                                report.errors.append(f"live research protection check failed before stop removal: {exc}")
-                                yield None
-                                return
-                            yield tuple(str(p) for p in live_paths)
-                        finally:
-                            if lcm is not None:
-                                lcm.__exit__(None, None, None)
-
-                    remove_guard = _stop_remove_guard
+                remove_guard = _make_stop_remove_guard(ledger, report.errors) if not discard_unmerged else None
                 report.git_gc = apply_run_git_gc(plans, remove_guard=remove_guard)
                 report.errors.extend(report.git_gc.errors)
     except Exception as exc:
