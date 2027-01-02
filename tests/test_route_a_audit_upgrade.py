@@ -355,7 +355,8 @@ class RouteACliAndSpecTests(unittest.TestCase):
         self.assertEqual(spec_plain.incremental_from, self.base_sha)
         self.assertEqual(spec_plain.prior_verdict_ref, "vrd-plain")
 
-    def test_cmd_run_dry_run_opens_ledger_only_when_prior_verdict_ref_set(self) -> None:
+    @patch.object(FormationOrchestrator, "_runners", return_value=["codex", "claude"])
+    def test_cmd_run_dry_run_opens_ledger_only_when_prior_verdict_ref_set(self, _runners: Mock) -> None:
         db_path = Path(os.environ["HFLOW_LEDGER_DB"])
         ledger = Ledger(db_path)
         seed_spec = ExecutionSpec(
